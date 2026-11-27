@@ -1,22 +1,21 @@
-﻿# docker-events-41012.ps1
-# 每 5 分钟把 Docker 层的容器事件追加到 logs/docker-events-41012.jsonl。
+﻿# docker-events-41012.ps1  (v3)
+# 每 5 分钟把容器「状态变化」追加到 logs/docker-events-41012.jsonl。
 #
-# 为什么有它（2026-11-27 定）：容器化后 41012 的启停由 Docker 托管，
-# 不再走 tools/run_41012.py，宿主那份 lifecycle 因此断档。应用自己写 start 行，
-# 这个脚本补 Docker 层的事件（重启、健康状态翻转、被 kill），两者时间能对上。
+# 为什么从 docker events 改成状态轮询（2026-11-27 两次翻车之后）：
+#   1) `docker events --since/--until` 对不带时区的时间按**本地时**解释，我传 UTC 时窗口整体差 8 小时，
+#      一直是 0 事件、看起来像"没重启过"；
+#   2) 改用带 +08:00 的时间后，Docker Desktop 上 `docker events` 常常不按 --until 退出，
+#      脚本会把轮询线程卡死（实测一次查询卡住 120 秒以上）。
+#   状态轮询不依赖事件流：读 StartedAt / RestartCount / Health，变了就记一行，永不卡。
 #
-# 约束：只用用户级进程，不注册服务、不需要管理员；游标存 logs/.docker-events-cursor。
-# 实测 docker events 只保留很短的历史（--since 昨天返回空），所以历史补不回来，
-# 脚本只能从启用时刻往后记，不造假。
-param(
-    [int]$IntervalSeconds = 300
-)
+# 记录什么：StartedAt（容器起服时刻）、RestartCount（Docker 重启次数）、Health（健康状态）。
+# 与应用自写的 lifecycle（form=container / code_sha）用同一时间轴，能相互对上。
+# 约束：用户级进程，不注册服务、不需要管理员；上次状态存 logs/.container-state.json。
+
+param([int]$IntervalSeconds = 300)
 
 $ErrorActionPreference = 'Continue'
 
-# 单实例：用命名互斥体，不靠命令行匹配。
-# 为什么不用 Get-CimInstance 匹配命令行：2026-11-27 实测踩过——排障时我自己的 shell
-# 命令行里也带着这个脚本路径，于是脚本把自己判成「已有实例」直接退出，一个事件都没记。
 $mutex = New-Object System.Threading.Mutex($false, 'Local\zhishu-docker-events-41012')
 if (-not $mutex.WaitOne(0)) {
     Write-Output "[docker-events] already running, exit"
@@ -25,64 +24,62 @@ if (-not $mutex.WaitOne(0)) {
 
 $repo = 'D:\code\dsh-zhishu-memory'
 $log = Join-Path $repo 'logs\docker-events-41012.jsonl'
-$cursorFile = Join-Path $repo 'logs\.docker-events-cursor'
+$stateFile = Join-Path $repo 'logs\.container-state.json'
 $containers = @('zhishu-mem-app', 'zhishu-mem-pg', 'zhishu-mem-panel', 'zhishu-qdrant')
 
-function Ensure-Dir {
-    $dir = Split-Path $log -Parent
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+function Append-Line($obj) {
+    [IO.File]::AppendAllText($log, ((ConvertTo-Json -Compress -Depth 6 -InputObject $obj) + "`n"),
+        [Text.UTF8Encoding]::new($false))
 }
 
-function Get-Since {
-    if (Test-Path $cursorFile) {
-        $raw = (Get-Content $cursorFile -Raw).Trim()
-        if ($raw) { return $raw }
+function Get-State($name) {
+    $raw = & docker inspect $name --format '{{.State.StartedAt}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.Config.Image}}' 2>$null
+    if (-not $raw) { return $null }
+    $parts = $raw -split '\|'
+    return [ordered]@{
+        container = $name
+        started   = $parts[0]
+        restarts  = $parts[1]
+        health    = $parts[2]
+        image     = $parts[3]
     }
-    # 首次运行：从现在开始，不回溯（docker events 也没有更早的历史）
-    return (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss')
 }
 
-Ensure-Dir
-$since = Get-Since
-[IO.File]::AppendAllText($log, (ConvertTo-Json -Compress -InputObject @{
-    ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'); event = 'collector-start';
-    since = $since; interval = $IntervalSeconds
-}) + "`n", [Text.UTF8Encoding]::new($false))
+$last = @{}
+if (Test-Path $stateFile) {
+    try {
+        $saved = Get-Content $stateFile -Raw | ConvertFrom-Json
+        foreach ($p in $saved.PSObject.Properties) { $last[$p.Name] = $p.Value }
+    } catch { $last = @{} }
+}
+
+Append-Line ([ordered]@{
+    ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); event = 'collector-start';
+    interval = $IntervalSeconds; version = 3; known = $last.Count
+})
 
 while ($true) {
-    $started = Get-Date
-    $collected = 0
+    $changed = 0
+    $now = [ordered]@{}
     foreach ($c in $containers) {
-        $raw = & docker events --since $since --until ((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss')) --filter "container=$c" --format '{{json .}}' 2>$null
-        foreach ($line in @($raw)) {
-            if (-not $line) { continue }
-            try {
-                $e = $line | ConvertFrom-Json
-                $rec = [ordered]@{
-                    ts          = $e.time.ToString('yyyy-MM-ddTHH:mm:ssK')
-                    event       = $e.Action
-                    container   = $c
-                    image       = $e.Actor.Attributes.image
-                    attributes  = $e.Actor.Attributes
-                }
-                [IO.File]::AppendAllText($log, (ConvertTo-Json -Compress -Depth 6 -InputObject $rec) + "`n", [Text.UTF8Encoding]::new($false))
-                $collected++
-            } catch {
-                [IO.File]::AppendAllText($log, (ConvertTo-Json -Compress -InputObject @{
-                    ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'); event = 'parse-error'; container = $c; raw = $line
-                }) + "`n", [Text.UTF8Encoding]::new($false))
-            }
+        $st = Get-State $c
+        if ($null -eq $st) { continue }
+        $now[$c] = (@{ started = $st.started; restarts = $st.restarts; health = $st.health } | ConvertTo-Json -Compress)
+        $prev = $last[$c]
+        if ($prev -ne $now[$c]) {
+            Append-Line ([ordered]@{
+                ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); event = 'state-change';
+                container = $st.container; started = $st.started; restarts = $st.restarts;
+                health = $st.health; image = $st.image; previous = $prev
+            })
+            $changed++
         }
     }
-    $next = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss')
-    [IO.File]::WriteAllText($cursorFile, $next, [Text.UTF8Encoding]::new($false))
-    # 心跳：每轮都留一行，才能区分「没事件」和「采集器死了」。
-    [IO.File]::AppendAllText($log, (ConvertTo-Json -Compress -InputObject @{
-        ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'); event = 'collector-poll';
-        since = $since; until = $next; events = $collected
-    }) + "`n", [Text.UTF8Encoding]::new($false))
-    $since = $next
-    $elapsed = ((Get-Date) - $started).TotalSeconds
-    $sleep = [Math]::Max(5, $IntervalSeconds - [int]$elapsed)
-    Start-Sleep -Seconds $sleep
+    [IO.File]::WriteAllText($stateFile, (ConvertTo-Json -Compress -Depth 4 -InputObject $now), [Text.UTF8Encoding]::new($false))
+    Append-Line ([ordered]@{
+        ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); event = 'collector-poll'; changes = $changed
+    })
+    $last = @{}
+    foreach ($k in $now.Keys) { $last[$k] = $now[$k] }
+    Start-Sleep -Seconds $IntervalSeconds
 }
