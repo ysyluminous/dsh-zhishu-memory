@@ -8,6 +8,7 @@ import pathlib
 import re
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 
@@ -34,28 +35,139 @@ def _conn(dsn: str):
     return psycopg.connect(dsn, connect_timeout=3)
 
 
-def resolve_user(api_key: str | None) -> dict[str, str] | None:
-    """Return {id,name} for a key, or the default local user when keys are off."""
+# ---- 鉴权可审计性（2026-11-26 审计副总要求）--------------------------------
+# 两个缺口：①/whoami 看不出是哪把 key ②没有任何「谁带 key / 谁不带 key」的数据源。
+# 这里落一条最小事件日志（只记 key 的 name 与 id 前缀，永不记值）+ 当天内存计数。
+_AUTH_LOG = pathlib.Path(__file__).resolve().parents[1] / "logs" / "auth-events.jsonl"
+_AUTH_COUNTS: dict[str, int] = {}
+_AUTH_EVIDENCE_COUNTS: dict[str, int] = {}
+_AUTH_DAY = ""
+
+# 鉴权证据只许这三个值（ 2026-11-26 定）：自由串一进来，统计就得靠人肉对。
+#   key     = 带了有效 key，认得出是哪一个调用方
+#   off     = 服务端开关关着（MEM_REQUIRE_KEY=0），请求按默认用户放行
+#   unknown = 认不出（没带 key 但开关开着被拒 / 带错了 key）
+AUTH_EVIDENCE = ("key", "off", "unknown")
+
+
+def _auth_today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def _auth_bump(kind: str, key_id: str = "", key_name: str = "", evidence: str = "unknown",
+               client: str = "") -> None:
+    global _AUTH_DAY
+    # 写入端直接 FAIL：非枚举值不是「记个 warning 继续」能糊过去的事，
+    # 一旦落进 jsonl，以后所有按证据口径的统计都会悄悄错。
+    if evidence not in AUTH_EVIDENCE:
+        raise ValueError(
+            f"[auth] auth_evidence 必须是 {AUTH_EVIDENCE} 之一，收到 {evidence!r}"
+        )
+    day = _auth_today()
+    if day != _AUTH_DAY:
+        _AUTH_DAY = day
+        _AUTH_COUNTS.clear()
+        _AUTH_EVIDENCE_COUNTS.clear()
+    _AUTH_COUNTS[kind] = _AUTH_COUNTS.get(kind, 0) + 1
+    _AUTH_EVIDENCE_COUNTS[evidence] = _AUTH_EVIDENCE_COUNTS.get(evidence, 0) + 1
+    try:
+        _AUTH_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with _AUTH_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind,
+                     "auth_evidence": evidence,
+                     # client = 调用方自报的 x-client（ 2026-11-26 要的「来源」栏）；
+                     # 没带就是空串，读的人不许拿空串反推「是某个人」。
+                     "client": client,
+                     "key_id": key_id, "key_name": key_name},
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+    except OSError:
+        pass  # 日志写不动绝不能影响业务请求
+
+
+def _auth_counts_from_log(day: str) -> tuple[dict[str, int], dict[str, int], int] | None:
+    """从 auth-events.jsonl 聚合当天计数与证据口径（append-only，进程重启不丢）。
+
+    2026-11-26 复盘手查出的设计缺陷：内存计数是「本进程启动以来」，41012 一天重启多次
+    （09:02:17 / 09:03:44 / 09:20:16），拿它当「当天 no_key 数」必然低估，会得出
+    「今天没人绕过 key」的假结论。文件是真源，内存只作兜底。
+    """
+    try:
+        if not _AUTH_LOG.exists():
+            return None
+        counts: dict[str, int] = {}
+        evidence: dict[str, int] = {}
+        rows = 0
+        with _AUTH_LOG.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if f'"{day}T' not in line:   # ts 是唯一含「YYYY-MM-DDT」的字段，先快筛
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue                  # 半行（正在追加）跳过，不抛
+                rows += 1
+                kind = rec.get("kind")
+                if kind:
+                    counts[kind] = counts.get(kind, 0) + 1
+                # 老行没有 auth_evidence（改动上线前的），归 legacy，别把数悄悄加起来
+                ev = rec.get("auth_evidence") or "legacy"
+                evidence[ev] = evidence.get(ev, 0) + 1
+        return counts, evidence, rows
+    except OSError:
+        return None
+
+
+def auth_counts() -> dict[str, Any]:
+    """当天三类计数，供 /health 回显（>0 的 no_key 就是有人绕过 key）。
+
+    source=log 时数字来自 auth-events.jsonl（跨重启可复算、可回溯）；
+    source=memory 表示文件读不到、退回本进程内存计数——那种数字只是下限，
+    报告里必须标明，不能当当天总量。
+    """
+    day = _auth_today()
+    agg = _auth_counts_from_log(day)
+    if agg is None:
+        return {"day": day, "counts": dict(_AUTH_COUNTS),
+                "evidence": dict(_AUTH_EVIDENCE_COUNTS), "source": "memory", "rows": 0}
+    counts, evidence, rows = agg
+    return {"day": day, "counts": counts, "evidence": evidence,
+            "source": "log", "rows": rows}
+
+
+def resolve_user(api_key: str | None, client: str = "") -> dict[str, str] | None:
+    """Return {id,name,key_id,key_name} for a key, or the default local user when keys are off.
+
+    client = 调用方自报的 x-client（可空）。只进审计，不参与鉴权判定。
+    """
     key = (api_key or "").strip()
     if key:
         digest = hashlib.sha256(key.encode()).hexdigest()
         with _conn(MEM_DSN) as c:
             with c.cursor() as cur:
                 cur.execute(
-                    """select u.id, u.name from mem.api_key k
+                    """select u.id, u.name, k.name from mem.api_key k
                        join mem.app_user u on u.id = k.user_id
                        where k.key_hash = %s""",
                     (digest,),
                 )
                 row = cur.fetchone()
                 if not row:
+                    _auth_bump("bad_key", digest[:8], evidence="unknown", client=client)
                     return None
                 cur.execute("update mem.api_key set last_used_at = now() where key_hash = %s", (digest,))
             c.commit()
-        return {"id": row[0], "name": row[1] or row[0]}
+        _auth_bump("with_key", digest[:8], row[2] or "", evidence="key", client=client)
+        return {"id": row[0], "name": row[1] or row[0], "key_id": digest[:8], "key_name": row[2] or ""}
     if REQUIRE_KEY:
+        _auth_bump("no_key", evidence="unknown", client=client)
         return None
-    return {"id": DEFAULT_USER, "name": DEFAULT_USER}
+    _auth_bump("no_key", evidence="off", client=client)
+    return {"id": DEFAULT_USER, "name": DEFAULT_USER, "key_id": "", "key_name": ""}
 
 
 def _like(q: str) -> str:
@@ -513,7 +625,8 @@ def _search_rule_results(user_id: str, query: str,
             continue
         kind = rec.get("kind") or "rule"
         item = {
-            "scope": "personal", "type": "rule" if kind == "rule" else "doc",
+            "scope": "personal",
+            "type": "redline" if kind == "redline" else ("rule" if kind == "rule" else "doc"),
             "source": "mem.doc", "kind": kind,
             "id": path, "title": rec.get("title") or "",
             "snippet": _snippet(rec.get("summary") or "", 320),
@@ -645,8 +758,10 @@ def rule_set(user_id: str, doc_id: str, priority: int | None = None,
     summary = rec.get("summary") or ""
     if len(summary) < 400:
         summary = _snippet(row[3] or "", 1200)
+    doc_kind = (row[1] or "").strip()
+    kind = doc_kind if doc_kind in ("rule", "redline") else "rule"
     updated = _rules.set_rule(
-        doc_id, uid=user_id, kind="rule", title=row[2] or rec.get("title") or "",
+        doc_id, uid=user_id, kind=kind, title=row[2] or rec.get("title") or "",
         summary=summary,
         priority=(priority if priority is not None else rec.get("priority", 100)),
         pinned=(pinned if pinned is not None else rec.get("pinned", True)),
@@ -698,8 +813,9 @@ _HELP_GUIDE: dict[str, Any] = {
             "example": 'gate(query="...", source="dsh", conversation_id="...")',
         },
         "remember": {
-            "when": "写入结论/决策/规则；带 anchor（文件:行号 / session / 命令原文）便于以后溯源。",
+            "when": "写入结论/决策/规则/红线/复盘；带 anchor（文件:行号 / session / 命令原文）便于以后溯源。",
             "example": 'remember(text="建表前先盘点老库", kind="rule", priority=100, pin=True, anchor="docs/xxx.md:12")',
+            "notes": "kind=rule 是流程铁律；kind=redline 是硬边界；kind=postmortem 是事故复盘；rule/redline 默认 AI 自审并 gate 无条件注入。",
         },
         "rule_set": {
             "when": "AI 检索/编码后认为某条记忆应成为铁律：提权、pin、补 project/topics。",
@@ -755,7 +871,7 @@ def capabilities() -> dict[str, Any]:
     """给客户端做工具选型用的能力清单（不依赖库，永远可用）。"""
     return {
         "ok": True,
-        "server": "zhishu-memory",
+        "server": "dsh-zhishu-memory",
         "transport": "MCP streamable HTTP + REST mirror",
         "tools": sorted(_HELP_GUIDE["tools"]),
         "retrieval": {
@@ -763,7 +879,7 @@ def capabilities() -> dict[str, Any]:
             "conv_search": "keyword search inside one/all conversations, returns anchors",
             "conv_get": "transcript with compact/keyword/last_synced_at/reconcile",
             "doc_get": "read a memory/rule body by path after search",
-            "rules": "remember(kind=rule, priority, pin, project) → auto-review → gate injects unprompted",
+            "rules": "remember(kind=rule|redline, priority, pin, project) → auto-review → gate injects unprompted",
         },
         "identity": "x-api-key；未开 REQUIRE_KEY 时落到 MEM_DEFAULT_USER",
         "help": "help(topic='search'|'conversation'|'write'|'review'|'rule')",
@@ -825,7 +941,8 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
              source: str = "", anchor: str = "", supersedes: str = "",
              force_new: bool = False, idem_key: str = "",
              conversation_id: str = "", priority: int | None = None,
-             pin: bool | None = None, project: str = "") -> dict[str, Any]:
+             pin: bool | None = None, project: str = "",
+             mandatory: bool | None = None) -> dict[str, Any]:
     body = (text or "").strip()
     if not body:
         raise ValueError("内容不能为空")
@@ -843,8 +960,8 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
     first = body.splitlines()[0].strip().lstrip("#").strip()
     title = (title or first)[:120]
     topic_list = [t.strip() for t in (topics or "").split(",") if t.strip()]
-    rule_mode = kind == "rule"
-    # 规则/经验默认最高权重并常驻 gate；普通文档显式传 priority/pin 才进入权重层。
+    rule_mode = kind in ("rule", "redline")
+    # 规则/红线默认最高权重并常驻 gate；普通文档显式传 priority/pin 才进入权重层。
     boost_requested = rule_mode or priority is not None or pin is not None or bool(project)
     try:
         priority = 100 if rule_mode and priority is None else max(
@@ -852,15 +969,20 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
     except (TypeError, ValueError):
         priority = 100 if rule_mode else 50
     pinned = True if rule_mode and pin is None else bool(pin)
+    # 强制规则（2026-11-26）：只有 rule/redline 才有意义——它表达「这条必须出现在每轮上下文里」。
+    is_mandatory = bool(mandatory) if rule_mode else False
     project = (project or "").strip()
     body_core = body
     if rule_mode:
+        label = "redline" if kind == "redline" else "rule"
         bits = [f"priority={priority}", f"pin={'true' if pinned else 'false'}"]
+        if is_mandatory:
+            bits.append("mandatory=true")
         if project:
             bits.append(f"project={project}")
         if topic_list:
             bits.append("topics=" + ",".join(topic_list))
-        body = body_core + "\n\n[rule] " + " ".join(bits)
+        body = body_core + f"\n\n[{label}] " + " ".join(bits)
     digest = hashlib.sha256(body.encode()).hexdigest()
     day = datetime.now().strftime("%Y%m%d")
     # v1 review-gated：path 就是状态（零 DDL）。
@@ -874,7 +996,7 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
         and os.getenv("MEM_RULE_AUTOREVIEW", "1").strip().lower() not in ("0", "off", "false", "no")
         and len(body_core) >= 40
     )
-    auto_writeback = kind == "event" or rule_auto
+    auto_writeback = kind in ("event", "postmortem") or rule_auto
     path_dir = f"cloud/{user_id}" if auto_writeback else f"cloud/{user_id}/pending"
     path = f"{path_dir}/{day}-{digest[:8]}.md"
 
@@ -971,7 +1093,8 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
     if boost_requested:
         rule_rec = _rules.set_rule(
             path, uid=user_id, kind=kind, title=title, summary=_snippet(body_core, 1200),
-            priority=priority, pinned=pinned, project=project, topics=topic_list,
+            priority=priority, pinned=pinned, mandatory=is_mandatory,
+            project=project, topics=topic_list,
             approved=auto_writeback, source=source, anchor=anchor,
             by="auto" if auto_writeback else "ai",
         )
@@ -989,9 +1112,19 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
                        "write-back 摘要豁免（kind=event）：v1.5 临时方案，v2 改显式 auto_approved 参数"),
         })
     # 事后聚类（2026-11-18）：写完就自己找事项，挂不上记 orphan，绝不打断写入、绝不反问。
+    # 归位飞轮（2026-11-20 P4）：这一轮如果导航过某个事项，结论优先归到那里——
+    # 「问什么就归什么」，不再散建碎片事项。问过但判定本可以新建的，也回到问过的那个。
     assign: dict[str, Any] = {}
     try:
-        assign = _issues.auto_assign(path, title, body, kind)
+        hint = ""
+        if conversation_id and kind in ("decision", "rule", "postmortem", "artifact", "fact"):
+            hint = _issues.recent_nav_issue(conversation_id)
+        if hint:
+            _issues.link(hint, path, "belongs", "nav-return", 0.7)
+            assign = {"decision": "reuse", "issue_id": hint, "method": "nav-return",
+                      "reason": "本会话最近导航过该事项，结论归位"}
+        else:
+            assign = _issues.auto_assign(path, title, body, kind)
     except Exception as exc:
         assign = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     _idem_record(idem, path)
@@ -2269,7 +2402,10 @@ def _gate_elapsed_ms(t0: float) -> int:
 
 _STATE_PATH_PREFIXES = ("state/", "INDEX.md")
 _KIND_WEIGHT = {
+    "redline": 2.20,
+    "rule": 2.00,
     "decision": 1.40,
+    "postmortem": 1.20,
     "artifact": 1.25,
     "metric": 1.15,
     "entity": 1.05,
@@ -2338,19 +2474,48 @@ def select_recall(query: str, user_id: str, limit: int = 5,
     if len(re.sub(r"\s+", "", q)) < 6:
         return []
     limit = max(1, min(int(limit), 10))
-    terms = [t for t in re.split(r"[\s,，。;；、/|]+", q) if len(t) >= 2][:4]
+    terms = [t for t in re.split(r"[\s,，。；;；、/|]+", q) if len(t) >= 2][:4]
+    probes = [q, *terms]
+    # 这几次探测彼此独立，串行跑等于把延迟乘上探测词数（实测单次召回 ~1.6s，
+    # 5 个词就是一次 gate 的几乎全部耗时）。并行后总延迟约等于最慢的那一次。
+    # 结果与串行**完全等价**：下面按 (source, id) 去重只保留最高分，与到达顺序无关。
+    # （2026-11-20：先试过「裁候选池」的两阶段，2x 但会换掉 3/20 条 top1，已弃用。）
+    collected: list[dict] = []
+    # MEM_RECALL_WORKERS=1 可强制回退串行（对拍基线用）。
+    workers = min(4, len(probes))
+    _w_env = os.environ.get("MEM_RECALL_WORKERS")
+    if _w_env and _w_env.strip().isdigit():
+        workers = max(1, int(_w_env))
+    if len(probes) == 1 or workers <= 1:
+        for term in probes:
+            collected.extend(
+                search_personal(term, user_id, _GATE_CANDIDATES_PER_TERM, include_pending)
+            )
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as probe_pool:
+            futures = [
+                probe_pool.submit(
+                    search_personal, term, user_id, _GATE_CANDIDATES_PER_TERM, include_pending
+                )
+                for term in probes
+            ]
+            for future in futures:
+                try:
+                    collected.extend(future.result())
+                except Exception:
+                    # 单个探测词查挂了不该拖垮整次召回，其余词的结果照用。
+                    continue
     seen: dict[tuple, dict] = {}
-    for term in [q, *terms]:
-        for r in search_personal(term, user_id, _GATE_CANDIDATES_PER_TERM, include_pending):
-            key = (r.get("source"), r.get("id"))
-            if conversation_id and r.get("id") == conversation_id:
-                continue
-            snippet = (r.get("snippet") or "").lstrip()
-            if snippet.startswith("You are the ") or snippet.startswith("You are a "):
-                continue
-            prev = seen.get(key)
-            if prev is None or float(r.get("score") or 0) > float(prev.get("score") or 0):
-                seen[key] = r
+    for r in collected:
+        key = (r.get("source"), r.get("id"))
+        if conversation_id and r.get("id") == conversation_id:
+            continue
+        snippet = (r.get("snippet") or "").lstrip()
+        if snippet.startswith("You are the ") or snippet.startswith("You are a "):
+            continue
+        prev = seen.get(key)
+        if prev is None or float(r.get("score") or 0) > float(prev.get("score") or 0):
+            seen[key] = r
 
     now = datetime.now(timezone.utc)
     ranked: list[dict] = []
@@ -2360,54 +2525,62 @@ def select_recall(query: str, user_id: str, limit: int = 5,
         ranked.append(item)
     ranked.sort(key=lambda r: r["recall_score"], reverse=True)
 
-    # 相关度下限（2026-11-19 加）：以前不管分数多低都塞满 3 条，于是 0.3 分的
-    # 无关会话也进注入，用户看到的就是「完全没关系」。现在按「绝对下限 + 相对最佳
-    # 分数的比例」双重过滤：一条都不够就返回空，让 gate 输出「本轮没有相关记忆」。
-    if ranked:
-        try:
-            abs_floor = float(os.getenv("MEM_GATE_MIN_SCORE", "2.0") or 2.0)
-        except (TypeError, ValueError):
-            abs_floor = 2.0
-        try:
-            ratio = float(os.getenv("MEM_GATE_MIN_RATIO", "0.22") or 0.22)
-        except (TypeError, ValueError):
-            ratio = 0.22
-        best = float(ranked[0]["recall_score"])
-        floor = max(abs_floor, best * ratio)
-        ranked = [r for r in ranked if float(r["recall_score"]) >= floor]
+    # 相关度下限按来源分别算：会话分数常常远高于文档，用同一个 best 会把
+    # 结构化文档全部挤掉。文档 0.35/30%，会话 0.8/25%，各管各的。
+    def _floor(rows: list[dict], absolute: float, ratio: float) -> list[dict]:
+        if not rows:
+            return []
+        best = float(rows[0]["recall_score"])
+        return [r for r in rows if float(r["recall_score"]) >= max(absolute, best * ratio)]
 
     state_hits = [r for r in ranked if _is_state_doc(r) and _title_hit(r, q)]
-    normal = [r for r in ranked if not _is_state_doc(r)]
+    doc_ranked = [r for r in ranked
+                  if r.get("source") == "mem.doc"
+                  and str(r.get("kind") or "") not in ("rule", "redline")
+                  and not _is_state_doc(r)]
+    conv_ranked = [r for r in ranked if r.get("source") == "mem.conv"]
+    docs = _floor(doc_ranked, 0.35, 0.30)
+    convs = _floor(conv_ranked, 0.80, 0.25)
 
     picked: list[dict] = []
-    n_doc = n_conv = 0
-    for r in normal:
-        if r.get("source") == "mem.doc":
-            if n_doc >= _GATE_DOC_QUOTA:
-                continue
-            n_doc += 1
-        else:
-            if n_conv >= _GATE_CONV_QUOTA:
-                continue
-            n_conv += 1
-        picked.append(r)
+    for r in docs:
         if len(picked) >= limit:
-            return picked
-    # 状态文件是最后手段：只在 query 明确命中标题词时补 1 条（不进 top3 的前两位）
+            break
+        item = dict(r)
+        item["recall_mode"] = "structured"
+        picked.append(item)
+
+    # 文档不足 2 条才降级到会话；会话只补缺口，不再和文档抢配额。
+    # 2026-11-25 用户定：自动注入不再查会话（会话只走显式 conv_search）。
+    # MEM_CONV_RECALL=0 关闭；默认仍为 1，老部署行为不变。
+    conv_recall = os.environ.get("MEM_CONV_RECALL", "1").strip().lower() not in (
+        "0", "off", "false", "no")
+    if conv_recall and len(picked) < min(2, limit):
+        for r in convs:
+            if len(picked) >= limit:
+                break
+            item = dict(r)
+            item["recall_mode"] = "conversation_fallback"
+            picked.append(item)
+
     if state_hits and len(picked) < limit:
-        picked.append(state_hits[0])
+        item = dict(state_hits[0])
+        item["recall_mode"] = "state"
+        picked.append(item)
     return picked
 
 
 def _gate_log(user_id: str, source: str, conversation_id: str, turn: int | None,
               query: str, merged: list[dict], injected_chars: int, latency_ms: int,
               ok: bool = True, error: str = "", stage_ms: dict | None = None,
-              slow: bool = False) -> int:
+              slow: bool = False, recall_mode: str = "") -> int:
     """Best-effort recall log row; never raise into the gate path.
 
     2026-11-18：新增 stage_ms（阶段耗时）与 slow（>=9500ms 危险区），并返回行 id——
     端点层拿到 id 后可以补一条「客户端已断开」（client_gone），把
     「服务端跑完了但客户端早走了」这种同一次调用两边口径不一致的情况记清楚。
+    2026-11-20：新增 recall_mode（structured / conversation_fallback / rules_only / empty，
+    与 gate 返回体同名同义）——回写闸门 _stale_writeback 靠它找「用了会话兜底但没沉淀」的轮次。
     """
     hit_ids = [str(r.get("id")) for r in merged if r.get("id")]
     hit_scores = [round(float(r["score"]), 6) for r in merged
@@ -2418,8 +2591,8 @@ def _gate_log(user_id: str, source: str, conversation_id: str, turn: int | None,
                 cur.execute(
                     """insert into mem.gate_log
                        (user_id,source,conversation_id,turn,query,query_hash,hit_ids,
-                        hit_scores,count,injected_chars,latency_ms,ok,error,stage_ms,slow)
-                       values (%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s::jsonb,%s)
+                        hit_scores,count,injected_chars,latency_ms,ok,error,stage_ms,slow,recall_mode)
+                       values (%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
                        returning id""",
                     (user_id, (source or "gate")[:64], conversation_id or "", turn,
                      (query or "")[:4000], _digest(query or ""),
@@ -2427,7 +2600,8 @@ def _gate_log(user_id: str, source: str, conversation_id: str, turn: int | None,
                      json.dumps(hit_scores),
                      len(merged), int(injected_chars), int(latency_ms),
                      bool(ok), (error or "")[:500],
-                     json.dumps(stage_ms or {}, ensure_ascii=False), bool(slow)),
+                     json.dumps(stage_ms or {}, ensure_ascii=False), bool(slow),
+                     (recall_mode or "")[:32]),
                 )
                 row = cur.fetchone()
             c.commit()
@@ -2455,6 +2629,62 @@ def mark_gate_client_gone(log_id: int) -> bool:
 
 # 客户端 10s 超时的危险区阈值：>= 这个值的请求单独标 slow，便于看趋势。
 GATE_SLOW_MS = 9500
+
+# ---------------------------------------------------------------------------
+# 回写闸门（2026-11-20，MEMORY-FLYWHEEL.md「下一轮」第 2 条落地）：
+#   某轮 gate 用了历史会话兜底（recall_mode='conversation_fallback'）之后，
+#   如果直到现在都没有任何 decision/rule/redline/postmortem 写回（mem.doc），
+#   下一轮 gate 就在 extract_hint 里点名催沉淀——L3 抽取回写不靠自觉，靠闸门提醒。
+#   判定细节：
+#   - 只看最近 _FB_STALE_HOURS 小时内的兜底轮，更老的说明对话已经翻篇，不再催；
+#   - 「有回写」= 该兜底轮 created_at 之后 mem.doc 里有 kind∈沉淀类的 update/insert；
+#   - 排除该轮 hit_ids：core 注入会对命中文档 touch updated_at，不排除会把
+#     「touch 了一下」误判成「写了结论」；
+#   - 任何查询异常一律吞掉返回 None——闸门永不拖死 gate 主路径。
+# ---------------------------------------------------------------------------
+_FB_STALE_HOURS = 36
+_SETTLE_KINDS = ("decision", "rule", "redline", "postmortem")
+
+
+def _stale_writeback(user_id: str) -> dict | None:
+    """最近一次「用了会话兜底但至今没沉淀」的 gate 轮。
+
+    返回 {"log_id": int, "at": iso, "query": 截断原文}；没有未沉淀的兜底轮返回 None。
+    """
+    try:
+        with _conn(MEM_DSN) as c:
+            with c.cursor() as cur:
+                cur.execute(
+                    f"""select id, created_at, hit_ids, query from mem.gate_log
+                       where user_id = %s and ok
+                         and recall_mode = 'conversation_fallback'
+                         and created_at > now() - interval '{_FB_STALE_HOURS} hours'
+                       order by created_at desc limit 1""",
+                    (user_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                log_id, fb_at, hit_ids, fb_query = row
+                settle_ids = [h for h in (hit_ids or []) if isinstance(h, str)]
+                cur.execute(
+                    """select count(*) from mem.doc
+                       where user_id = %s
+                         and kind = any(%s)
+                         and updated_at > %s
+                         and path not like '%%/rejected/%%'
+                         and path <> all(%s)""",
+                    (user_id, list(_SETTLE_KINDS), fb_at, settle_ids),
+                )
+                if cur.fetchone()[0]:
+                    return None  # 兜底之后已经有沉淀，飞轮在转，不打扰
+                return {
+                    "log_id": int(log_id),
+                    "at": fb_at.isoformat() if fb_at else "",
+                    "query": (fb_query or "")[:80],
+                }
+    except Exception:
+        return None
 
 
 def gate_stats(hours: int = 24) -> dict:
@@ -2575,28 +2805,81 @@ def _rule_hit(rec: dict[str, Any], query: str, project: str = "") -> bool:
     if project and str(rec.get("project") or "").lower() == project.lower():
         return True
     terms = [t for t in re.split(r"[\s,，。;；、/|]+", q) if len(t) >= 2]
-    return any(t in blob for t in terms)
+    if any(t in blob for t in terms):
+        return True
+    # 中文兜底（2026-11-20）：中文 query 没有空格/标点时上面按分隔符切词会切出
+    # 「整句」一个 term，`整句 in blob` 恒 False——topics 匹配在中文下形同虚设。
+    # topics 是规则作者显式声明的检索词，整词出现在 query 里即算命中，误报可控。
+    return any(str(t).lower() in q and len(str(t)) >= 2 for t in (rec.get("topics") or []))
+
+
+# gate 规则注入上限（2026-11-20 由 5 扩到 8；2026-11-26 再扩到 12）：规则层已有 6 条 pinned，5 条上限会把
+# 后写的规则静默截掉（新规则写了却不生效，比不写还糟）。命中优先见 _gate_rule_items。
+# 2026-11-26 新增 mandatory 字段（用户要求「强制规则，不算个数，不会被淹没掉」）：
+# mandatory=True 的规则**独立占席，完全不参与 _GATE_RULE_MAX 计数**，也不按时间被后浪挤掉。
+# 与旧的 _META_RULE_TITLES 白名单相比，mandatory 是数据字段而不是标题硬编码——
+# 白名单靠猜标题关键字，改个标题就失效；字段写在库里，改不动、跑不掉。
+_GATE_RULE_MAX = 12
+# 兼容保留：老记录没有 mandatory 字段时，仍按标题关键词兜底认定元规则。
+_META_RULE_TITLES = ("RSI", "做事顺序", "先体检再执行", "未决策先提示")
+
+
+def _is_mandatory(rec: dict) -> bool:
+    """强制规则判定：优先认库里的 mandatory 字段，老记录回退到标题关键词。
+
+    2026-11-26：用户明确要「一个字段」，不再靠标题猜。字段是权威来源；
+    白名单只用于兼容此前用 remember(kind=rule) 写入、还没补字段的三条元规则。
+    """
+    if rec.get("mandatory"):
+        return True
+    return any(kw in (rec.get("title") or "") for kw in _META_RULE_TITLES)
 
 
 def _gate_rule_items(user_id: str, query: str, project: str = "") -> list[dict[str, Any]]:
-    """已批准的规则无条件注入；pinned/priority/项目命中决定顺序，最多 5 条。"""
-    rows = [r for r in _rules.active(user_id) if r.get("kind") == "rule"]
+    """已批准的规则注入；mandatory 强制规则独立占席 + 命中规则优先 + 其余按排序填充。
+
+    排序口径：mandatory > pinned > redline > 命中 > priority > 时间。
+    入选口径（2026-11-26 改动）：
+      1) mandatory 规则全量入选，**不占 _GATE_RULE_MAX 名额**——不被任何上限淹没；
+      2) 剩余名额里，命中规则最多占一半，其余按全局排序填；
+    这样「规则一多就把元规则挤到第 40 名」的问题从结构上不再可能发生。
+    """
+    rows = [r for r in _rules.active(user_id) if r.get("kind") in ("rule", "redline")]
     if not rows:
         return []
     for rec in rows:
         rec["_match"] = _rule_hit(rec, query, project)
-    rows.sort(key=lambda r: (bool(r.get("pinned")), bool(r.get("_match")),
+    rows.sort(key=lambda r: (bool(r.get("mandatory")), bool(r.get("pinned")),
+                             r.get("kind") == "redline",
+                             bool(r.get("_match")),
                              int(r.get("priority") or 0), str(r.get("ts") or "")),
               reverse=True)
+
+    mandatory = [r for r in rows if _is_mandatory(r)]
+    rest_all = [r for r in rows if not _is_mandatory(r)]
+    matched = [r for r in rest_all if r.get("_match")]
+    rest = [r for r in rest_all if not r.get("_match")]
+
+    # 命中规则占普通名额的一半，其余按全局排序填充（名额不含 mandatory）
+    picked = matched[:_GATE_RULE_MAX // 2]
+    picked += rest[:_GATE_RULE_MAX - len(picked)]
+    picked += mandatory  # 强制规则无条件入选，独立于名额之外
+    picked.sort(key=lambda r: (bool(r.get("mandatory")), bool(r.get("pinned")),
+                               r.get("kind") == "redline",
+                               bool(r.get("_match")),
+                               int(r.get("priority") or 0), str(r.get("ts") or "")),
+                reverse=True)
     items = []
-    for rec in rows[:5]:
+    for rec in picked:
+        kind = rec.get("kind") or "rule"
         items.append({
-            "scope": "personal", "type": "rule", "source": "mem.doc", "kind": "rule",
+            "scope": "personal", "type": kind, "source": "mem.doc", "kind": kind,
             "id": rec.get("path"), "title": rec.get("title") or "",
             "snippet": _snippet(rec.get("summary") or "", 900),
             "score": 100.0 + float(rec.get("priority") or 0),
             "priority": int(rec.get("priority") or 0),
             "pinned": bool(rec.get("pinned")),
+            "mandatory": _is_mandatory(rec),
             "project": rec.get("project") or "",
             "topics": rec.get("topics") or [],
             "match": bool(rec.get("_match")),
@@ -2607,27 +2890,99 @@ def _gate_rule_items(user_id: str, query: str, project: str = "") -> list[dict[s
 def _render_rule_block(items: list[dict[str, Any]]) -> str:
     if not items:
         return ""
-    lines = ["## 规则（最高优先级，先于检索结果；已由 AI 自审/人工批准）"]
+    lines = ["## 规则/红线（最高优先级，先于检索结果；已由 AI 自审/人工批准）"]
     used = len(lines[0])
     for i, item in enumerate(items, 1):
-        mark = " pin" if item.get("pinned") else ""
-        line = (f"{i}. [rule/{item.get('priority')}{mark}] {item.get('title')}\n"
+        tag = " 强制" if item.get("mandatory") else (" pin" if item.get("pinned") else "")
+        kind = item.get("kind") or "rule"
+        line = (f"{i}. [{kind}/{item.get('priority')}{tag}] {item.get('title')}\n"
                 f"   {_snippet(item.get('snippet') or '', 800)}")
-        if used + len(line) > 2400 and i > 1:
+        if used + len(line) > 3600 and i > 1:
             break
         lines.append(line)
         used += len(line) + 1
     return "\n".join(lines)
 
 
+def _nav_context(issue: dict, user_id: str, query: str, limit: int = 5) -> list[dict]:
+    """L1 命中后取料：在该事项挂着的文档里按相关度挑，不扫全库。
+
+    两段查询：
+      1) 只取 path+title 做相关性排序（轻）；
+      2) 只取前 limit 条取正文（重）。
+    2026-11-20：首版直接取 links 里最后 5 条，等于「顺藤摸瓜」摸到藤的任意一段——
+    主题下挂 262 篇，随机取 5 篇当然不相关。必须按 query 挑。
+    """
+    iid = issue.get("issue_id")
+    ids: list[str] = []
+    for rec in _issues.folded_links():
+        if rec.get("issue_id") != iid:
+            continue
+        if (rec.get("status") or "active") != "active":
+            continue
+        eid = rec.get("entity_id")
+        if eid and eid not in ids:
+            ids.append(eid)
+    if not ids:
+        return []
+
+    q_grams = _issues._text_grams(query)
+    with _conn(MEM_DSN) as cc:
+        with cc.cursor() as cur:
+            cur.execute(
+                "select path, coalesce(title,''), kind, updated_at from mem.doc "
+                "where path = any(%(ids)s) and user_id = %(uid)s "
+                "  and path not like '%%/pending/%%' and path not like '%%/rejected/%%'",
+                {"ids": ids, "uid": user_id},
+            )
+            head_rows = cur.fetchall()
+
+        if not head_rows:
+            return []
+        scored = []
+        for row in head_rows:
+            cov = _issues._coverage(q_grams, _issues._text_grams(row[1]))
+            scored.append((cov, row))
+        scored.sort(key=lambda x: (x[0], str(x[1][3] or "")), reverse=True)
+        picked = [row for cov, row in scored[:limit] if cov > 0] or \
+                 [row for _, row in scored[:limit]]
+
+        out: list[dict] = []
+        with cc.cursor() as cur:
+            cur.execute(
+                "select path, kind, title, body, updated_at from mem.doc "
+                "where path = any(%(ids)s) and user_id = %(uid)s",
+                {"ids": [r[0] for r in picked], "uid": user_id},
+            )
+            by_path = {r[0]: r for r in cur.fetchall()}
+        for row in picked:
+            full = by_path.get(row[0])
+            if not full:
+                continue
+            at = full[4].isoformat() if full[4] else None
+            out.append({
+                "scope": "personal", "source": "mem.doc", "kind": full[1],
+                "id": full[0], "title": full[2] or "",
+                "snippet": _snippet(full[3]), "date": at, "at": at,
+                "score": 1.0, "recall_mode": "navigated", "issue": iid,
+            })
+    return out
+
+
 def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = "",
          role: str = "user", limit: int = 5, turn: int | None = None,
-         include_pending: bool = False, log_sink: dict | None = None) -> dict:
+         include_pending: bool = False, log_sink: dict | None = None,
+         mode: str = "") -> dict:
     """Blocking pre-answer gate: log the prompt, retrieve context, return it.
 
     2026-11-18：按阶段计时（ingest / recall / core / assemble / log）写进 gate_log.stage_ms，
     端点层可据此补 client_gone；log_sink 用于把 gate_log 行 id 传回端点（不改进 HTTP 响应体）。
+    2026-11-27：mode="fast" 走 L1 索引快车道（只出 规则/事项/文档 的标题+描述+路径，
+    不扫正文，目标 <1s）；默认空串仍走原来的全文召回，老客户端行为不变。
     """
+    if (mode or "").strip().lower() in ("fast", "l1", "index"):
+        return gate_fast(query, user_id, source, conversation_id, role, limit,
+                         include_pending, log_sink)
     t0 = time.monotonic()
     stages: dict[str, int] = {}
 
@@ -2648,7 +3003,31 @@ def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = 
             event = ingest_event(source, conversation_id, role, q, title="", meta={"gate": True})
             trace = event.get("event_id")
         lap = _lap("ingest", lap)
-        merged = select_recall(q, user_id, limit, conversation_id, include_pending)
+        # ── L1 事项导航（2026-11-20）─────────────────────────────────────
+        # 先认事项，命中且卡里料够（≥2 条关联）就按 path 精确取料，不再全库召回。
+        # 用户的选择是「命中就跳过全文」；卡不满时自动下探，宁可慢也绝不甩空卡。
+        # MEM_NAV=0 可一键退回纯全文召回（导航层出问题时的回退开关）。
+        nav_issue: dict[str, Any] | None = None
+        if os.environ.get("MEM_NAV", "1").strip() != "0":
+            try:
+                _nav = _issues.navigate(q, limit=1, include_cards=True)
+                if _nav.get("matched") and _nav.get("issues"):
+                    _cand = _nav["issues"][0]
+                    if sum((_cand.get("counts") or {}).values()) >= 2:
+                        _nav_items = _nav_context(_cand, user_id, q, limit)
+                        if _nav_items:
+                            nav_issue = _cand
+                            merged = _nav_items
+                            # 归位飞轮的入口：记住这一轮在问哪个事项。
+                            try:
+                                _issues.note_nav_hit(
+                                    conversation_id, _cand.get("issue_id") or "", q)
+                            except Exception:
+                                pass
+            except Exception:
+                nav_issue = None  # 导航层出任何问题都退回原召回路径
+        if not merged:
+            merged = select_recall(q, user_id, limit, conversation_id, include_pending)
         lap = _lap("recall", lap)
         # P5 core 常驻（零 DDL）：不管检索有没有命中，core 条目无条件进上下文。
         # 2026-11-17 加字符预算：先按 last_hit 倒序（最新的优先占预算）→ budget() 截断
@@ -2708,22 +3087,138 @@ def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = 
                 merged = [r for r in merged if r.get("id") not in rule_ids]
         except Exception:
             rule_items = []
+        # 规则已命中时，历史会话不再是「没事实可查」的兜底，不再塞会话。
+        if any(r.get("match") for r in rule_items):
+            merged = [r for r in merged if r.get("recall_mode") != "conversation_fallback"]
         context = _build_context(merged)
+        nav_block = ""
+        if nav_issue:
+            nav_block = ("## 事项导航（L1 · 已按事项取料，本轮未全库扫描）\n"
+                         + str(nav_issue.get("card") or ""))
+            # 继承父级（2026-11-20）：命中叶子节点时把祖先链带进来，
+            # 这才是「顺藤摸瓜」——先知道自己在哪一支，再看这一支下的料。
+            try:
+                anc = _issues.render_ancestor_block(nav_issue.get("path") or "")
+                if anc:
+                    nav_block += "\n\n" + anc
+            except Exception:
+                pass
+            context = nav_block + "\n\n" + context
         rule_block = _render_rule_block(rule_items)
         if rule_block:
             context = rule_block + "\n\n" + context
         if proj.get("matched"):
             context = proj["block"] + "\n\n" + context
+        # 待审区可见性（2026-11-26 用户定）：
+        # 原来待审条目对 gate 完全不可见（include_pending 默认 False），等于「写进去了但没人看得见」，
+        # 卡在待审区 33 小时的结论对后续所有 AI 都是黑洞。这里改成「即使未审核也列出来」：
+        # 不把正文塞进上下文（未审核内容不该当事实用），但**必须让 AI 知道自己漏了什么**，
+        # 并在有积压时明确提示「这批还没决策，需要用户拍板或自审转正」。
+        try:
+            _pend = pending_summary(user_id)
+            _pc = int(_pend.get("count") or 0)
+            if _pc > 0:
+                _age = _pend.get("oldest_age_hours")
+                _plines = ["", "## 待审区未决策条目（尚未审核，不可当作既定事实）",
+                           f"当前 {_pc} 条待审" + (f"，最老一条已积压 {_age} 小时" if _age else "")
+                           + "。这些结论**对所有 AI 可见但未经审核**——引用前必须说明「未审核」，"
+                             "不要当成已确认的事实。"]
+                for _s in (_pend.get("samples") or [])[:5]:
+                    _plines.append(f" · [{_s.get('kind') or '?'}] {(_s.get('title') or '')[:70]}")
+                if _pc > len(_pend.get("samples") or []):
+                    _plines.append(f" · …另有 {_pc - len(_pend.get('samples') or [])} 条")
+                if _age and float(_age) >= 24:
+                    _plines.append("积压已超 24 小时：**先提醒用户做决策**（有未决策项先提示，"
+                                   "别自己替他拍板），需要转正的走 review(pass)，"
+                                   "需要人拍的明确列出来问。")
+                context = context + "\n".join(_plines)
+        except Exception:
+            pass  # 待审提示失败不能拖死本轮检索
+        # 维护欠账提示（2026-11-20，用户定）：维护不靠后台定时，也不靠面板按钮，
+        # 而是由对话里的 AI 在合适时机主动做。这句话就是「该做了」的信号。
+        # 放在上下文末尾（最低优先级），短、可忽略，但有欠账时一定看得见。
+        try:
+            _debt = _issues.pending_maintenance()
+            _bits = []
+            if _debt.get("fragments"):
+                _bits.append(f"{_debt['fragments']} 条碎片事项没有归到树里")
+            if _debt.get("bad_nodes"):
+                _bits.append(f"{_debt['bad_nodes']} 个树节点 path 不合法")
+            # 复盘欠账（2026-11-20）：定时任务在电脑没开时不会触发，
+            # 所以「≥2 天没复盘」要在打开时就提示，别让间隔越拖越长。
+            try:
+                from . import actions as _act
+                _gap = _act.days_since("review")
+                if _gap is None:
+                    _bits.append("还没做过记忆复盘")
+                elif _gap >= 2:
+                    _bits.append(f"已经 {_gap:.0f} 天没做记忆复盘")
+            except Exception:
+                pass
+            if _bits:
+                _lines = ["", "## 记忆维护欠账（做完当前任务后顺手处理，别中途打断）",
+                          "检测到 " + "、".join(_bits) + "。"]
+                _frags = []
+                try:
+                    _frags = _issues.fragment_titles(5)
+                except Exception:
+                    _frags = []
+                if _frags:
+                    _lines.append("未归位的碎片：")
+                    for _f in _frags:
+                        _lines.append(f" · {_f['id']}  {_f['title']}")
+                    try:
+                        _branches = _issues.branch_list(24)
+                    except Exception:
+                        _branches = []
+                    if _branches:
+                        _lines.append("可用分支：" + "、".join(_branches))
+                    _lines.append("语义归位**不需要额外调模型**——你自己判断该挂哪一支，"
+                                  "直接调 memory_attach(issue_id, path) 落位；"
+                                  "拿不准就跳过，别硬塞。")
+                _lines.append("复盘欠账：告诉用户「该做一次复盘了」，并说明会新开一个会话来跑"
+                              "（不占当前任务）。")
+                context = context + "\n".join(_lines)
+        except Exception:
+            pass  # 欠账提示失败绝不能影响本轮检索
         lap = _lap("assemble", lap)
         latency = _gate_elapsed_ms(t0)
+        structured = sum(1 for r in merged if r.get("recall_mode") == "structured")
+        fallback = any(r.get("recall_mode") == "conversation_fallback" for r in merged)
+        navigated = any(r.get("recall_mode") == "navigated" for r in merged)
+        recall_mode = ("navigated" if navigated and not fallback else
+                       "structured" if structured and not fallback else
+                       "conversation_fallback" if fallback else
+                       "rules_only" if rule_items else "empty")
         logged = [*rule_items, *merged]
         log_id = _gate_log(user_id, source, conversation_id, turn, q, logged, len(context),
-                           latency, stage_ms=stages, slow=latency >= GATE_SLOW_MS)
+                           latency, stage_ms=stages, slow=latency >= GATE_SLOW_MS,
+                           recall_mode=recall_mode)
         stages["log"] = _gate_elapsed_ms(lap)
         if log_sink is not None:
             log_sink["id"] = log_id
+        # 回写闸门：本轮结果先算好，再查有没有「上一轮兜底了却没沉淀」的欠账。
+        # 闸门查询放日志之后，就算它挂了也不影响本轮返回。
+        stale = _stale_writeback(user_id)
+        extract_hint = ""
+        if fallback:
+            extract_hint = ("本轮用了历史会话兜底。请把本轮确认的事实/决策用 "
+                            "remember(kind='decision'|'rule', anchor='conv_id#seq') 写回；"
+                            "只写结论，不写摘要。")
+            if stale:
+                extract_hint = (f"注意：{stale['at']} 的上一轮 gate（query≈「{stale['query']}」）"
+                                "用了历史会话兜底，至今没有 decision/rule 回写沉淀。"
+                                "请先 remember 沉淀上一轮结论，再继续本任务。"
+                                ) + extract_hint
+        elif stale:
+            extract_hint = (f"上一轮 gate（{stale['at']}，query≈「{stale['query']}」）"
+                            "用了历史会话兜底，至今没有 decision/rule 回写。"
+                            "请先用 remember(kind='decision'|'rule', anchor=...) 沉淀上一轮结论，"
+                            "再继续本任务（文档飞轮第 4 步，不可跳过）。")
         return {"ok": True, "trace_id": trace, "query": q, "count": len(merged),
                 "rule_count": len(rule_items), "rules": rule_items,
+                "recall_mode": recall_mode, "fallback_used": fallback,
+                "extract_hint": extract_hint, "stale_writeback": bool(stale),
                 "results": merged, "context": context,
                 "project_reads": {k: proj.get(k) for k in ("matched", "project", "hits", "reads")}}
     except Exception as e:
@@ -2737,12 +3232,260 @@ def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = 
 
 
 # ---------------------------------------------------------------------------
+# L1 索引快车道（2026-11-27，用户定）
+#   原逻辑：每轮 gate 对 mem.doc 全文 + mem.conv 做多词 ILIKE/gram 扫描（实测
+#   recall 阶段 P90 1.5s、P99 11s，插件 2s 超时就是这么被打穿的）。
+#   新逻辑：规则/事项/文档 都只用「标题 + 描述」建内存索引（4497 篇约 1MB，
+#   启动后首查建索引 ~100ms，之后按 stamp 变化重建），gate 只返回索引条目 +
+#   路径；正文由调用方按需 doc_get(path)。目标 P50 <150ms、P99 <800ms。
+# ---------------------------------------------------------------------------
+_FAST_CACHE: dict[str, Any] = {"stamp": None, "rows": [], "idf": {}, "at": 0.0}
+_FAST_TTL_SECONDS = 60.0
+_FAST_COVER_FLOOR = 0.18
+_FAST_RULE_MAX = 3
+_FAST_DOC_K = 6
+
+
+def _fast_norm(text: str) -> str:
+    return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", " ", (text or "").lower()).strip()
+
+
+def _fast_grams(text: str) -> set[str]:
+    t = _fast_norm(text).replace(" ", "")
+    if not t:
+        return set()
+    if len(t) < 2:
+        return {t}
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def _fast_index(user_id: str) -> dict[str, Any]:
+    """标题+描述的内存索引；stamp（条数+最新更新时间）变了才重建。"""
+    now = time.monotonic()
+    try:
+        with _conn(MEM_DSN) as c:
+            with c.cursor() as cur:
+                cur.execute(
+                    "select count(*), coalesce(max(updated_at)::text, '') from mem.doc "
+                    "where user_id=%s and path not like '%%/pending/%%' "
+                    "and path not like '%%/rejected/%%'",
+                    (user_id,),
+                )
+                stamp = cur.fetchone()
+    except Exception:
+        stamp = None
+    if (stamp and stamp == _FAST_CACHE["stamp"] and _FAST_CACHE["rows"]
+            and now - _FAST_CACHE["at"] < _FAST_TTL_SECONDS):
+        return _FAST_CACHE
+    rows: list[dict[str, Any]] = []
+    df: dict[str, int] = {}
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            cur.execute(
+                "select path, kind, title, "
+                "regexp_replace(substr(body, 1, 400), '\\s+', ' ', 'g'), updated_at "
+                "from mem.doc where user_id=%s and path not like '%%/pending/%%' "
+                "and path not like '%%/rejected/%%'",
+                (user_id,),
+            )
+            raw = cur.fetchall()
+    for (path, kind, title, desc, at) in raw:
+        d = re.sub(r"^[#>*\-\s]+", "", (desc or "").strip())[:240]
+        tg = _fast_grams(title)
+        dg = _fast_grams(d)
+        for g in tg | dg:
+            df[g] = df.get(g, 0) + 1
+        rows.append({"path": path, "kind": kind or "", "title": title or "",
+                     "desc": d, "at": at, "tg": tg, "dg": dg})
+    n = max(1, len(rows))
+    idf = {g: math.log((n + 1) / (v + 0.5)) + 0.5 for g, v in df.items()}
+    _FAST_CACHE.update({"stamp": stamp, "rows": rows, "idf": idf, "at": now})
+    return _FAST_CACHE
+
+
+def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str, Any]]:
+    """只比标题+描述：cover = (3×标题覆盖 + 1×描述覆盖) / 查询权重，再乘 kind 权重与时间衰减。"""
+    qg = _fast_grams(query)
+    if not qg:
+        return []
+    cache = _fast_index(user_id)
+    idf = cache["idf"]
+    total = sum(idf.get(g, 0.2) for g in qg) or 1.0
+    now = datetime.now(timezone.utc)
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for r in cache["rows"]:
+        if r["kind"] in ("rule", "redline"):
+            continue
+        if str(r["path"]).startswith(_STATE_PATH_PREFIXES):
+            continue
+        tw = sum(idf.get(g, 0.2) for g in (qg & r["tg"]))
+        dw = sum(idf.get(g, 0.2) for g in (qg & r["dg"]))
+        cover = (3.0 * tw + dw) / total
+        if cover < _FAST_COVER_FLOOR:
+            continue
+        score = cover * _KIND_WEIGHT.get(r["kind"] or "", 1.0) * _recall_decay(
+            {"date": r["at"].isoformat() if r["at"] else ""}, now)
+        scored.append((score, r))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    out: list[dict[str, Any]] = []
+    for score, r in scored[:k]:
+        at = r["at"].isoformat() if r["at"] else None
+        out.append({
+            "scope": "personal", "source": "mem.doc", "kind": r["kind"],
+            "id": r["path"], "title": r["title"], "snippet": _snippet(r["desc"], 140),
+            "date": at, "at": at, "anchor": _anchor("mem.doc", r["path"], at=at),
+            "score": round(float(score), 4), "recall_mode": "fast_index",
+        })
+    return out
+
+
+def gate_fast(query: str, user_id: str, source: str = "gate", conversation_id: str = "",
+              role: str = "user", limit: int = 5, include_pending: bool = False,
+              log_sink: dict | None = None) -> dict:
+    """L1 快车道：只出索引（规则全文截断 + 事项卡 + 文档标题/描述/路径）。"""
+    t0 = time.monotonic()
+    stages: dict[str, int] = {}
+
+    def _lap(name: str, since: float) -> float:
+        stages[name] = _gate_elapsed_ms(since)
+        return time.monotonic()
+
+    q = (query or "").strip()
+    if not q:
+        raise ValueError("query 不能为空")
+    limit = max(1, min(int(limit), 10))
+    lap = t0
+    trace = None
+    if conversation_id:
+        try:
+            event = ingest_event(source, conversation_id, role, q, title="", meta={"gate": "fast"})
+            trace = event.get("event_id")
+        except Exception:
+            trace = None
+    lap = _lap("ingest", lap)
+
+    proj: dict[str, Any] = {"matched": False, "project": "", "reads": []}
+    try:
+        proj = _projects.match(q)
+    except Exception:
+        pass
+    _lap("project", lap)
+
+    rules: list[dict[str, Any]] = []
+    try:
+        rules = _gate_rule_items(user_id, q, proj.get("project") or "")
+    except Exception:
+        rules = []
+    lap = _lap("rules", lap)
+
+    issue: dict[str, Any] | None = None
+    try:
+        nav = _issues.navigate(q, limit=2, include_cards=True)
+        if nav.get("matched") and nav.get("issues"):
+            issue = nav["issues"][0]
+            try:
+                _issues.note_nav_hit(conversation_id, issue.get("issue_id") or "", q)
+            except Exception:
+                pass
+    except Exception:
+        issue = None
+    lap = _lap("issue", lap)
+
+    docs: list[dict[str, Any]] = []
+    try:
+        docs = _fast_docs(user_id, q, k=max(3, min(limit, 5)))
+    except Exception:
+        docs = []
+    lap = _lap("docs", lap)
+
+    shown_rules = rules[:_FAST_RULE_MAX]
+    lines: list[str] = [
+        "## 记忆门控（L1 索引 · 规则/事项/文档）",
+        "本块只给 标题+描述+路径（服务端 1 秒内出索引）。**要正文再按需取**："
+        "doc_get(path)，一次最多 2 篇；不要凭标题猜内容。",
+    ]
+    if shown_rules:
+        lines += ["", "## 规则/红线（最高优先级，先于检索结果；已审核）"]
+        for i, item in enumerate(shown_rules, 1):
+            tag = " 强制" if item.get("mandatory") else (" pin" if item.get("pinned") else "")
+            lines.append(f"{i}. [{item.get('kind')}/{item.get('priority')}{tag}] {item.get('title')}")
+            sn = _snippet(item.get("snippet") or "", 180).strip()
+            if sn:
+                lines.append(f"   {sn}")
+            if item.get("id"):
+                lines.append(f"   path: {item.get('id')}")
+    if issue:
+        lines += ["", "## 事项（当前属于哪一支）"]
+        card = str(issue.get("card") or "").strip()
+        head = f"- {issue.get('path') or '/'} · {issue.get('title') or ''}"
+        cnt = sum((issue.get("counts") or {}).values())
+        if cnt:
+            head += f"（关联 {cnt} 条）"
+        lines.append(head)
+        if card:
+            lines.append("  " + _snippet(card, 400).replace("\n", " "))
+    if docs:
+        lines += ["", "## 文档（按相关度；正文用 doc_get 按需取）"]
+        for d in docs:
+            lines.append(f"- [{d.get('kind')}] {d.get('title')}  |  {d.get('id')}")
+            if d.get("snippet"):
+                lines.append(f"  {d.get('snippet')}")
+    if not rules and not issue and not docs:
+        lines += ["", "（本轮索引无命中：换关键词再 gate 一次，或直接 doc_get 精确路径。）"]
+
+    try:
+        _pend = pending_summary(user_id)
+        _pc = int(_pend.get("count") or 0)
+        if _pc:
+            lines += ["", f"## 待审区：{_pc} 条未决策（未审核，不可当既定事实）"]
+            for _s in (_pend.get("samples") or [])[:3]:
+                lines.append(f" · [{_s.get('kind')}] {(_s.get('title') or '')[:60]}")
+    except Exception:
+        pass
+
+    context = "\n".join(lines)
+    lap = _lap("assemble", lap)
+    latency = _gate_elapsed_ms(t0)
+    stale = _stale_writeback(user_id)
+    extract_hint = ""
+    if stale:
+        extract_hint = (f"上一轮 gate（{stale['at']}，query≈「{stale['query']}」）用了历史会话兜底，"
+                        "至今没有 decision/rule 回写。请先用 remember 沉淀上一轮结论，再继续本任务。")
+    logged = [*rules, *docs]
+    if issue:
+        logged = [{"id": issue.get("issue_id"), "kind": "issue",
+                   "title": issue.get("title") or "", "score": 1.0}, *logged]
+    log_id = _gate_log(user_id, source, conversation_id, None, q, logged, len(context),
+                       latency, stage_ms=stages, slow=latency >= GATE_SLOW_MS,
+                       recall_mode="fast_index")
+    stages["log"] = _gate_elapsed_ms(lap)
+    if log_sink is not None:
+        log_sink["id"] = log_id
+    return {
+        "ok": True, "trace_id": trace, "query": q, "mode": "fast",
+        "count": len(docs), "rule_count": len(rules), "rules": shown_rules,
+        "issue": ({"issue_id": issue.get("issue_id"), "path": issue.get("path"),
+                   "title": issue.get("title"), "card": issue.get("card")} if issue else None),
+        "recall_mode": "fast_index", "fallback_used": False,
+        "extract_hint": extract_hint, "stale_writeback": bool(stale),
+        "results": docs, "context": context, "latency_ms": latency, "stage_ms": stages,
+        "protocol": "gate(fast) 只出索引 → 需要正文再 doc_get(path) → 收尾 remember + review(pass)",
+        "project_reads": {k: proj.get(k) for k in ("matched", "project", "hits", "reads")},
+    }
+
+
+# ---------------------------------------------------------------------------
 # v1 review-gated（2026-11-16，零 DDL）：
 #   remember 默认写 cloud/<user>/pending/...；检索默认排除 pending；
 #   review 通过才把 path 从 pending/ 移回正式区，并同步 mem.edge.src（图谱别断链）。
 # ---------------------------------------------------------------------------
 
-_ALLOWED_KINDS = {"event", "decision", "artifact", "entity", "belief", "metric", "rule"}
+# 2026-11-26 补 note：写入端一直接受 kind=note（审计过程记录/复核笔记都用它），
+# 但白名单里没有 → note 进 pending 后 100% 被判「kind 不在白名单」，写一条废一条，
+# 且只能堆在 rejected/ 里没法救。这是「只用不维护」的一个代码级证据：
+# 白名单和写入端从未对齐过。note 语义上等同「过程记录」，允许通过审核。
+_ALLOWED_KINDS = {"event", "decision", "artifact", "entity", "belief", "metric",
+                  "rule", "redline", "postmortem", "note"}
 # 出处检查（2026-11-17 扩形态）：只认 `session-xxx` / `文件:行号` / 命令原文的旧正则，
 # 会把「带仓库相对路径」的正经出处判成「无出处」——守库人 26 条待审里 17 条被迫走 force，
 # 闸门等于没有。所以按形态枚举，不再靠一套窄正则猜：

@@ -128,6 +128,14 @@ def _ua_of(request: Any) -> str:
         return ""
 
 
+def _xclient_of(request: Any) -> str:
+    """调用方自报的 x-client（ 2026-11-26：按 bot 认人靠这个，不靠 ua）。"""
+    try:
+        return _short(request.headers.get("x-client") or "", 80)
+    except Exception:
+        return ""
+
+
 # ── 身份（只解析一次，按 key 缓存；绝不记原文） ──────────────────────────────
 async def _resolve_user(key: str) -> tuple[dict[str, Any] | None, bool]:
     """返回 (user, 解析是否成功)。解析失败（库挂/超时）与「key 无效」分开记。"""
@@ -167,6 +175,7 @@ async def _identity(request: Any) -> dict[str, Any]:
         "auth": auth,
         "ip": _ip_of(request),
         "ua": _ua_of(request),
+        "xc": _xclient_of(request),
     }
 
 
@@ -275,7 +284,9 @@ class McpAuditMiddleware(Middleware):
         sid = _session_of(context, request)
         client, version, protocol = _client_of(context)
         meta = await _identity(request)
-        meta.update({"c": client, "cv": version, "pv": protocol})
+        # c 以前只来自 initialize 的 clientInfo；桥不发 clientInfo 时它是空的。
+        # 退到 x-client，才能做到「一轮对话后 c 非空且等于调用方自称」（ 2026-11-26）。
+        meta.update({"c": client or meta.get("xc", ""), "cv": version, "pv": protocol})
         try:
             result = await call_next(context)
         except Exception as exc:
