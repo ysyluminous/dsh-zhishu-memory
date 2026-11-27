@@ -1,0 +1,3 @@
+- insert:
+    - id: ctx-panel
+      name: '@ysysluminous/dsh-ctx-panel'

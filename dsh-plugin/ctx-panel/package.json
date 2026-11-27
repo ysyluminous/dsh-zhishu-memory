@@ -1,0 +1,26 @@
+{
+  "name": "@ysysluminous/dsh-ctx-panel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "上下文底栏面板：用量、阈值、下次压缩预测、一键压缩、压缩记录（挂在 shell.bottom）",
+  "license": "MIT",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  }
+}
