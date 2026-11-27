@@ -1,0 +1,24 @@
+# 智枢记忆 · 前端（Vite 构建 + nginx 托管）
+#
+# 两段构建：node 只用来打包，最终镜像里没有 node_modules。
+# 前端只跟 /console/api/* 说话，跨域和端口都在 nginx 这一层收口。
+FROM node:22-alpine AS build
+
+WORKDIR /panel
+
+# 先只拷依赖清单：依赖没变时这层能复用缓存
+COPY panel/package.json panel/package-lock.json* ./
+RUN npm ci || npm install
+
+COPY panel/ ./
+RUN npm run build
+
+FROM nginx:1.27-alpine
+
+COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /panel/dist /usr/share/nginx/html
+
+EXPOSE 80
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=5s --retries=3 \
+  CMD wget -qO- http://127.0.0.1/healthz >/dev/null || exit 1

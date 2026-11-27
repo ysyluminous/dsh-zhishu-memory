@@ -1,0 +1,142 @@
+# 智枢记忆 · 本机栈（一个 compose 管三个容器）
+#
+#   cd D:\code\dsh-zhishu-memory\docker
+#   docker compose up -d --build
+#
+# 为什么这么切：
+#   pg16   数据库独占一个容器 —— 数据卷、initdb、备份恢复都不该跟应用绑死
+#   app    Python 服务（MCP + REST + 旧控制台接口），单进程无状态，重启即恢复
+#   panel  前端（Vite 构建产物 + nginx），只做静态托管和 /console/api 反代
+#
+# 端口沿用旧值，客户端和插件不用改：
+#   41023 pg16 / 41012 python / 41013 前端（新）
+# 全部只发布到 127.0.0.1，外网和同网段都摸不到。
+
+name: zhishu-memory
+
+services:
+  pg16:
+    image: postgres:16-alpine
+    # 保持旧容器名：DSH 插件的备份（docker exec pgContainer pg_dump）和体检探针都按这个名字找
+    container_name: zhishu-mem-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mem
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${MEM_PG_PASSWORD:?set MEM_PG_PASSWORD in docker/.env}
+      TZ: Asia/Shanghai
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    ports:
+      - "127.0.0.1:41023:5432"
+    volumes:
+      # 复用现有数据卷：不用迁移数据，旧容器停掉、新容器起来即可
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d mem"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+    shm_size: 256mb
+
+  app:
+    build:
+      context: ..
+      dockerfile: docker/app.Dockerfile
+    image: zhishu-mem-app:20261127
+    container_name: zhishu-mem-app
+    restart: unless-stopped
+    depends_on:
+      pg16:
+        condition: service_healthy
+    environment:
+      MEM_DSN: postgresql://postgres:${MEM_PG_PASSWORD}@pg16:5432/mem
+      # 宿主业务库（只读用途）；不需要就留空
+      ZHISHU_DSN: ${ZHISHU_DSN:-}
+      HOST: 0.0.0.0
+      PORT: "41012"
+      # 容器内必须听 0.0.0.0 才能被 nginx / 宿主访问；
+      # 真正的暴露面由 compose 的 ports 控制（只绑 127.0.0.1）。
+      MEM_ALLOW_REMOTE_BIND: "1"
+      MEM_BIND_IN_CONTAINER: "1"
+      MEM_DEFAULT_USER: ${MEM_DEFAULT_USER:-owner}
+      MEM_REQUIRE_KEY: ${MEM_REQUIRE_KEY:-0}
+      MEM_REVIEW_TOKEN: ${MEM_REVIEW_TOKEN:-}
+      MEM_DATA_DIR: /data
+      MEM_DB_LABEL: pg16:5432/mem (docker compose)
+      # 台账与 /health 要能自报「我是哪个容器、哪版镜像」（2026-11-27 定）。
+      # 改 tag 时这两行要一起改，启动台账和 /health 就跟着对。
+      MEM_CONTAINER_NAME: zhishu-mem-app
+      MEM_IMAGE_TAG: zhishu-mem-app:20261127
+      DSH_ENV: ${DSH_ENV:-prod}
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:41012:41012"
+    volumes:
+      # 文件型存储（audit / observations / issues / actions / compat）
+      - ${MEM_DATA_DIR:-../data}:/data
+      # 服务日志（logging_setup 写 ~/.dsh/zhishu-memory/logs）
+      - ${MEM_LOG_DIR:-../logs}:/root/.dsh/zhishu-memory/logs
+      # MCP 审计（mcp_audit.py 默认写 BASE/logs）：挂同一份宿主目录，
+      # 一个是保住历史审计，另一个是 MCP 页在容器重建后仍看得到“谁在调”
+      - ${MEM_LOG_DIR:-../logs}:/app/logs
+      # 跨工具指令文件（兼容 AI 页要读写宿主家目录下的固定几个文件）。
+      # 只挂这些工具的父目录，不挂整个用户目录：写坏一个文件的影响面就这么大。
+      - ${COMPAT_HOME:-C:/Users/<user>}/.workbuddy:/root/.workbuddy
+      - ${COMPAT_HOME:-C:/Users/<user>}/.claude:/root/.claude
+      - ${COMPAT_HOME:-C:/Users/<user>}/.codex:/root/.codex
+      - ${COMPAT_HOME:-C:/Users/<user>}/.gemini:/root/.gemini
+      - ${COMPAT_HOME:-C:/Users/<user>}/.config/opencode:/root/.config/opencode
+      - ${COMPAT_HOME:-C:/Users/<user>}/.windsurf:/root/.windsurf
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys,json; r=urllib.request.urlopen('http://127.0.0.1:41012/health',timeout=4); sys.exit(0 if json.loads(r.read()).get('ok') else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  panel:
+    build:
+      context: ..
+      dockerfile: docker/panel.Dockerfile
+    image: zhishu-mem-panel:1
+    container_name: zhishu-mem-panel
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "127.0.0.1:${PANEL_PORT:-41013}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  # 向量库：python 服务不查它，只有 DSH 插件的体检卡片和备份快照在读；
+  # 归到这个栈里是为了「一个命令起停」，不是因为检索依赖它。
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: zhishu-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:41024:6333"
+    volumes:
+      # 复用现有卷，不动里面的数据
+      - qdrantdata:/qdrant/storage
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  pgdata:
+    # 现有数据卷，不新建、不清空
+    name: zhishu-mem-pgdata
+    external: true
+  qdrantdata:
+    # 现有向量库卷，同样不新建
+    name: zhishu-qdrant-storage
+    external: true
