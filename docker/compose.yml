@@ -99,7 +99,7 @@ services:
     build:
       context: ..
       dockerfile: docker/panel.Dockerfile
-    image: zhishu-mem-panel:1
+    image: zhishu-mem-panel:20261127
     container_name: zhishu-mem-panel
     restart: unless-stopped
     depends_on:
