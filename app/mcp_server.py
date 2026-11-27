@@ -898,7 +898,7 @@ async def http_ingest(request: Request) -> JSONResponse:
 @mcp.tool
 def gate(query: str, source: str = "mcp", conversation_id: str = "",
          role: str = "user", limit: int = 5, turn: int | None = None,
-         include_pending: bool = False, mode: str = "") -> dict[str, Any]:
+         include_pending: bool = False, mode: str = "fast") -> dict[str, Any]:
     """【每个任务第一步必调】先取规则/红线、事项导航与相关文档，再动手。
 
     返回顺序固定：rules（规则/红线）→ 事项（context 里的 事项导航 + 事项路径）→
@@ -961,7 +961,7 @@ async def http_gate(request: Request) -> JSONResponse:
             int(body["turn"]) if body.get("turn") not in (None, "") else None,
             bool(body.get("include_pending", False)),
             sink,
-            str(body.get("mode", "")),
+            str(body.get("mode", "fast")),
         )
     except Exception as e:
         return _gate_error_response(e)

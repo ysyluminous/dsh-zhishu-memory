@@ -32,14 +32,26 @@ if __name__ == "__main__":
     # 宿主形态不写（lifecycle_hooks 已写），同一份文件不重复。
     boot.record_container_start()
     # L1 索引预热（2026-11-27）：gate(fast) 首查要建 4497 篇的「标题+描述」索引
-    # （冷建 ~600ms，会吃掉重启后第一个任务的 1 秒预算），放到后台线程里做。
+    # （冷建 ~600ms）和事项 BM25 索引（首查 ~700ms），会吃掉重启后第一个任务的
+    # 1 秒预算；两条都放后台线程里先跑一遍。
     try:
         import threading
 
+        from app import issues as _iss
         from app import service as _svc
         from app.config import DEFAULT_USER as _du
 
-        threading.Thread(target=_svc._fast_index, args=(_du,), daemon=True).start()
+        def _warm() -> None:
+            try:
+                _svc._fast_index(_du)
+            except Exception:
+                pass
+            try:
+                _iss.navigate("预热", limit=1, include_cards=True)
+            except Exception:
+                pass
+
+        threading.Thread(target=_warm, daemon=True).start()
     except Exception:
         pass
     # 维护循环（2026-11-20 用户改向）：默认**不启动**后台定时。
