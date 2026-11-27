@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import traceback
 from typing import Any
 
 from fastmcp import FastMCP
@@ -10,16 +12,23 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import service
-from .config import DEFAULT_USER, REQUIRE_KEY, REVIEW_TOKEN, SERVICE_ENV, DB_LABEL
+from .config import (  # noqa: E402
+    BIND_IN_CONTAINER, CONTAINER_NAME, DEFAULT_USER, DB_LABEL, HOST, IMAGE_TAG,
+    REQUIRE_KEY, REVIEW_TOKEN, SERVICE_ENV,
+)
 from . import growth_log as growth
 from . import keys as keys_svc
 
 mcp = FastMCP(
-    "zhishu-memory",
+    "dsh-zhishu-memory",
     instructions=(
-        "Personal memory and public knowledge for zhishu. Use `search` with scope=personal for "
-        "the user's own decisions/conversations, scope=public for CMS/X/coord data. Write with "
-        "`remember`; never invent counts. Every call is isolated by the API key's user_id."
+        "做事顺序（强制，所有任务一致）：① 先读规则/红线 → ② 认事项（当前属于哪一支、"
+        "已有什么结论）→ ③ 读该事项下的文档；文档不全就先深挖或补文档，再动手。"
+        "④ 做完更新事项状态并复盘写回（remember kind=decision/rule，正文带出处）。"
+        "每个任务开头先调 gate(query=用户原话)，查不到再 search；禁止凭记忆直接开工。"
+        "会话原文只在显式 conv_search 时读取，不再自动注入。"
+        "记忆检索用 `search`（scope=personal 个人决策/会话，scope=public 公开知识）；"
+        "写入用 `remember`；不要编造数量，每次调用按 API key 的 user_id 隔离。"
     ),
 )
 
@@ -28,6 +37,24 @@ mcp = FastMCP(
 from .mcp_audit import McpAuditMiddleware  # noqa: E402
 
 mcp.add_middleware(McpAuditMiddleware())
+
+# 门禁失败必须留下堆栈：2026-11-20 01:39-02:01 连续 5 次 /gate 500，日志里一条
+# traceback 都没有，只能靠猜（静默吞错）。
+# 注意：这个服务是被 mem-float 用 `cmd /c start /b` + stdio:'ignore' 拉起的，
+# stderr 直接进黑洞——所以只写 stderr 等于没写。这里显式挂一个文件 handler，
+# 由 app/logging_setup.py 统一按 logEnabled / logMaxMB / logKeepDays 管理。
+_log = logging.getLogger("dsh-zhishu-memory.gate")
+if not _log.handlers:
+    _log.setLevel(logging.ERROR)
+    _log.propagate = False  # 只进 gate-error.log，不跟 service.log 重复记
+    try:
+        from . import logging_setup as _logsetup
+
+        _gate_fh = _logsetup.gate_handler()
+        if _gate_fh is not None:
+            _log.addHandler(_gate_fh)
+    except Exception:  # 日志装不上也不能拖垮服务
+        pass
 
 
 
@@ -98,8 +125,31 @@ def _key_from_headers() -> str | None:
     return None
 
 
+def _client_from_headers() -> str:
+    """调用方自报的 x-client（只进审计、不参与鉴权）。没带就是空串。"""
+    try:
+        headers = get_http_headers() or {}
+        value = headers.get("x-client") or headers.get("X-Client") or ""
+        return str(value).strip()[:80]
+    except Exception:
+        return ""
+
+
 def _user() -> dict[str, str] | None:
-    return service.resolve_user(_key_from_headers())
+    return service.resolve_user(_key_from_headers(), client=_client_from_headers())
+
+
+def _user_of(request) -> dict[str, str] | None:
+    """自定义路由里的身份解析：把 x-client 一起带进 auth-events 的 client 字段。"""
+    try:
+        client = str(request.headers.get("x-client") or "").strip()[:80]
+    except Exception:
+        client = ""
+    try:
+        key = request.headers.get("x-api-key")
+    except Exception:
+        key = None
+    return service.resolve_user(key, client=client)
 
 
 def _need_user() -> dict[str, str]:
@@ -130,22 +180,29 @@ def search(query: str, limit: int = 10, scope: str = "auto", include_pending: bo
 def remember(text: str, kind: str = "event", title: str = "", topics: str = "",
              source: str = "", anchor: str = "", supersedes: str = "",
              force_new: bool = False, priority: int | None = None,
-             pin: bool | None = None, project: str = "") -> dict[str, Any]:
-    """Save one memory/decision for the current user. Returns the new path/id.
+             pin: bool | None = None, project: str = "",
+             mandatory: bool | None = None) -> dict[str, Any]:
+    """【做完必须写回】Save one memory/decision for the current user. Returns the new path/id.
 
+    做事顺序的最后一步：执行完把结论写回（decision/rule，正文必须带出处），
+    再更新事项状态；不写回等于这轮没发生。
     写入前先做 Observation 判定（2026-11-18，用户定），返回的 observation.action 就是处置：
       create   新事项 → 新建一行
       evidence 同一条事实 → 只补 evidence，不新增行
       update   更正/状态变化 → 新建一行并把旧行置 superseded（supersedes 显式传，或正文带「改成/更正/推翻」自动判）
       noop     没有值得补充的内容 → 保持不变
     anchor 写来源锚点（文件:行号 / session id / 命令原文）；source 写来源类型（session/file/url）。
+
+    kind=rule 是流程铁律；kind=redline 是硬边界（默认 priority=100 / pin，gate 无条件注入）；
+    kind=postmortem 是事故复盘（自动入库、可搜、不注入 gate）。
+    mandatory=true（仅 rule/redline 有效）：强制规则——gate 每轮必注，**不占注入名额、不会被淹没**。
     """
     try:
         user = _need_user()
         return service.remember(user["id"], text, kind=kind, title=title, topics=topics,
                                 source=source, anchor=anchor, supersedes=supersedes,
                                 force_new=force_new, priority=priority,
-                                pin=pin, project=project)
+                                pin=pin, project=project, mandatory=mandatory)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -236,7 +293,35 @@ def rule_list(include_all: bool = False) -> dict[str, Any]:
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health(_: Request) -> JSONResponse:
-    return JSONResponse({"ok": True, "service": "zhishu-memory", "require_key": REQUIRE_KEY})
+    # 2026-11-26 定：绑到非回环地址时，/health 必须一眼看出 bind=non-loopback，
+    # 不要让人再去 netstat 或翻日志才发现自己把库暴露到网段上了。
+    #
+    # 2026-11-27 补（容器化后）：容器内必须听 0.0.0.0，但暴露面由 compose 的 ports
+    # 收口（只发布 127.0.0.1）。所以「听在哪」与「露在哪」分开报：bind 给第三种值
+    # `container`，另加 in_container / exposed 两个字段；监控应判 exposed，不要只判 bind。
+    _loopback = HOST in ("127.0.0.1", "localhost", "::1", "localhost.localdomain")
+    if _loopback:
+        _bind = "loopback"
+        _exposed = "loopback"
+    elif BIND_IN_CONTAINER:
+        _bind = "container"
+        _exposed = "loopback (compose ports)"
+    else:
+        _bind = "non-loopback"
+        _exposed = "network"
+    return JSONResponse({
+        "ok": True,
+        "service": "dsh-zhishu-memory",
+        "require_key": REQUIRE_KEY,
+        "bind": _bind,
+        "host": HOST,
+        "in_container": bool(BIND_IN_CONTAINER),
+        "exposed": _exposed,
+        "container": CONTAINER_NAME,
+        "image": IMAGE_TAG,
+        # 当天三类请求计数：no_key > 0 就是有人绕过了 key（2026-11-26 审计缺口②）。
+        "auth_today": service.auth_counts(),
+    })
 
 
 # 只读控制台：同源挂在服务端口（/console + /console/api/*）。
@@ -253,7 +338,7 @@ register_context(mcp)
 
 @mcp.custom_route("/search", methods=["GET"])
 async def http_search(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     q = request.query_params.get("q", "")
@@ -264,7 +349,7 @@ async def http_search(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/remember", methods=["POST"])
 async def http_remember(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -292,7 +377,7 @@ async def http_remember(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/stats", methods=["GET"])
 async def http_stats(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     return JSONResponse(await asyncio.to_thread(service.stats, user["id"]))
@@ -300,10 +385,16 @@ async def http_stats(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/whoami", methods=["GET"])
 async def http_whoami(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
-    return JSONResponse(await asyncio.to_thread(service.whoami, user["id"]))
+    out = await asyncio.to_thread(service.whoami, user["id"])
+    # 2026-11-26 审计副总要求：回显命中 key 的 name 与 id 前缀（永不回显值），
+    # 否则「哪把 key 采的这批数」只能靠调用方自报，不可审计。
+    out["auth"] = "key" if user.get("key_id") else "default_user"
+    out["key_name"] = user.get("key_name", "")
+    out["key_id"] = user.get("key_id", "")
+    return JSONResponse(out)
 
 
 @mcp.tool
@@ -439,7 +530,7 @@ def related(node_id: str, depth: int = 1, limit: int = 20) -> dict[str, Any]:
 
 @mcp.custom_route("/related", methods=["GET"])
 async def http_related(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     node_id = request.query_params.get("id", "")
@@ -477,7 +568,7 @@ def consume(metric: str, amount: int = 1) -> dict[str, Any]:
 
 @mcp.custom_route("/me/entitlements", methods=["GET"])
 async def http_entitlements(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     return JSONResponse(await asyncio.to_thread(service.entitlements, user["id"]))
@@ -485,7 +576,7 @@ async def http_entitlements(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/access/check", methods=["GET"])
 async def http_access(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     return JSONResponse(await asyncio.to_thread(
@@ -498,7 +589,7 @@ async def http_access(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/usage/consume", methods=["POST"])
 async def http_consume(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -507,7 +598,7 @@ async def http_consume(request: Request) -> JSONResponse:
     ))
 
 
-@mcp.tool
+# MCP 下架：queue/prompt 属于工作台/采集管线，不属于 AI 检索面；函数与 REST 保留。
 def queue_add(source_type: str, source_id: str, title: str, summary: str = "",
               priority: int = 2, tags: list[str] | None = None) -> dict[str, Any]:
     """Add one item to the unified ingestion queue (x_post/cms_resource/article/book/conversation/doc)."""
@@ -517,7 +608,7 @@ def queue_add(source_type: str, source_id: str, title: str, summary: str = "",
         return {"ok": False, "error": str(e)}
 
 
-@mcp.tool
+# MCP 下架：queue/prompt 属于工作台/采集管线，不属于 AI 检索面；函数与 REST 保留。
 def queue_list(status: str = "", source_type: str = "", limit: int = 50) -> dict[str, Any]:
     """List queue items; status pending/processing/ready/failed/skipped/canceled."""
     try:
@@ -526,7 +617,7 @@ def queue_list(status: str = "", source_type: str = "", limit: int = 50) -> dict
         return {"error": str(e), "items": []}
 
 
-@mcp.tool
+# MCP 下架：queue/prompt 属于工作台/采集管线，不属于 AI 检索面；函数与 REST 保留。
 def queue_update(item_id: str, status: str = "", priority: int | None = None) -> dict[str, Any]:
     """Change queue status or priority (1 highest, 5 lowest; cancel with status=canceled)."""
     try:
@@ -535,7 +626,7 @@ def queue_update(item_id: str, status: str = "", priority: int | None = None) ->
         return {"ok": False, "error": str(e)}
 
 
-@mcp.tool
+# MCP 下架：queue/prompt 属于工作台/采集管线，不属于 AI 检索面；函数与 REST 保留。
 def queue_stats() -> dict[str, Any]:
     """Queue totals by status and source type."""
     try:
@@ -546,7 +637,7 @@ def queue_stats() -> dict[str, Any]:
 
 @mcp.custom_route("/queue", methods=["GET"])
 async def http_queue(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     return JSONResponse(await asyncio.to_thread(
@@ -559,7 +650,7 @@ async def http_queue(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/queue/add", methods=["POST"])
 async def http_queue_add(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -576,7 +667,7 @@ async def http_queue_add(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/queue/update", methods=["POST"])
 async def http_queue_update(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -592,13 +683,13 @@ async def http_queue_update(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/queue/stats", methods=["GET"])
 async def http_queue_stats(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     return JSONResponse(await asyncio.to_thread(service.queue_stats, user["id"]))
 
 
-@mcp.tool
+# MCP 下架：queue/prompt 属于工作台/采集管线，不属于 AI 检索面；函数与 REST 保留。
 def prompt_list(source_type: str = "") -> dict[str, Any]:
     """List extraction prompt templates, optionally by source type."""
     try:
@@ -607,7 +698,7 @@ def prompt_list(source_type: str = "") -> dict[str, Any]:
         return {"error": str(e), "prompts": []}
 
 
-@mcp.tool
+# MCP 下架：queue/prompt 属于工作台/采集管线，不属于 AI 检索面；函数与 REST 保留。
 def prompt_get(key: str, version: int | None = None) -> dict[str, Any]:
     """Read one extraction prompt template (latest version by default)."""
     try:
@@ -616,7 +707,7 @@ def prompt_get(key: str, version: int | None = None) -> dict[str, Any]:
         return {"error": str(e)}
 
 
-@mcp.tool
+# MCP 下架：queue/prompt 属于工作台/采集管线，不属于 AI 检索面；函数与 REST 保留。
 def prompt_upsert(key: str, source_type: str, title: str, description: str, template: str,
                   output_schema: dict[str, Any] | None = None, model: str = "",
                   temperature: float = 0.2, enabled: bool = True) -> dict[str, Any]:
@@ -630,7 +721,7 @@ def prompt_upsert(key: str, source_type: str, title: str, description: str, temp
 
 @mcp.custom_route("/prompts", methods=["GET"])
 async def http_prompts(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     return JSONResponse(await asyncio.to_thread(
@@ -639,7 +730,7 @@ async def http_prompts(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/prompts/get", methods=["GET"])
 async def http_prompt_get(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     version = request.query_params.get("version")
@@ -653,7 +744,7 @@ async def http_prompt_get(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/prompts/upsert", methods=["POST"])
 async def http_prompt_upsert(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -717,7 +808,7 @@ def conv_get(conv_id: str, since: str = "", until: str = "", limit: int = 100,
 
 @mcp.custom_route("/conversations", methods=["GET"])
 async def http_conversations(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     return JSONResponse(await asyncio.to_thread(
@@ -731,7 +822,7 @@ async def http_conversations(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/conversations/search", methods=["GET"])
 async def http_conversation_search(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     try:
@@ -751,7 +842,7 @@ async def http_conversation_search(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/conversations/get", methods=["GET"])
 async def http_conversation_get(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     try:
@@ -783,7 +874,7 @@ def ingest_event(source: str, conversation_id: str, role: str, text: str,
 
 @mcp.custom_route("/ingest", methods=["POST"])
 async def http_ingest(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -807,14 +898,20 @@ async def http_ingest(request: Request) -> JSONResponse:
 @mcp.tool
 def gate(query: str, source: str = "mcp", conversation_id: str = "",
          role: str = "user", limit: int = 5, turn: int | None = None,
-         include_pending: bool = False) -> dict[str, Any]:
-    """Blocking pre-answer gate: capture the prompt and return retrieved context.
+         include_pending: bool = False, mode: str = "") -> dict[str, Any]:
+    """【每个任务第一步必调】先取规则/红线、事项导航与相关文档，再动手。
+
+    返回顺序固定：rules（规则/红线）→ 事项（context 里的 事项导航 + 事项路径）→
+    results（文档）。文档不全就先深挖或补文档，不许凭记忆直接开工。
+    Blocking pre-answer gate: capture the prompt and return retrieved context.
 
     v1 review-gated: 默认不把待审区的内容注入（没审过的结论不该影响判断）。
+    mode="fast"：走 L1 索引（只出 标题+描述+路径，1 秒内返回）；正文再 doc_get 按需取。
     """
     try:
         user = _need_user()
-        return service.gate(query, user["id"], source, conversation_id, role, limit, turn, include_pending)
+        return service.gate(query, user["id"], source, conversation_id, role, limit, turn,
+                            include_pending, mode=mode)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -837,13 +934,18 @@ def _gate_error_response(e: Exception) -> JSONResponse:
     if "OperationalError" in name or "could not connect" in low or "connection failed" in low:
         return JSONResponse({"ok": False, "error": {"code": "gate_db_unavailable", "type": name,
                                                     "message": msg}}, status_code=503)
+    # gate_internal 是「我们自己的 bug」，必须留证：堆栈落盘 + 截断回传。
+    # 这两条 500 以前既无堆栈也不进日志，5 连发只能靠事后猜。
+    trace = "".join(traceback.format_exception(type(e), e, e.__traceback__))[-1500:]
+    _log.error("gate_internal %s: %s\n%s", name, msg, trace)
     return JSONResponse({"ok": False, "error": {"code": "gate_internal", "type": name,
-                                                "message": msg}}, status_code=500)
+                                                "message": msg, "trace": trace}},
+                        status_code=500)
 
 
 @mcp.custom_route("/gate", methods=["POST"])
 async def http_gate(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -859,6 +961,7 @@ async def http_gate(request: Request) -> JSONResponse:
             int(body["turn"]) if body.get("turn") not in (None, "") else None,
             bool(body.get("include_pending", False)),
             sink,
+            str(body.get("mode", "")),
         )
     except Exception as e:
         return _gate_error_response(e)
@@ -871,7 +974,12 @@ async def http_gate(request: Request) -> JSONResponse:
                 await asyncio.to_thread(service.mark_gate_client_gone, log_id)
         except Exception:
             pass
-    return JSONResponse(res)
+    try:
+        return JSONResponse(res)
+    except Exception as e:
+        # 序列化失败（psycopg 的 numeric 会给出 Decimal）在这之前逃出了 try，
+        # uvicorn 只回裸 500 且不留堆栈——err log 里那两条 TypeError 就是这么来的。
+        return _gate_error_response(e)
 
 
 @mcp.custom_route("/gate/stats", methods=["POST"])
@@ -881,7 +989,7 @@ async def http_gate_stats(request: Request) -> JSONResponse:
     body {} 或 {"hours": 24} →
     {window_hours,total,ok,failed,timeout,slow_ge_9500,p50_ms,p95_ms,p99_ms,max_ms,stage:{...}}
     """
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     body: dict[str, Any] = {}
@@ -942,7 +1050,7 @@ def growth_add(kind: str, title: str, amount: float | None = None,
 
 @mcp.custom_route("/growth/add", methods=["POST"])
 async def http_growth_add(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -985,7 +1093,7 @@ def growth_parse(text: str) -> dict[str, Any]:
 
 @mcp.custom_route("/growth/parse", methods=["POST"])
 async def http_growth_parse(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -999,7 +1107,7 @@ async def http_growth_parse(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/growth/log", methods=["POST"])
 async def http_growth_log(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -1014,7 +1122,7 @@ async def http_growth_log(request: Request) -> JSONResponse:
 
 @mcp.custom_route("/growth/day", methods=["GET"])
 async def http_growth_day(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     try:
@@ -1048,7 +1156,7 @@ def growth_block_add(said: str = "", activity_path: str = "", start_at: str = ""
 
 @mcp.custom_route("/growth/blocks", methods=["POST"])
 async def http_growth_blocks(request: Request) -> JSONResponse:
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     body = await request.json()
@@ -1155,7 +1263,7 @@ async def http_admin_review(request: Request) -> JSONResponse:
         doc_id = str(body.get("doc_id") or "").strip()
         if not doc_id:
             return JSONResponse({"ok": False, "error": "doc_id required"}, status_code=400)
-        user = service.resolve_user(request.headers.get("x-api-key"))
+        user = _user_of(request)
         uid = user["id"] if user else (body.get("user_id") or "owner")
         res = await asyncio.to_thread(
             service.review, uid, doc_id,
@@ -1287,6 +1395,238 @@ def observation(obs_id: str = "", action: str = "list") -> dict[str, Any]:
 # 口径见 app/issues.py 顶部；这里是薄薄的传输层，判定逻辑一律不放路由里。
 # ---------------------------------------------------------------------------
 
+@mcp.custom_route("/sessions", methods=["GET"])
+async def http_sessions(request: Request) -> JSONResponse:
+    """会话状态查询：?state=classified&limit=50
+
+    2026-11-20：状态机口径见 app/sessions.py（unclassified → classified →
+    reviewed → merged）。默认返回全部状态，便于看「已归类/已合并/已复盘」的分布。
+    """
+    try:
+        from . import sessions as _sessions
+
+        state = str(request.query_params.get("state") or "")
+        try:
+            limit = int(request.query_params.get("limit") or 50)
+        except (TypeError, ValueError):
+            limit = 50
+        return JSONResponse(await asyncio.to_thread(_sessions.list_sessions, state, limit))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@mcp.custom_route("/sessions/stats", methods=["GET"])
+async def http_sessions_stats(request: Request) -> JSONResponse:
+    try:
+        from . import sessions as _sessions
+
+        return JSONResponse(await asyncio.to_thread(_sessions.stats))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@mcp.custom_route("/sessions/classify", methods=["POST"])
+async def http_sessions_classify(request: Request) -> JSONResponse:
+    """按证据推进会话状态（dry_run=true 只算不写）。只推到 classified。"""
+    try:
+        from . import sessions as _sessions
+
+        body = await request.json() if await request.body() else {}
+        dry = bool(body.get("dry_run")) if isinstance(body, dict) else False
+        user = _user_of(request)
+        uid = user["id"] if user else DEFAULT_USER
+        return JSONResponse(await asyncio.to_thread(
+            _sessions.auto_classify, uid, dry))
+    except Exception as exc:
+        import traceback
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                             "trace": traceback.format_exc()[-1200:]}, status_code=500)
+
+
+@mcp.tool
+def memory_maintain(dry_run: bool = False) -> dict[str, Any]:
+    """跑一轮记忆维护：会话归类 → 树整理 → 树清理 →（可选）AI 策展。
+
+    什么时候调：gate 上下文里出现「记忆维护欠账」提示时。**做完手头任务再调**，
+    不要为了维护打断用户当前的问题。返回每一步的摘要（改了几条、跳过哪些）。
+    """
+    try:
+        from . import maintenance as _maint
+
+        user = _need_user()
+        return _maint.run_once(user["id"], bool(dry_run))
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool
+def memory_actions() -> dict[str, Any]:
+    """看每个自动动作的时机、开关、最近一次执行与成功率（动作面板的数据源）。
+
+    想确认「某个动作是不是在跑、上次成没成功、能不能关」时调它。
+    """
+    try:
+        from . import actions as _actions
+
+        return _actions.list_actions()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool
+def memory_attach(issue_id: str, path: str, reason: str = "") -> dict[str, Any]:
+    """把一条已存在的事项挂到事项树的某个分支（语义归位）。
+
+    什么时候调：gate 上下文出现「记忆维护欠账」、列出碎片事项时，你直接判断
+    它该归哪一支，用这个工具落位。**不需要额外调模型——判断由你自己做。**
+
+    只能挂到已存在的节点（用 memory_actions 或树结构查），防止编造路径。
+    path 用「父/子」形式，例如 工作/编程/智枢。
+    """
+    try:
+        from . import issues as _issues
+
+        target = (path or "").strip()
+        if not target:
+            return {"ok": False, "error": "path 不能为空"}
+        nodes = _issues.tree()["nodes"]
+        if target not in nodes:
+            return {"ok": False, "error": f"节点不存在：{target}",
+                    "available": sorted(nodes.keys())[:40]}
+        if issue_id not in _issues.load_issues(include_archived=True):
+            return {"ok": False, "error": f"事项不存在：{issue_id}"}
+        leaf = _issues._leaf_name(  # noqa: SLF001
+            _issues.load_issues()[issue_id].get("title") or "", issue_id)
+        full = f"{target}/{leaf}"
+        _issues.set_path(issue_id, full, reason=(reason or "对话内语义归位")[:120])
+        return {"ok": True, "issue_id": issue_id, "path": full}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool
+def memory_tree() -> dict[str, Any]:
+    """看事项树的当前结构（path / 标题 / 挂了多少条），判断碎片该归哪一支时用。"""
+    try:
+        from . import issues as _issues
+
+        t = _issues.tree()
+        return {"ok": True, "total": t["total"], "roots": t["roots"],
+                "nodes": [{"path": p, "title": n.get("title") or p, "count": n.get("count") or 0}
+                          for p, n in sorted(t["nodes"].items())]}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool
+def memory_review_mark(summary: str = "") -> dict[str, Any]:
+    """复盘完成后记一笔（每天定时复盘的最后一步）。
+
+    用途：gate 靠这个时间判断「多久没复盘了」，≥2 天没开电脑时会在对话里直接提示。
+    summary 写一句话结论，便于以后翻看复盘历史。
+    """
+    try:
+        from . import actions as _actions
+
+        return _actions.mark_reviewed({"summary": (summary or "")[:200]}, by="review")
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.custom_route("/actions/ui", methods=["GET"])
+async def http_actions_ui(request: Request) -> JSONResponse:
+    """动作面板页面（自包含 HTML）。浏览器直接打开即可看/改/审计。"""
+    from starlette.responses import HTMLResponse
+
+    from .actions_ui import PAGE
+
+    return HTMLResponse(PAGE)
+
+
+@mcp.custom_route("/actions", methods=["GET"])
+async def http_actions(request: Request) -> JSONResponse:
+    """动作面板主数据：每个自动动作的时机、开关、最近执行、成功率。
+
+    2026-11-20 用户要求：把触发动作和时机做到面板里，可改可关，默认全自动，
+    每次执行都有日志可审计。这个端点就是那三件事的数据源。
+    """
+    try:
+        from . import actions as _actions
+
+        return JSONResponse(await asyncio.to_thread(_actions.list_actions))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@mcp.custom_route("/actions/toggle", methods=["POST"])
+async def http_actions_toggle(request: Request) -> JSONResponse:
+    """开关一个动作：{"id": "classify", "enabled": false}。"""
+    try:
+        from . import actions as _actions
+
+        body = await request.json()
+        aid = str(body.get("id") or "").strip()
+        if not aid:
+            return JSONResponse({"ok": False, "error": "id required"}, status_code=400)
+        return JSONResponse(await asyncio.to_thread(
+            _actions.set_enabled, aid, bool(body.get("enabled"))))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@mcp.custom_route("/actions/log", methods=["GET"])
+async def http_actions_log(request: Request) -> JSONResponse:
+    """审计日志：?action=classify&limit=50。合并服务端与插件侧两类记录。"""
+    try:
+        from . import actions as _actions
+
+        aid = str(request.query_params.get("action") or "")
+        try:
+            limit = int(request.query_params.get("limit") or 50)
+        except (TypeError, ValueError):
+            limit = 50
+        return JSONResponse(await asyncio.to_thread(_actions.logs, aid, limit))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@mcp.custom_route("/actions/run", methods=["POST"])
+async def http_actions_run(request: Request) -> JSONResponse:
+    """马上跑一轮维护动作（= /maintenance/run，语义更贴近面板按钮）。"""
+    try:
+        from . import maintenance as _maint
+
+        body = await request.json() if await request.body() else {}
+        dry = bool(body.get("dry_run")) if isinstance(body, dict) else False
+        user = _user_of(request)
+        uid = user["id"] if user else DEFAULT_USER
+        return JSONResponse(await asyncio.to_thread(_maint.run_once, uid, dry))
+    except Exception as exc:
+        import traceback
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                             "trace": traceback.format_exc()[-1200:]}, status_code=500)
+
+
+@mcp.custom_route("/maintenance/run", methods=["POST"])
+async def http_maintenance_run(request: Request) -> JSONResponse:
+    """手动跑一轮维护：会话归类 → 树整理 → 树清理。
+
+    body: {"dry_run": true} 只看不改。后台每小时也会自动跑一次。
+    """
+    try:
+        from . import maintenance as _maint
+
+        body = await request.json() if await request.body() else {}
+        dry = bool(body.get("dry_run")) if isinstance(body, dict) else False
+        user = _user_of(request)
+        uid = user["id"] if user else DEFAULT_USER
+        return JSONResponse(await asyncio.to_thread(_maint.run_once, uid, dry))
+    except Exception as exc:
+        import traceback
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}",
+                             "trace": traceback.format_exc()[-1200:]}, status_code=500)
+
+
 @mcp.custom_route("/issues", methods=["GET"])
 async def http_issues(request: Request) -> JSONResponse:
     try:
@@ -1344,7 +1684,7 @@ async def http_todo_query(request: Request) -> JSONResponse:
        "by_priority":{"p0":..,"p1":..,"p2":..}}
     数据来自 growth.time_entry（kind='task'），与 MCP todo_add/list 同一张表。
     """
-    user = service.resolve_user(request.headers.get("x-api-key"))
+    user = _user_of(request)
     if not user:
         return JSONResponse({"ok": False, "error": "invalid or missing api key"}, status_code=401)
     body: dict[str, Any] = {}
