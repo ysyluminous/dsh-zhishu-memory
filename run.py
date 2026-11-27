@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 
 import uvicorn
@@ -34,6 +35,11 @@ if __name__ == "__main__":
     # L1 索引预热（2026-11-27）：gate(fast) 首查要建 4497 篇的「标题+描述」索引
     # （冷建 ~600ms）和事项 BM25 索引（首查 ~700ms），会吃掉重启后第一个任务的
     # 1 秒预算；两条都放后台线程里先跑一遍。
+    #
+    # 2026-11-27 定：**不许静默吞异常**，失败至少留一行 warning（带异常类型）。
+    # 全天三个事故（.env 静默回退、writeSettings 静默削键、预热静默空转）同一个毛病：
+    # 没有日志的输出，等于没有发生——但读者会以为它在跑。
+    warm_log = logging.getLogger("dsh-zhishu-memory.warm")
     try:
         import threading
 
@@ -44,16 +50,18 @@ if __name__ == "__main__":
         def _warm() -> None:
             try:
                 _svc._fast_index(_du)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                warm_log.warning("预热失败 step=fast_index error=%s detail=%s",
+                                 type(exc).__name__, exc)
             try:
                 _iss.navigate("预热", limit=1, include_cards=True)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                warm_log.warning("预热失败 step=issues.navigate error=%s detail=%s",
+                                 type(exc).__name__, exc)
 
         threading.Thread(target=_warm, daemon=True).start()
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001
+        warm_log.warning("预热线程未启动 error=%s detail=%s", type(exc).__name__, exc)
     # 维护循环（2026-11-20 用户改向）：默认**不启动**后台定时。
     # 理由：维护应该由对话里的 AI 在合适时机主动做（gate 会注入欠账提示，
     # AI 看到后调 memory_maintain），而不是后台每小时后偷偷跑一遍——
