@@ -35,7 +35,18 @@ export const KNOBS = [
   { key: 'ctxKeepRecent', type: 'number', group: 'tuning', min: 0, max: 20, step: 1, default: 6 },
   { key: 'writeBack', type: 'boolean', group: 'tuning', default: true },
   { key: 'ctxGuardEnabled', type: 'boolean', group: 'tuning', default: true },
-  { key: 'ctxGuardMode', type: 'enum', group: 'tuning', values: ['off', 'smart', 'hard'], default: 'smart' },
+  { key: 'ctxGuardMode', type: 'enum', group: 'tuning', values: ['off', 'meter', 'smart', 'hard'], default: 'meter' },
+  { key: 'compactionLadder', type: 'text', group: 'tuning', default: '40/50/60' },
+  { key: 'ctxDeltaPct', type: 'number', group: 'tuning', min: 1, max: 20, step: 1, default: 3 },
+  // 插件桥自己的 MCP Key（2026-11-26 批）：服务端翻 MEM_REQUIRE_KEY=1 后，
+  // 桥必须带 x-api-key，否则每题都 401、全队记不住东西。值只在本地文件里，不回显。
+  { key: 'apiKey', type: 'text', group: 'connection', default: '' },
+
+  // x-client：调用方自称，服务端记进 auth-events.client 与 mcp-audit.xc。
+  // 现在桥只知道「我是 dsh-bridge」，拿不到当前 bot 名（宿主的 agent 对象只给了 session.id），
+  // 所以这里先给一个能改的名字，等宿主把 bot 名交出来再换成逐 bot 的值。
+  { key: 'clientName', type: 'text', group: 'connection', default: 'dsh-bridge' },
+
   // 工作台的探活目标。只影响面板怎么探，不改变 memory-mcp 服务自己用的 MEM_DSN。
   { key: 'pgHost', type: 'text', group: 'connection', format: 'host', default: '127.0.0.1' },
   { key: 'pgPort', type: 'text', group: 'connection', format: 'port', default: '41023' },
@@ -63,6 +74,13 @@ export const KNOBS = [
   { key: 'memRequireKey', type: 'boolean', group: 'service', default: false },
   { key: 'memDbLabel', type: 'text', group: 'service', default: '' },
   { key: 'memEnv', type: 'enum', group: 'service', values: ['prod', 'local-dev'], default: 'prod' },
+
+  // 日志：服务是被 stdio:'ignore' 拉起的，stdout 进黑洞，所以「写不写文件」必须是
+  // 显式开关。平时只记 warn，真出事调到 info/debug 重启，查完关回去。
+  { key: 'logEnabled', type: 'boolean', group: 'service', default: true },
+  { key: 'logLevel', type: 'enum', group: 'service', values: ['error', 'warn', 'info', 'debug'], default: 'warn' },
+  { key: 'logKeepDays', type: 'number', group: 'service', min: 1, max: 90, step: 1, default: 7 },
+  { key: 'logMaxMB', type: 'number', group: 'service', min: 1, max: 200, step: 1, default: 10 },
 
   // 备份：0 = 关闭定时，只在手动点「立即备份」时跑。
   { key: 'backupEveryHours', type: 'number', group: 'backup', min: 0, max: 168, step: 1, default: 0 },
@@ -246,4 +264,36 @@ export function resetSettings() {
   renameSync(temporary, SETTINGS_PATH)
   cache = { stamp: '', data: {} }
   return { values: readSettings() }
+}
+
+/**
+ * 当前生效的 MCP Key：环境变量 MEM_API_KEY 优先，其次面板/文件里的 apiKey。
+ *
+ * 取不到就返回空串——调用方只能报长度，永不回显内容（ 2026-11-26）。
+ * 2026-11-26 修：index.js 之前直接调 apiKeyNow() 但全仓没有这个函数（ReferenceError 半成品）。
+ * @returns {string} Key 明文或空串。
+ */
+export function apiKeyNow() {
+  const fromEnv = (process.env.MEM_API_KEY || '').trim()
+  if (fromEnv) return fromEnv
+  try {
+    const value = readSettings().apiKey
+    return typeof value === 'string' ? value.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * x-client 头里自报的名字；没配就回 dsh-bridge。
+ * @returns {string} 调用方标识，永不回显别的敏感值。
+ */
+export function clientNameNow() {
+  try {
+    const value = readSettings().clientName
+    const text = typeof value === 'string' ? value.trim() : ''
+    return text || 'dsh-bridge'
+  } catch {
+    return 'dsh-bridge'
+  }
 }

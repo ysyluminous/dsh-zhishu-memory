@@ -23,7 +23,9 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { snapshotHistory, selectSurfaceRange, hashMessages } from './lib/ctx-plan.js'
-import { readSettings } from './lib/settings.js'
+import { readSettings, apiKeyNow, clientNameNow } from './lib/settings.js'
+// 分层注入（2026-11-25）：规则 → 事项 → 文档。以前只渲染 results，规则和事项被丢。
+import { formatContext } from './lib/format-context.js'
 import {
   OUTCOME,
   THROTTLE_AFTER,
@@ -66,9 +68,10 @@ const DEFAULTS = {
   ctxTimeoutMs: 20_000,
   // 溢出兜底：auto:false 后内置不再注册 request-error 监听器，这一道由我们接管。
   ctxOverflowRecovery: process.env.MEM_CTX_OVERFLOW !== '0',
-  // 上下文编排走哪个服务实例：默认本地 41016（连本地快照库）。
-  // 生产 41012 还跑着旧代码、没有 /context/plan，指过去只会 404。
-  ctxBaseUrl: process.env.MEM_CTX_BASE_URL || 'http://127.0.0.1:41016',
+  // 上下文编排走哪个服务实例：41012 就是唯一在跑的那个，/context/plan 已就位。
+  // （2026-11-20：原来默认 41016，但那次之后没人再起 41016，ctx-guard 从 11-18
+  //   15:29 起 0 次成功、124 次 fetch failed(ms=3 = 连接被拒)。41012 实测可用。）
+  ctxBaseUrl: process.env.MEM_CTX_BASE_URL || 'http://127.0.0.1:41012',
 }
 
 /**
@@ -164,6 +167,26 @@ function sessionKey(agent) {
   return id ? `dsh:${id}` : 'dsh:unknown'
 }
 
+let keyWarned = false
+
+/**
+ * 没配 key 时只吵一次。
+ *
+ * 每题刷一行会把桥日志淹掉；而且「没 key」在 MEM_REQUIRE_KEY=0 时是正常形态，
+ * 只有在开关翻上去之后才是故障——所以这一步不 fail-fast，让服务端的 401 去判，
+ * 这里只保证「不是悄悄地没带」（ 2026-11-26）。
+ */
+function warnNoKeyOnce() {
+  if (keyWarned) return
+  keyWarned = true
+  try {
+    console.warn('[zhishu-memory] 没有 apiKey（settings.apiKey / MEM_API_KEY 均为空）：'
+      + 'MEM_REQUIRE_KEY=1 之后本桥会全部 401')
+  } catch {
+    // 控制台写不动不影响请求
+  }
+}
+
 /**
  * POST JSON with a hard timeout; never throws.
  * @param {string} url - Target URL.
@@ -175,12 +198,22 @@ async function postJson(url, body, timeoutMs) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
+    const headers = { 'content-type': 'application/json; charset=utf-8' }
+    // 调用方自称（ 2026-11-26 要的「来源」栏）：服务端记进 auth-events.client 与 mcp-audit.xc。
+    headers['x-client'] = clientNameNow()
+    const key = apiKeyNow()
+    // 服务端 MEM_REQUIRE_KEY=1 时，不带这个头一律 401（2026-11-26）。
+    if (key) headers['x-api-key'] = key
+    else warnNoKeyOnce()
     const response = await fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json; charset=utf-8' },
+      headers,
       body: JSON.stringify(body),
       signal: controller.signal,
     })
+    // 401 是「桥没带对 key / 服务端开关翻了」，不是「服务挂了」：必须单独可辨，
+    // 否则翻开关后全队记不住东西，界面上却像「检索无命中」（ 2026-11-26 要求）。
+    if (response.status === 401) return { ok: false, status: 401, authRejected: true }
     if (!response.ok) return { ok: false, status: response.status }
     return await response.json()
   } catch (error) {
@@ -239,24 +272,6 @@ function eventIdFor(conversationId, turn, role) {
  * @param {any} data - `/gate` response.
  * @returns {string} Markdown block, empty when nothing matched.
  */
-function formatContext(data) {
-  const results = Array.isArray(data && data.results) ? data.results : []
-  if (results.length === 0) return ''
-  const lines = [
-    '## 记忆检索（zhishu-memory 自动注入）',
-    `开工前从用户 pg16 记忆库查到 ${results.length} 条相关记录。先对照下面的决定和踩过的坑；要更多再调 zhishu-memory.search。与本任务无关就忽略。`,
-    '',
-  ]
-  results.forEach((item, index) => {
-    const kind = item.kind || item.scope || ''
-    const title = String(item.title || '').replace(/\s+/g, ' ').trim()
-    const snippet = String(item.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 300)
-    const date = item.date ? ` · ${item.date}` : ''
-    lines.push(`${index + 1}. [${kind}] ${title}${date}`)
-    lines.push(`   ${snippet}`)
-  })
-  return lines.join('\n')
-}
 
 /**
  * Lines that are the model narrating its own process or addressing the user;
@@ -414,7 +429,7 @@ export function apply(ctx, config = {}) {
   try {
     const line = `[zhishu-memory] loaded ctx-plan=${cfg.ctxPlan ? 'on' : 'off'}`
       + ` swap=${cfg.ctxSwap ? 'on' : 'off'} threshold=${cfg.ctxThreshold}`
-      + ` ctx-base=${cfg.ctxBaseUrl || cfg.baseUrl}`
+      + ` ctx-base=${cfg.ctxBaseUrl || cfg.baseUrl} fmt=layered-v1`
     if (ctx.logger && typeof ctx.logger.info === 'function') ctx.logger.info(line)
     else console.log(line)
     audit(dir, { ts: new Date().toISOString(), event: 'plugin-loaded', line })
@@ -974,3 +989,7 @@ export function apply(ctx, config = {}) {
     })
   })
 }
+
+// 仅供 tools/test_bridge_headers.mjs 用：验证真实构造出来的请求头里有没有 x-api-key / x-client。
+// 不属于插件 API，宿主不会用到；删掉它不影响插件行为。
+export { postJson as __postJsonForTest }
