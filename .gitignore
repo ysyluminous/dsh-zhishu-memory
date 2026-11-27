@@ -11,7 +11,11 @@ secrets/
 
 # 运行时产物
 *.log
-logs/
+logs/*
+# 人工台账单独白名单入库（2026-11-27 定）：只收人手写的台账，
+# 其余 logs/ 下的机器产物（lifecycle-*.jsonl / docker-events-*.jsonl /
+# auth-events.jsonl / mcp-audit.jsonl）不进 git——它们会长、会带敏感字段。
+!logs/restarts.log
 uvicorn-*.log
 restart-*.log
 *.pid
@@ -37,6 +41,10 @@ venv/
 .ruff_cache/
 .mypy_cache/
 
+# 前端
+panel/node_modules/
+panel/dist/
+
 # 编辑器/系统
 .vscode/
 .idea/
@@ -48,4 +56,9 @@ desktop.ini
 watch-restart-*.exit.txt
 app/.cache/
 _app-backup-*/
+
+# 宿主插件依赖不入库（package.json / lock 入库，node_modules 不入）
+plugin/*/node_modules/
+plugin/*/*.log
+plugin/*/dist/
 
