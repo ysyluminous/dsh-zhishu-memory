@@ -247,16 +247,23 @@ def _args_summary(args: Any) -> str:
     return _short(" ".join(parts), 240)
 
 
-def _verdict(result: Any) -> tuple[bool, str]:
-    """工具把错误当正常结果返回（如 {"error": ...}），这里替客户端判一次。"""
+def _verdict(result: Any) -> tuple[bool, str, str]:
+    """工具把错误当正常结果返回（如 {"error": ...}），这里替客户端判一次。
+
+    第三个返回值 `dec`（2026-11-27 批）：工具结果里带 `decision` 时原样记进审计行，
+    日报就能一条 SQL 分出「业务结果（decision=pass/rejected/skip/forced）」与「真失败」，
+    不必再靠 `e` 是不是字面 ok=false 去猜。
+    """
     if getattr(result, "is_error", False):
-        return False, "is_error"
+        return False, "is_error", ""
+    dec = ""
     structured = getattr(result, "structured_content", None)
     if isinstance(structured, dict):
+        dec = _short(structured.get("decision") or "", 40)
         if structured.get("ok") is False:
-            return False, _short(structured.get("error") or "ok=false")
+            return False, _short(structured.get("error") or "ok=false"), dec
         if structured.get("error"):
-            return False, _short(structured.get("error"))
+            return False, _short(structured.get("error")), dec
     for block in getattr(result, "content", None) or []:
         text = getattr(block, "text", None)
         if not isinstance(text, str) or not text.lstrip().startswith("{"):
@@ -265,9 +272,11 @@ def _verdict(result: Any) -> tuple[bool, str]:
             payload = json.loads(text)
         except Exception:
             continue
-        if isinstance(payload, dict) and (payload.get("error") or payload.get("ok") is False):
-            return False, _short(payload.get("error") or "ok=false")
-    return True, ""
+        if isinstance(payload, dict):
+            dec = dec or _short(payload.get("decision") or "", 40)
+            if payload.get("error") or payload.get("ok") is False:
+                return False, _short(payload.get("error") or "ok=false"), dec
+    return True, "", dec
 
 
 # ── 中间件 ──────────────────────────────────────────────────────────────────
@@ -310,11 +319,13 @@ class McpAuditMiddleware(Middleware):
             record({"k": "tool", "sid": sid, **meta, "tool": tool, "args": args,
                     "ok": False, "e": _short(exc), "d": _ms(started)})
             raise
-        ok, error = _verdict(result)
+        ok, error, dec = _verdict(result)
         event = {"k": "tool", "sid": sid, **meta, "tool": tool, "args": args,
                  "ok": ok, "d": _ms(started)}
         if error:
             event["e"] = error
+        if dec:
+            event["dec"] = dec
         record(event)
         return result
 

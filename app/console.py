@@ -494,7 +494,12 @@ def compat_tools(_: Request) -> JSONResponse:
 
 
 def compat_preview(request: Request) -> JSONResponse:
-    return JSONResponse(compat.preview(request.query_params.get("id", "")))
+    # 少了 ?id= 是调用方参数错，回 400（原来落到 compat.preview 里抛异常 → 500）。
+    # 2026-11-27 批：并入下次必需重建，不许为它单独 recreate。
+    target = (request.query_params.get("id") or "").strip()
+    if not target:
+        return JSONResponse({"ok": False, "error": "缺少 id 参数"}, status_code=400)
+    return JSONResponse(compat.preview(target))
 
 
 async def compat_apply(request: Request) -> JSONResponse:

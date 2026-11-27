@@ -26,7 +26,7 @@ from . import rules as _rules
 from . import issues as _issues
 # 统一可见性出口：谁被 supersede 只在这里算一次，查文档的地方统一带 hidden_param()
 from . import visibility as _visibility
-from .config import DEFAULT_USER, MEM_DSN, REQUIRE_KEY, ZHISHU_DSN
+from .config import DATA_DIR, DEFAULT_USER, MEM_DSN, REQUIRE_KEY, ZHISHU_DSN
 
 
 def _conn(dsn: str):
@@ -3568,9 +3568,16 @@ def _is_supersede(body: str, title: str) -> bool:
 
 
 def _review_log(entry: dict) -> None:
-    """打回/放行的记录落到 jsonl（不进库，零 DDL；可当审计线索）。"""
+    """打回/放行的记录落到 jsonl（不进库，零 DDL；可当审计线索）。
+
+    2026-11-27 修台账漏洞（批）：原来写 `app/.cache/review_log.jsonl`——
+    那个目录**既不挂载也不持久**，容器一重建就清零，于是「谁在哪天打回了哪条、理由是什么」
+    在审计要引用时无处可查（实测宿主与容器里都找不到这个文件）。
+    现在落到 `DATA_DIR/audit/review-log.jsonl`，和 rules.jsonl 同一个已挂载目录。
+    """
     try:
-        path = _DF_CACHE_PATH.parent / "review_log.jsonl"
+        path = DATA_DIR / "audit" / "review-log.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
@@ -3643,7 +3650,12 @@ def review(user_id: str, doc_id: str, decision: str = "pass", reason: str = "", 
                 raise ValueError("找不到这条记忆：id 要用 remember 返回的原样字符串")
             path, kind, title, body = row[0], row[1], row[2] or "", row[3] or ""
             if "/pending/" not in path:
-                return {"ok": False, "id": path, "decision": "skip", "reason": "不在待审区，无需 review"}
+                # 2026-11-27 口径修正（批）：业务结果不再伪装成调用失败。
+                # 以前回 ok=False，审计只能把 e 写成字面 "ok=false"，于是 215 次 review 里
+                # 57 条业务结果被算成失败（27.9% 假警报）。现在 ok=True + decision + accepted，
+                # ok=False 只留给真失败（异常）。
+                return {"ok": True, "id": path, "decision": "skip", "accepted": None,
+                        "reason": "不在待审区，无需 review"}
 
             problems: list[str] = []
             if kind not in _ALLOWED_KINDS:
@@ -3696,8 +3708,10 @@ def review(user_id: str, doc_id: str, decision: str = "pass", reason: str = "", 
                 except Exception:
                     pass
                 c.commit()
-                return {"ok": False, "id": path, "archived_to": reject_path,
-                        "decision": "rejected", "problems": problems,
+                # 2026-11-27 口径修正（批）：业务拒绝也算「调用成功」，用 accepted=False 表达业务结果；
+                # ok=False 只留给真失败。老语义靠 decision/accepted 两个字段承接。
+                return {"ok": True, "id": path, "archived_to": reject_path,
+                        "decision": "rejected", "accepted": False, "problems": problems,
                         "hint": "已归档到 rejected/（不删、可按 id 直取）；改好再 remember 一遍"}
 
             new_path = path.replace("/pending/", "/", 1)
