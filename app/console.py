@@ -27,6 +27,7 @@ from .json_out import SafeJSONResponse as JSONResponse
 from .config import DB_LABEL, MEM_DSN, REQUIRE_KEY, SERVICE_ENV
 from .mcp_audit import audit_info, load_events
 from .service import _conn
+from . import compat
 
 _HERE = Path(__file__).parent
 _HTML_CACHE: str | None = None
@@ -487,6 +488,29 @@ def _page(_: Request) -> HTMLResponse:
     return HTMLResponse(_html())
 
 
+# ── 兼容工具（2026-11-25）：跨工具指令扫描 / 预览 / 追加 ──
+def compat_tools(_: Request) -> JSONResponse:
+    return JSONResponse(compat.scan())
+
+
+def compat_preview(request: Request) -> JSONResponse:
+    return JSONResponse(compat.preview(request.query_params.get("id", "")))
+
+
+async def compat_apply(request: Request) -> JSONResponse:
+    body = await request.json()
+    return JSONResponse(compat.apply(str(body.get("id", ""))))
+
+
+def compat_prompt(_: Request) -> JSONResponse:
+    return JSONResponse(compat.prompt())
+
+
+async def compat_save(request: Request) -> JSONResponse:
+    body = await request.json()
+    return JSONResponse(compat.save_prompt(str(body.get("text", ""))))
+
+
 def register_console(mcp) -> None:
     """把控制台挂到服务本体的同源路径上（不走 DSH、不另起端口）。"""
     global _SERVER
@@ -502,3 +526,8 @@ def register_console(mcp) -> None:
     mcp.custom_route("/console/api/doc", methods=["GET"])(doc_detail)
     mcp.custom_route("/console/api/quiz", methods=["GET"])(quiz)
     mcp.custom_route("/console/api/mcp", methods=["GET"])(mcp_service)
+    mcp.custom_route("/console/api/compat", methods=["GET"])(compat_tools)
+    mcp.custom_route("/console/api/compat/preview", methods=["GET"])(compat_preview)
+    mcp.custom_route("/console/api/compat/apply", methods=["POST"])(compat_apply)
+    mcp.custom_route("/console/api/compat/prompt", methods=["GET"])(compat_prompt)
+    mcp.custom_route("/console/api/compat/prompt", methods=["POST"])(compat_save)

@@ -15,8 +15,10 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
-_ROOT = pathlib.Path(__file__).resolve().parents[2]
-_PATH = pathlib.Path(os.getenv("MEM_RULES_PATH") or (_ROOT / "data" / "audit" / "rules.jsonl"))
+from .config import DATA_DIR
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_PATH = pathlib.Path(os.getenv("MEM_RULES_PATH") or (DATA_DIR / "audit" / "rules.jsonl"))
 _LOCK = threading.Lock()
 MAX_RULES = 200
 
@@ -78,8 +80,17 @@ def _norm_topics(value: Any) -> list[str]:
 def set_rule(path: str, *, uid: str, kind: str = "rule", title: str = "",
              summary: str = "", priority: Any = 50, pinned: Any = False,
              project: str = "", topics: Any = None, approved: bool = False,
-             source: str = "", anchor: str = "", by: str = "ai") -> dict[str, Any]:
-    """写入/覆盖一条规则或提权记录；同一 path 后写生效。"""
+             source: str = "", anchor: str = "", by: str = "ai",
+             mandatory: Any = None) -> dict[str, Any]:
+    """写入/覆盖一条规则或提权记录；同一 path 后写生效。
+
+    2026-11-26 新增 mandatory（强制规则）：用户原话「规则那个排序应该添加一个字段
+    强制规则，不算个数，不会被淹没掉」。语义是——mandatory=True 的规则在 gate 注入时
+    **独立占席、不占 _GATE_RULE_MAX 名额**，也不会被后来新增的 pinned 规则按时间挤下去。
+    与 pinned 的区别：pinned 只是「优先级排序时靠前」，规则一多照样被截断；
+    mandatory 是「无论如何都要出现」，用于 RSI 飞轮/做事顺序/前置体检这类元规则。
+    mandatory=None 表示不覆盖已有值（兼容老记录/老调用）。
+    """
     existing = _fold().get(path) or {}
     rec = {
         **existing,
@@ -91,6 +102,8 @@ def set_rule(path: str, *, uid: str, kind: str = "rule", title: str = "",
         "summary": summary or existing.get("summary") or "",
         "priority": _norm_priority(priority),
         "pinned": bool(pinned),
+        "mandatory": (bool(mandatory) if mandatory is not None
+                      else bool(existing.get("mandatory"))),
         "project": (project or "").strip(),
         "topics": _norm_topics(topics if topics is not None else existing.get("topics")),
         "approved": bool(approved),
@@ -116,6 +129,7 @@ def approve(old_path: str, new_path: str) -> dict[str, Any] | None:
         new_path, uid=rec.get("uid") or "", kind=rec.get("kind") or "rule",
         title=rec.get("title") or "", summary=rec.get("summary") or "",
         priority=rec.get("priority") or 100, pinned=rec.get("pinned", True),
+        mandatory=rec.get("mandatory"),
         project=rec.get("project") or "", topics=rec.get("topics") or [],
         approved=True, source=rec.get("source") or "", anchor=rec.get("anchor") or "",
         by="review",
@@ -134,11 +148,12 @@ def update(path: str, **fields: Any) -> dict[str, Any] | None:
         return None
     allowed = {k: v for k, v in fields.items()
                if k in {"priority", "pinned", "project", "topics", "approved",
-                        "title", "summary", "source", "anchor"}}
+                        "title", "summary", "source", "anchor", "mandatory"}}
     return set_rule(path, uid=rec.get("uid") or "", kind=rec.get("kind") or "rule",
                     title=rec.get("title") or "", summary=rec.get("summary") or "",
                     priority=allowed.get("priority", rec.get("priority")),
                     pinned=allowed.get("pinned", rec.get("pinned")),
+                    mandatory=allowed.get("mandatory", rec.get("mandatory")),
                     project=allowed.get("project", rec.get("project") or ""),
                     topics=allowed.get("topics", rec.get("topics") or []),
                     approved=allowed.get("approved", rec.get("approved")),
@@ -148,7 +163,7 @@ def update(path: str, **fields: Any) -> dict[str, Any] | None:
 
 
 def active(uid: str = "") -> list[dict[str, Any]]:
-    """已批准且未删除的规则/提权记录；按 pinned > priority > 更新时间。"""
+    """已批准且未删除的规则/提权记录；按 mandatory > pinned > priority > 更新时间。"""
     rows = []
     for rec in _fold().values():
         if not rec.get("approved"):
@@ -156,7 +171,8 @@ def active(uid: str = "") -> list[dict[str, Any]]:
         if uid and rec.get("uid") != uid:
             continue
         rows.append(rec)
-    rows.sort(key=lambda r: (bool(r.get("pinned")), int(r.get("priority") or 0),
+    rows.sort(key=lambda r: (bool(r.get("mandatory")), bool(r.get("pinned")),
+                             int(r.get("priority") or 0),
                              str(r.get("ts") or "")), reverse=True)
     return rows[:MAX_RULES]
 
