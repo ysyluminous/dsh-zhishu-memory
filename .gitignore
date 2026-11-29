@@ -66,3 +66,6 @@ plugin/*/dist/
 data/
 .secrets/
 watchdog-state*.json
+
+# 旧版整体归档，不进仓库
+_archive/
