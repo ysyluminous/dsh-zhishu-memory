@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from .config import DATA_DIR
+from . import jsonl as _jsonl
 
 import json
 import pathlib
@@ -54,7 +55,7 @@ def feedback_stats(days: int = 7) -> dict:
     per_doc: dict[str, dict] = {}
     sums: dict[str, float] = {}
     counts: dict[str, int] = {}
-    for line in _FEEDBACK.read_text(encoding="utf-8").splitlines():
+    for line in _jsonl.lines(_FEEDBACK):
         if not line.strip():
             continue
         try:

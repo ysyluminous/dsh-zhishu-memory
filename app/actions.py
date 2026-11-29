@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import DATA_DIR
+from . import jsonl as _jsonl
 
 _DIR = pathlib.Path(os.environ.get("MEM_ACTIONS_DIR", str(DATA_DIR / "actions")))
 _SETTINGS = _DIR / "settings.json"
@@ -173,7 +174,7 @@ def _service_audit(limit: int = 200) -> list[dict[str, Any]]:
     if not _AUDIT.exists():
         return []
     rows: list[dict[str, Any]] = []
-    for line in _AUDIT.read_text(encoding="utf-8").splitlines()[-limit:]:
+    for line in _jsonl.tail(_AUDIT, limit):
         if not line.strip():
             continue
         try:
@@ -188,7 +189,7 @@ def _plugin_audit(limit: int = 200) -> list[dict[str, Any]]:
     if not PLUGIN_AUDIT.exists():
         return []
     rows: list[dict[str, Any]] = []
-    for line in PLUGIN_AUDIT.read_text(encoding="utf-8").splitlines()[-limit:]:
+    for line in _jsonl.tail(PLUGIN_AUDIT, limit):
         if not line.strip():
             continue
         try:

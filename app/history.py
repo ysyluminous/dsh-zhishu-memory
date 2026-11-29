@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from .config import DATA_DIR
+from . import jsonl as _jsonl
 
 import hashlib
 import json
@@ -75,7 +76,7 @@ def verify() -> dict:
         return {"ok": True, "lines": 0, "first_bad": None}
     prev = ""
     n = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in _jsonl.lines(path):
         if not line.strip():
             continue
         n += 1
@@ -100,7 +101,7 @@ def for_doc(doc_id: str, limit: int = 20) -> dict:
     if not path.exists():
         return {"doc_id": doc_id, "count": 0, "events": []}
     hits = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in _jsonl.lines(path):
         if not line.strip():
             continue
         try:

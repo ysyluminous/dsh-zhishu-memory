@@ -30,6 +30,7 @@
 from __future__ import annotations
 
 from .config import DATA_DIR
+from . import jsonl as _jsonl
 
 import json
 import os
@@ -77,7 +78,7 @@ def _events() -> list[dict[str, Any]]:
     if not _PATH.exists():
         return []
     out: list[dict[str, Any]] = []
-    for line in _PATH.read_text(encoding="utf-8").splitlines():
+    for line in _jsonl.lines(_PATH):
         if not line.strip():
             continue
         try:

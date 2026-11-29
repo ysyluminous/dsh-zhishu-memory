@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import DATA_DIR
+from . import jsonl as _jsonl
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _PATH = pathlib.Path(os.getenv("MEM_RULES_PATH") or (DATA_DIR / "audit" / "rules.jsonl"))
@@ -42,7 +43,7 @@ def _fold() -> dict[str, dict[str, Any]]:
         return {}
     state: dict[str, dict[str, Any]] = {}
     try:
-        lines = _PATH.read_text(encoding="utf-8").splitlines()
+        lines = _jsonl.lines(_PATH)
     except Exception:
         return {}
     for line in lines:
