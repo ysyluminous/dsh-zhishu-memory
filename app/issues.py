@@ -68,21 +68,48 @@ def _now() -> str:
 
 def _append(path: pathlib.Path, rec: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
+    # errors="replace"：上游读进来的坏字节替换字符要能写出去，不能把写入方崩掉（WO-F1）
+    with path.open("a", encoding="utf-8", errors="replace") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
+_READ_ERRORS = _DIR / "read-error.log"
+
+
+def _log_read_error(path: pathlib.Path, kind: str, detail: str) -> None:
+    """读语料出问题时显式落一行日志（WO-F1：以前直接抛 UnicodeDecodeError 冒到 remember 外面）。
+
+    只追加、限量，绝不抛：记录轨不能把主路径带崩。
+    """
+    try:
+        _READ_ERRORS.parent.mkdir(parents=True, exist_ok=True)
+        with _READ_ERRORS.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"{_now()}\t{kind}\t{path.name}\t{detail}\n")
+    except Exception:
+        pass
+
+
 def _read(path: pathlib.Path) -> list[dict[str, Any]]:
+    """按字节读 + errors="replace" 解码：坏字节只影响那一行，不能让整本事项库读不出来。
+
+    2026-11-28 实测：issues.jsonl 末尾 290 字节是并发写入插进来的非 UTF-8 字节
+    （pos 3486273 = 0x9a），read_text(encoding="utf-8") 直接抛 UnicodeDecodeError，
+    后果是 remember 的 issue.ok=false。
+    """
     if not path.exists():
         return []
+    raw = path.read_bytes().decode("utf-8", errors="replace")
     out: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    bad = 0
+    for line in raw.splitlines():
         if not line.strip():
             continue
         try:
             out.append(json.loads(line))
         except Exception:
-            continue
+            bad += 1
+    if bad:
+        _log_read_error(path, "skip-line", f"skipped={bad} lines_unparseable")
     return out
 
 
@@ -802,18 +829,36 @@ def pending_maintenance() -> dict[str, Any]:
     }
 
 
+def _issue_or_fallback(issue_id: str, title: str, project: str = "",
+                       summary: str = "", method: str = "rule",
+                       path: str = "") -> dict[str, Any]:
+    """append 之后重新折叠该事项；读不到就回一个临时对象并落日志（WO-F1 的 KeyError 来源）。
+
+    以前这里是 `load_issues()[issue_id]`：并发写入 / 文件末尾坏字节时直接 KeyError，
+    整次 remember 的 issue.ok 变 false。事项挂不上不该连累写入本身。
+    """
+    state = load_issues()
+    item = state.get(issue_id)
+    if item is not None:
+        return item
+    _log_read_error(_ISSUES, "issue-missing", f"issue_id={issue_id} 写入后读不到")
+    return {"issue_id": issue_id, "title": title, "project": project, "summary": summary,
+            "path": path, "status": "active", "priority": 2, "method": method,
+            "created_at": _now(), "updated_at": _now(), "degraded": True}
+
+
 def ensure_issue(issue_id: str, title: str, project: str = "", summary: str = "",
                  method: str = "rule", path: str = "") -> dict[str, Any]:
     state = load_issues()
     if issue_id in state:
         if path and (state[issue_id].get("path") or "") != path:
             set_path(issue_id, path, reason="ensure_issue 校正路径")
-            return load_issues()[issue_id]
+            return _issue_or_fallback(issue_id, title, project, summary, method, path)
         return state[issue_id]
     _append(_ISSUES, {"ts": _now(), "action": "create", "issue_id": issue_id,
                       "title": title, "project": project, "summary": summary,
                       "path": path or "", "priority": 2, "method": method})
-    return load_issues()[issue_id]
+    return _issue_or_fallback(issue_id, title, project, summary, method, path)
 
 
 def link(issue_id: str, entity_id: str, relation: str = "belongs",
@@ -903,7 +948,9 @@ def decide_issue(text: str, kind: str = "event") -> dict[str, Any]:
             return {"decision": "reuse", "issue_id": best_id, "confidence": round(best, 4),
                     "method": "similarity"}
         if best >= AMBIGUOUS_SIM:
-            cands = [{"issue_id": i, "title": load_issues()[i]["title"],
+            # 两次 load_issues 之间可能有并发写入；取不到就退回 id，不再抛 KeyError（WO-F1）
+            known = load_issues()
+            cands = [{"issue_id": i, "title": (known.get(i) or {}).get("title") or i,
                       "confidence": round(s, 4)} for i, s in scored[:3] if s >= AMBIGUOUS_SIM]
             return {"decision": "ambiguous", "confidence": round(best, 4),
                     "method": "similarity", "candidates": cands}
@@ -934,6 +981,9 @@ def auto_assign(entity_id: str, title: str, body: str, kind: str = "event",
     try:
         verdict = decide_issue(text, kind)
     except Exception as exc:                      # 判定失败不能连累 remember
+        # 显式落日志：以前这里只把 ok=false 返给调用方，第二天没人知道为什么挂不上
+        _log_read_error(_ASSIGN, "assign-fail",
+                        f"entity={entity_id} kind={kind} {type(exc).__name__}: {exc}")
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     action = verdict["decision"]
@@ -965,13 +1015,19 @@ def auto_assign(entity_id: str, title: str, body: str, kind: str = "event",
         link(issue_id, entity_id, "belongs", "auto-create", verdict.get("confidence", 0.4))
     # ambiguous / orphan：不建事项、不挂，等工作台人工归并（这就是 orphan 池）
 
-    _append(_ASSIGN, {"ts": _now(), "entity_id": entity_id, "kind": kind,
-                      "decision": action, "issue_id": issue_id,
-                      "confidence": verdict.get("confidence"),
-                      "method": verdict.get("method"),
-                      "signal": verdict.get("signal"),
-                      "candidates": verdict.get("candidates"),
-                      "reason": verdict.get("reason")})
+    try:
+        _append(_ASSIGN, {"ts": _now(), "entity_id": entity_id, "kind": kind,
+                          "decision": action, "issue_id": issue_id,
+                          "confidence": verdict.get("confidence"),
+                          "method": verdict.get("method"),
+                          "signal": verdict.get("signal"),
+                          "candidates": verdict.get("candidates"),
+                          "reason": verdict.get("reason")})
+    except Exception as exc:
+        _log_read_error(_ASSIGN, "assign-append-fail",
+                        f"entity={entity_id} {type(exc).__name__}: {exc}")
+        return {"ok": False, "decision": action, "issue_id": issue_id,
+                "error": f"assign append 失败: {type(exc).__name__}: {exc}"}
     return {"ok": True, "decision": action, "issue_id": issue_id, **verdict}
 
 
