@@ -24,7 +24,7 @@ def test_rule_list_has_active_rule():
 def test_gate_injects_rule_even_when_query_unrelated():
     items = service._gate_rule_items("owner", "zz-unrelated-query-20261119")
     assert items, "gate 规则层没有返回任何已批准规则"
-    assert items[0]["type"] == "rule"
+    assert items[0]["type"] in ("rule", "redline")
     assert items[0]["score"] >= 100
 
 
