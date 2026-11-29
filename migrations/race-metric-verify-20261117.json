@@ -1,0 +1,164 @@
+{
+  "table": "race_metric",
+  "table_comment": "记忆赛马 A/B 每日报表；同一天可重跑，run_id 区分，取当日最后一轮",
+  "columns": 28,
+  "column_comments": 7,
+  "plan_comment": "A=pg16（gate+trigram+插件写回）；B=Hindsight（内容提取+本地向量）",
+  "indexes": [
+    {
+      "name": "race_metric_pkey",
+      "def": "CREATE UNIQUE INDEX race_metric_pkey ON mem.race_metric USING btree (id)"
+    },
+    {
+      "name": "race_metric_uniq",
+      "def": "CREATE UNIQUE INDEX race_metric_uniq ON mem.race_metric USING btree (user_id, day, plan, query_set, run_id)"
+    },
+    {
+      "name": "race_metric_day_idx",
+      "def": "CREATE INDEX race_metric_day_idx ON mem.race_metric USING btree (day DESC, plan)"
+    }
+  ],
+  "column_list": [
+    [
+      "id",
+      "bigint",
+      true
+    ],
+    [
+      "user_id",
+      "text",
+      true
+    ],
+    [
+      "day",
+      "date",
+      true
+    ],
+    [
+      "plan",
+      "text",
+      true
+    ],
+    [
+      "run_id",
+      "text",
+      true
+    ],
+    [
+      "query_set",
+      "text",
+      true
+    ],
+    [
+      "set_hash",
+      "text",
+      true
+    ],
+    [
+      "q_total",
+      "integer",
+      true
+    ],
+    [
+      "hit3",
+      "integer",
+      true
+    ],
+    [
+      "hit10",
+      "integer",
+      true
+    ],
+    [
+      "hit3_rate",
+      "numeric(5,2)",
+      true
+    ],
+    [
+      "hit10_rate",
+      "numeric(5,2)",
+      true
+    ],
+    [
+      "empty_count",
+      "integer",
+      true
+    ],
+    [
+      "empty_rate",
+      "numeric(5,2)",
+      true
+    ],
+    [
+      "p50_ms",
+      "integer",
+      false
+    ],
+    [
+      "p95_ms",
+      "integer",
+      false
+    ],
+    [
+      "writeback_ok",
+      "integer",
+      false
+    ],
+    [
+      "writeback_total",
+      "integer",
+      false
+    ],
+    [
+      "writeback_rate",
+      "numeric(5,2)",
+      false
+    ],
+    [
+      "subjective_avg",
+      "numeric(3,2)",
+      false
+    ],
+    [
+      "subjective_n",
+      "integer",
+      false
+    ],
+    [
+      "docs",
+      "integer",
+      false
+    ],
+    [
+      "docs_gap_pct",
+      "numeric(6,2)",
+      false
+    ],
+    [
+      "env",
+      "text",
+      false
+    ],
+    [
+      "invalid",
+      "boolean",
+      true
+    ],
+    [
+      "invalid_reason",
+      "text",
+      false
+    ],
+    [
+      "note",
+      "text",
+      false
+    ],
+    [
+      "created_at",
+      "timestamp with time zone",
+      true
+    ]
+  ],
+  "rows": 0
+}
