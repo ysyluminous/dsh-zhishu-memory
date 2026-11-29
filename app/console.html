@@ -55,6 +55,9 @@
   .note b{color:var(--warn)}
   input,select,button{font:inherit;font-size:13px;padding:5px 9px;border:1px solid var(--line);
         border-radius:6px;background:#fff;color:var(--ink)}
+  textarea{width:100%;min-height:200px;font:12.5px/1.6 var(--mono);padding:8px 10px;
+        border:1px solid var(--line);border-radius:6px}
+  .ok{color:#146c2e}.warn{color:#a35b00}.bad{color:#a12b1d}
   button{cursor:pointer}
   button:hover{border-color:#b9c2cf}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
@@ -86,6 +89,7 @@
     <a data-v="ctx">上下文</a>
     <a data-v="gate">门控日志</a>
     <a data-v="mcp">MCP 服务</a>
+    <a data-v="compat">兼容 AI</a>
     <a data-v="docs">记忆与题库</a>
   </nav>
   <section id="view"><div class="empty">载入中…</div></section>
@@ -121,6 +125,18 @@ function fail(e){ view.innerHTML = '<div class="empty err">'+esc(e.message||e)+'
   }catch(e){ document.getElementById('envBadge').textContent = 'env=? (health 不可达)'; }
   // 深链：#ctx / #ctx/2393 / #convs / #docs —— 方便贴给人和截图
   const h = decodeURIComponent(location.hash.slice(1));
+  // 嵌入模式（?embed=1）：给 DSH 插件工作台当 iframe 用，去掉自己的页头与左栏。
+  const embed = new URLSearchParams(location.search).get('embed') === '1';
+  if (embed) {
+    const head = document.querySelector('header');
+    const side = document.querySelector('nav');
+    const mainEl = document.querySelector('main');
+    if (head) head.style.display = 'none';
+    if (side) side.style.display = 'none';
+    if (mainEl) { mainEl.style.padding = '0'; mainEl.style.display = 'block'; }
+    go(h || 'compat');
+    return;
+  }
   if(h.startsWith('ctx/')) openCtx(Number(h.split('/')[1]));
   else if(h) go(h);
   else go('overview');
@@ -136,6 +152,7 @@ function go(v){
   if(v==='ctx') renderCtx();
   if(v==='gate') renderGate();
   if(v==='mcp') renderMcp();
+  if(v==='compat') renderCompat();
   if(v==='docs') renderDocs();
 }
 
@@ -562,6 +579,82 @@ async function openDoc(path){
       </div></div>
       <pre>${esc(d.body)}</pre>`;
   }catch(e){ fail(e); }
+}
+// ── 兼容 AI（2026-11-25）：扫描常驻指令文件 → 预览 → 手动追加 ──
+const COMPAT_LABEL = {auto:'插件自动注入', current:'已最新', stale:'旧版本',
+  no_block:'未写入', no_file:'未找到文件', unreadable:'不可读'};
+async function renderCompat(){
+  view.innerHTML = '<div class="row"><button onclick="renderCompat()">刷新</button>'+
+    '<span class="muted" id="compatMeta">载入中…</span></div><div id="compatBody"></div>';
+  try{
+    const d = await api('/console/api/compat');
+    document.getElementById('compatMeta').textContent =
+      '提示词 v'+d.version+' · '+d.prompt_chars+' 字 · '+d.prompt_path;
+    const rows = d.tools.map(t => {
+      const cls = t.status==='current'?'ok':((t.status==='no_block'||t.status==='stale')?'warn':'muted');
+      const label = (COMPAT_LABEL[t.status]||t.status) + (t.block_version?(' v'+t.block_version):'');
+      const act = t.auto ? '<span class="muted">—</span>'
+        : (t.writable ? '<button onclick="compatPreview(\''+t.id+'\')">预览</button> '+
+            '<button onclick="compatApply(\''+t.id+'\')">'+(t.status==='current'?'重写':'追加')+'</button>'
+          : '<span class="muted">不可写</span>');
+      return '<tr><td>'+esc(t.name)+'</td><td class="muted">'+esc(t.path||'')+'</td>'+
+        '<td class="'+cls+'">'+esc(label)+'</td><td class="muted">'+esc(t.mtime||'')+'</td>'+
+        '<td>'+act+'</td></tr>';
+    }).join('');
+    document.getElementById('compatBody').innerHTML = `
+      <div class="card"><div class="row"><b>提示词（在线，单一真源）</b>
+        <button onclick="openPromptEditor()">编辑</button></div>
+        <div class="muted">改完保存会升版本；已写块会显示「旧版本」，逐一点追加即可。</div></div>
+      <table><thead><tr><th>工具</th><th>常驻指令文件</th><th>状态</th><th>更新时间</th><th>操作</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+      <div class="row" style="margin-top:12px">
+        <button onclick="compatApplyAll()">全部追加（只写未最新且可写的）</button>
+        <span class="muted">写前备份到 data/compat/backups/</span></div>`;
+  }catch(e){ fail(e); }
+}
+async function openPromptEditor(){
+  const d = await api('/console/api/compat/prompt');
+  view.innerHTML = '<div class="card"><div class="row"><b>提示词 v'+d.version+'</b>'+
+    '<button onclick="renderCompat()">返回</button><button onclick="savePrompt()">保存（升版本）</button></div>'+
+    '<textarea id="compatPromptText">'+esc(d.text)+'</textarea></div>';
+}
+async function savePrompt(){
+  const text = document.getElementById('compatPromptText').value;
+  const r = await fetch('/console/api/compat/prompt',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({text})});
+  if(!r.ok){ alert('保存失败：HTTP '+r.status); return; }
+  const d = await r.json(); alert('已保存 v'+d.version); renderCompat();
+}
+async function compatPreview(id){
+  const d = await api('/console/api/compat/preview?id='+encodeURIComponent(id));
+  view.innerHTML = '<div class="card"><div class="row"><b>'+esc(id)+' 预览</b>'+
+    '<span class="muted">'+esc(d.path)+'</span>'+
+    '<button onclick="compatApply(\''+id+'\')">确认追加</button>'+
+    '<button onclick="renderCompat()">返回</button></div>'+
+    '<div class="muted">'+esc(d.diff)+'</div></div><pre>'+esc(d.next||'(无)')+'</pre>';
+}
+async function compatApply(id){
+  const r = await fetch('/console/api/compat/apply',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});
+  const d = await r.json();
+  if(!d.ok){ alert('失败：'+(d.error||d.status)); return; }
+  alert(d.written ? ('已写入 '+id+' v'+d.version+(d.backup?('\n备份：'+d.backup):''))
+                  : (id+' 已是最新，无需写'));
+  renderCompat();
+}
+async function compatApplyAll(){
+  const d = await api('/console/api/compat');
+  const todo = d.tools.filter(t => !t.auto && t.writable && t.status!=='current');
+  if(!todo.length){ alert('没有需要追加的工具'); return; }
+  if(!confirm('将写入：'+todo.map(t=>t.name).join('、')+'，继续？')) return;
+  const out=[];
+  for(const t of todo){
+    const r = await fetch('/console/api/compat/apply',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({id:t.id})});
+    const j = await r.json();
+    out.push(t.name+': '+(j.ok?(j.written?'已写':'已最新'):('失败 '+(j.error||j.status))));
+  }
+  alert(out.join('\n')); renderCompat();
 }
 </script>
 </body>
