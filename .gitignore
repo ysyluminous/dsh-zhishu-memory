@@ -62,3 +62,7 @@ plugin/*/node_modules/
 plugin/*/*.log
 plugin/*/dist/
 
+# 语料与本机密钥：不出本机、不进公开仓库（2026-11-29 定）
+data/
+.secrets/
+watchdog-state*.json
