@@ -9,6 +9,7 @@ import {
   BranchesOutlined,
   LinkOutlined,
   ProjectOutlined,
+  AppstoreOutlined,
 } from '@ant-design/icons';
 import { useLoad, api } from './api';
 import Overview from './pages/Overview';
@@ -19,6 +20,7 @@ import Gate from './pages/Gate';
 import Mcp from './pages/Mcp';
 import Ctx from './pages/Ctx';
 import Compat from './pages/Compat';
+import Presets from './pages/Presets';
 import Login from './pages/Login';
 import { useTheme } from './theme';
 
@@ -31,6 +33,7 @@ const PAGES = [
   { key: 'convs', icon: <MessageOutlined />, label: '会话', el: <Convs /> },
   { key: 'ctx', icon: <BranchesOutlined />, label: '上下文', el: <Ctx /> },
   { key: 'docs', icon: <FileTextOutlined />, label: '记忆', el: <Docs /> },
+  { key: 'presets', icon: <AppstoreOutlined />, label: '预设', el: <Presets /> },
   { key: 'gate', icon: <SafetyOutlined />, label: '门控', el: <Gate /> },
   { key: 'mcp', icon: <ApiOutlined />, label: 'MCP 服务', el: <Mcp /> },
   { key: 'compat', icon: <LinkOutlined />, label: '兼容 AI', el: <Compat /> },

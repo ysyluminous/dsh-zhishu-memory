@@ -361,6 +361,12 @@ from .console_auth import register_console_auth  # noqa: E402
 
 register_console_auth(mcp)
 
+# 预设在线管理（/console/api/presets*）：2026-11-29 用户定「预设不住本地文件，住 PG，面板在线改」。
+# 种子 tools/preset_seed.py，分发 install/init.sql（tools/build_init_sql.py 导出）。
+from .presets import register_presets  # noqa: E402
+
+register_presets(mcp)
+
 
 @mcp.custom_route("/search", methods=["GET"])
 async def http_search(request: Request) -> JSONResponse:

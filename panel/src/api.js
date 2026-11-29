@@ -68,6 +68,11 @@ export const api = {
   taskCreate: (payload) => postJSON('/console/api/tasks', payload),
   taskMove: (payload) => postJSON('/console/api/tasks/move', payload),
   taskEvents: (id) => getJSON(`/console/api/tasks/events${qs({ id })}`),
+  // 预设在线管理（2026-11-29 用户定：预设住 PG，面板在线看/在线改，init.sql 分发）。
+  presets: ({ q = '', group = '', limit = 200, offset = 0 } = {}) =>
+    getJSON(`/console/api/presets${qs({ q, group, limit, offset })}`),
+  presetDetail: (ref) => getJSON(`/console/api/presets/detail${qs({ ref })}`),
+  presetSave: (payload) => postJSON('/console/api/presets/save', payload),
   // 登录：会话是服务端签名 cookie，前端不存口令、不存 token，页面刷新靠 cookie 续用。
   authStatus: () => getJSON('/console/api/auth-status'),
   login: (user, password) => postJSON('/console/api/login', { user, password }),
