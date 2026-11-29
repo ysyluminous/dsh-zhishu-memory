@@ -46,7 +46,8 @@ from .service import _conn
 
 COLS = ("running", "waiting", "attention", "done", "plan")
 BOARD_COLS = ("running", "waiting", "attention", "done")
-KINDS = ("task", "plan")
+# ask = 决策请示卡（2026-11-29 用户定：请示进「等你处理」，选 A/B/C/D 或批注后确认入库）
+KINDS = ("task", "plan", "ask")
 OWNERS = ("owner", "ai")
 BATCHES = ("A", "B", "C", "D", "E", "F", "board")
 COL_LABELS = {

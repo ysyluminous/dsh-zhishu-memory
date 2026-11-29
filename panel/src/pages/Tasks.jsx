@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   Alert, Button, Drawer, Descriptions, Empty, Input, Modal,
-  Segmented, Select, Space, Switch, Tag, Typography, message,
+  Radio, Segmented, Select, Space, Switch, Tag, Typography, message,
 } from 'antd';
 import { useLoad, api } from '../api';
 
@@ -34,6 +34,128 @@ const BATCH_LABEL = {
 
 const metaStyle = { fontSize: 12, color: MUTED };
 
+// 请示卡详情（2026-11-29 用户定「放到看板等你处理，选 ABCD 或写批注，点确认就入库」）：
+// 五段式整段摊在一张卡里（描述 / 选项+优缺点 / 客观推荐），选完或批注完点「确认入库」，
+// 台账 mem.ask 落答复、卡片移「完成」并留痕，AI 侧用 ask_answers 接盘。
+// 看板优先级档位（用户 2026-11-29 口径：紧急30 / 高20 / 中15 / 卡点11 / 阻塞11 / 低10）
+const BANDS = [[30, '紧急'], [20, '高'], [15, '中'], [11, '卡点·阻塞'], [10, '低']];
+const bandOf = (p) => {
+  const n = Number(p) || 0;
+  const hit = BANDS.find(([v]) => v === n);
+  if (hit) return hit[1];
+  if (n >= 30) return '紧急以上';
+  if (n >= 20) return '高';
+  if (n >= 15) return '中';
+  if (n >= 11) return '卡点·阻塞';
+  return '低';
+};
+
+function AskPanel({ ask, busy, onSubmit }) {
+  const [key, setKey] = useState('');
+  const [note, setNote] = useState('');
+  const [win, setWin] = useState(null);
+  const opts = ask.options || [];
+  const answered = ask.status === 'answered';
+  useEffect(() => {
+    api.askWindow().then(setWin).catch(() => setWin(null));
+  }, []);
+  const windowLine = win
+    ? ` · 现在 ${win.now_local}${win.in_window ? `（${win.window}时段内）` : `（非时段，下段 ${win.next_window} ${win.next_start}）`}`
+    : '';
+
+  return (
+    <Space direction="vertical" style={{ width: '100%' }} size={12}>
+      <div style={{ ...metaStyle, fontSize: 12 }}>
+        {bandOf(ask.priority)}（{ask.priority}）
+        {ask.due_at ? ` · ${ask.overdue ? '已过' : '截止'} ${ask.due_at}` : ''}
+        {windowLine}
+      </div>
+      <div>
+        <div style={{ ...metaStyle, marginBottom: 4 }}>决策描述</div>
+        <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13, marginBottom: 0 }}>{ask.body}</Paragraph>
+      </div>
+
+      <div>
+        <div style={{ ...metaStyle, marginBottom: 6 }}>
+          决策选项 · 优缺点{answered ? '' : '（点一行就选中）'}
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {opts.map((o) => {
+            const on = key === o.key;
+            return (
+              <div
+                key={o.key}
+                onClick={() => { if (!answered) setKey(o.key); }}
+                style={{
+                  border: `1px solid ${on ? DOT.waiting : LINE}`, background: on ? SOFT : CARD,
+                  borderRadius: 6, padding: '9px 11px', cursor: answered ? 'default' : 'pointer',
+                }}
+              >
+                <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+                  <Radio checked={on} disabled={answered} />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: 13, fontWeight: 600, color: TEXT }}>{o.key}｜{o.label}</div>
+                    {o.desc ? <div style={{ fontSize: 12, color: TEXT, marginTop: 4 }}>{o.desc}</div> : null}
+                    <div style={{ fontSize: 12, color: MUTED, marginTop: 4, lineHeight: 1.6 }}>
+                      <div>收益：{o.pros || '—'}</div>
+                      <div>代价：{o.cons || '—'}</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div>
+        <div style={{ ...metaStyle, marginBottom: 4 }}>客观推荐</div>
+        <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13, marginBottom: 0 }}>{ask.recommend}</Paragraph>
+      </div>
+
+      {answered ? (
+        <Alert
+          type="success"
+          showIcon
+          message={`已入库：选 ${ask.answer_key || '—'}${ask.answer_note ? ` · 批注「${ask.answer_note}」` : ''}`}
+          description={`${ask.answered_by || ''} · ${ask.answered_at || ''} · AI 接盘后按这条执行`}
+        />
+      ) : (
+        <>
+          {ask.overdue ? (
+            <Alert
+              type="warning"
+              showIcon
+              message={`已过 ${ask.due_at} 没人拍板，AI 已转做不需决策的事`}
+              description="选完点「确认入库」随时能拍；挂起不会替你做任何动作。"
+            />
+          ) : (
+            <div style={metaStyle}>截止 {ask.due_at}：到点没回，这条自动挂起进「需要关注」。</div>
+          )}
+          <TextArea
+            placeholder="批注（可只写批注不选选项，也可选完再补一句）"
+            autoSize={{ minRows: 2, maxRows: 5 }}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <Space size={8} wrap>
+            <Button
+              type="primary"
+              loading={busy}
+              onClick={() => onSubmit(key, note.trim())}
+            >
+              确认入库{key ? `（选 ${key}）` : ''}
+            </Button>
+            <Button loading={busy} onClick={() => onSubmit('', note.trim())} disabled={!note.trim()}>
+              只交批注
+            </Button>
+          </Space>
+        </>
+      )}
+    </Space>
+  );
+}
+
 export default function Tasks() {
   const [recentDone, setRecentDone] = useState(true);
   const { data, error, loading, reload } = useLoad(
@@ -47,6 +169,7 @@ export default function Tasks() {
   const [over, setOver] = useState('');
   const [detail, setDetail] = useState(null);
   const [events, setEvents] = useState([]);
+  const [ask, setAsk] = useState(null);
   const [planOpen, setPlanOpen] = useState(false);
   const [planForm, setPlanForm] = useState({ title: '', detail: '', wo: '', batch: '' });
   const [saving, setSaving] = useState(false);
@@ -59,6 +182,7 @@ export default function Tasks() {
       if (batch && r.batch !== batch) return false;
       if (kind === 'plan' && r.kind !== 'plan') return false;
       if (kind === 'task' && r.kind !== 'task') return false;
+      if (kind === 'ask' && r.kind !== 'ask') return false;
       if (!needle) return true;
       return [r.title, r.detail, r.wo, r.blocked_reason]
         .join(' ').toLowerCase().includes(needle);
@@ -120,10 +244,38 @@ export default function Tasks() {
   const openDetail = async (card) => {
     setDetail(card);
     setEvents([]);
+    setAsk(null);
     try {
       const r = await api.taskEvents(card.id);
       setEvents(r.rows || []);
     } catch { /* 留痕读不到不影响看卡片 */ }
+    if (card.kind === 'ask') {
+      try {
+        const a = await api.askDetail({ card_id: card.id });
+        setAsk(a.row);
+      } catch (e) {
+        message.warning(`请示正文读不到：${e.message || e}`);
+      }
+    }
+  };
+
+  const submitAsk = async (answerKey, note) => {
+    if (!ask) return;
+    if (!answerKey && !note) { message.warning('选一个选项，或写下批注'); return; }
+    setBusyId(detail.id);
+    try {
+      const r = await api.askReply({ ask_key: ask.ask_key, answer_key: answerKey, answer_note: note });
+      message.success(
+        `已入库：${r.row?.answer_key ? `选 ${r.row.answer_key}` : '只交批注'} · 卡片移入「完成」 · AI 下一轮接盘`,
+      );
+      setDetail(null);
+      setAsk(null);
+      reload();
+    } catch (e) {
+      message.error(`入库失败：${e.message || e}`);
+    } finally {
+      setBusyId(0);
+    }
   };
 
   if (error) return <Empty description={String(error.message || error)} />;
@@ -159,6 +311,7 @@ export default function Tasks() {
       <div style={{ ...metaStyle, marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         {r.batch ? <span>{BATCH_LABEL[r.batch] || r.batch}</span> : null}
         {r.kind === 'plan' ? <span style={{ color: TEXT }}>计划</span> : null}
+        {r.kind === 'ask' ? <span style={{ color: DOT.waiting }}>请示</span> : null}
         {r.owner === 'owner' ? <span style={{ color: DOT.waiting }}>等你拍</span> : null}
         {r.col === 'done' && r.done_at ? <span>{r.done_at} 完成</span> : null}
         {r.closed ? <span style={{ color: DOT.done }}>已关闭</span> : null}
@@ -223,7 +376,7 @@ export default function Tasks() {
           <Segmented
             value={kind}
             onChange={setKind}
-            options={[{ value: 'all', label: '全部' }, { value: 'task', label: '工单' }, { value: 'plan', label: '计划' }]}
+            options={[{ value: 'all', label: '全部' }, { value: 'task', label: '工单' }, { value: 'plan', label: '计划' }, { value: 'ask', label: '请示' }]}
           />
           <span style={metaStyle}>完成栏近 7 天</span>
           <Switch size="small" checked={recentDone} onChange={setRecentDone} />
@@ -315,16 +468,24 @@ export default function Tasks() {
               column={2}
               items={[
                 { key: 'col', label: '当前栏', children: <Tag color={DOT[detail.col]}>{LABEL[detail.col] || detail.col}</Tag> },
-                { key: 'kind', label: '类型', children: detail.kind === 'plan' ? '计划' : '工单卡' },
+                { key: 'kind', label: '类型', children: detail.kind === 'plan' ? '计划' : (detail.kind === 'ask' ? '决策请示' : '工单卡') },
                 { key: 'batch', label: '批次', children: BATCH_LABEL[detail.batch] || '—' },
                 { key: 'owner', label: '谁能推进', children: detail.owner === 'owner' ? '用户' : 'AI' },
                 { key: 'src', label: '出处', children: <Text code style={{ fontSize: 12 }}>{detail.source || '—'}</Text> },
                 { key: 'anchor', label: '锚点', children: <Text code style={{ fontSize: 12 }}>{detail.anchor || '—'}</Text> },
               ]}
             />
-            <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13, marginBottom: 0 }}>
-              {detail.detail || '（无展开说明）'}
-            </Paragraph>
+            {detail.kind === 'ask' ? (
+              ask ? (
+                <AskPanel ask={ask} busy={busyId === detail.id} onSubmit={submitAsk} />
+              ) : (
+                <div style={metaStyle}>请示正文加载中…（读不到就点「刷新」重试）</div>
+              )
+            ) : (
+              <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13, marginBottom: 0 }}>
+                {detail.detail || '（无展开说明）'}
+              </Paragraph>
+            )}
             {detail.blocked_reason ? (
               <Alert type="warning" showIcon message="卡点" description={detail.blocked_reason} />
             ) : null}

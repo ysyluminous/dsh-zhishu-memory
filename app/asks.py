@@ -1,0 +1,670 @@
+"""决策请示台账：五段式请示进看板「等你处理」，用户选 A/B/C/D 或写批注，点确认即入库。
+
+规则口径：
+- 五段式（cloud/owner/20261128-68345f4e.md）：决策标题 / 决策描述 / 决策选项 / 选项优缺点 /
+  客观推荐选项，缺一段不算交付；一次只发一条，按 priority 大的先发。
+- 超时（默认 10 分钟）没人回 → 只挂起（deferred，卡移「需要关注」），AI 转做不需决策的事；
+  删数据 / 花钱 / 改行为这类高风险项永不自动执行（挂起不会替你拍板）。
+- 拍板双路：面板「等你处理」卡片（只认登录会话）；MCP 工具（用户对任何 AI 说一句也行）。
+  答复落 mem.ask，AI 侧用 ask_pending / ask_answer 接盘，确认后进记忆条目。
+
+端点：
+    GET  /console/api/asks            列表（状态过滤 + 计数）
+    GET  /console/api/asks/detail     单条全文（?id= 或 ?ask_key=）
+    GET  /console/api/asks/answers    AI 接盘：已答复、AI 未读的请示
+    GET  /console/api/asks/window     时段与优先级口径（该不该催）
+    POST /console/api/asks/create     建请示 + 同时开一张看板卡（token）
+    POST /console/api/asks/reply      用户拍板（面板，只认登录会话）
+    POST /console/api/asks/answer     用户拍板（MCP/脚本，token）
+    POST /console/api/asks/ack        AI 标记已接到答复
+    POST /console/api/asks/defer      到期挂起 / 延期再提（token）
+
+优先级与时段（用户 2026-11-29 口径，见 app/work_window.py）：
+    紧急 30 / 高 20 / 中 15 / 卡点 11 / 阻塞 11 / 低 10，缺省「中」；
+    时段 上午9:00-11:30 / 下午14:30-17:30 / 晚上19:00-22:00，倒计时与复提都落在时段内。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from starlette.requests import Request
+
+from .json_out import SafeJSONResponse as JSONResponse
+
+from .console import _rows
+from .config import DEFAULT_USER
+from .console_auth import session_from_request
+from . import work_window as ww
+from .task_board import _exec, _one, create_card, move_card, write_auth
+
+log = logging.getLogger("dsh-zhishu-memory.asks")
+
+_TS = "to_char({col} at time zone 'Asia/Shanghai','YYYY-MM-DD HH24:MI')"
+STATUS = ("pending", "answered", "deferred", "cancelled", "expired")
+_OPTION_KEYS = ("A", "B", "C", "D", "E", "F")
+_TITLE_MAX = 200
+_BODY_MAX = 4000
+_NOTE_MAX = 2000
+_DEFAULT_DUE_MINUTES = 10
+
+
+def _qs(request: Request, key: str, default: str = "") -> str:
+    return (request.query_params.get(key) or default).strip()
+
+
+def _priority_of(raw: Any) -> int | str:
+    """优先级按看板口径收：档位名（紧急/高/中/低/卡点/阻塞）或 0~1000 的数字。
+
+    档位表来自用户 2026-11-29 原话（app/work_window.py）：
+    卡点 11 / 阻塞 11 / 紧急 30 / 高 20 / 中 15 / 低 10。缺省按「中」= 15。
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return ww.DEFAULT_PRIORITY
+    if isinstance(raw, str) and raw.strip() in ww.PRIORITY_BANDS:
+        return ww.PRIORITY_BANDS[raw.strip()]
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return "priority 只允许档位名 " + "/".join(ww.PRIORITY_BANDS) + " 或 0~1000 的数字"
+
+
+def _jtext(value: Any) -> str:
+    return json.dumps(value if value is not None else [], ensure_ascii=False)
+
+
+def _opts_of(row: dict[str, Any]) -> list[dict[str, Any]]:
+    opts = row.get("options")
+    if isinstance(opts, str):
+        try:
+            opts = json.loads(opts)
+        except json.JSONDecodeError:
+            return []
+    return opts if isinstance(opts, list) else []
+
+
+# ── 入参清洗：五段式必须齐全（缺段直接拒，不给你补一条空代价的卡）──────────
+def clean_ask(body: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    b = body if isinstance(body, dict) else {}
+    title = str(b.get("title") or "").strip()
+    if not title:
+        return None, "title 必填（决策标题）"
+    if len(title) > _TITLE_MAX:
+        return None, f"title 超过 {_TITLE_MAX} 字"
+    desc = str(b.get("body") or b.get("desc") or "").strip()
+    if not desc:
+        return None, "body 必填（决策描述：来龙去脉 + 影响范围）"
+    if len(desc) > _BODY_MAX:
+        return None, f"body 超过 {_BODY_MAX} 字"
+
+    raw = b.get("options")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return None, "options 不是合法 JSON 数组"
+    if not isinstance(raw, list) or len(raw) < 2:
+        return None, "options 至少 2 个选项"
+    opts: list[dict[str, Any]] = []
+    for i, o in enumerate(raw[: len(_OPTION_KEYS)]):
+        o = o if isinstance(o, dict) else {"label": str(o)}
+        key = str(o.get("key") or _OPTION_KEYS[i]).strip().upper()[:1]
+        if key not in _OPTION_KEYS:
+            return None, f"options[{i}].key 只允许 {'/'.join(_OPTION_KEYS)}"
+        label = str(o.get("label") or o.get("title") or "").strip()
+        if not label:
+            return None, f"options[{i}].label 必填（写清改成什么样，不要「方案一」）"
+        pros = str(o.get("pros") or o.get("pro") or "").strip()
+        cons = str(o.get("cons") or o.get("con") or o.get("cost") or "").strip()
+        if not cons:
+            return None, f"options[{i}].cons 必填（每个选项都要写代价）"
+        opts.append({
+            "key": key,
+            "label": label[:200],
+            "desc": str(o.get("desc") or "").strip()[:1000],
+            "pros": pros[:1000],
+            "cons": cons[:1000],
+        })
+    keys = [o["key"] for o in opts]
+    if len(set(keys)) != len(keys):
+        return None, "options 的 key 不能重复"
+
+    recommend = str(b.get("recommend") or "").strip()
+    if not recommend:
+        return None, "recommend 必填（末尾给一条明确推荐，不要「都可以，看你」）"
+    if len(recommend) > 1000:
+        return None, "recommend 超过 1000 字"
+
+    priority = _priority_of(b.get("priority"))
+    if isinstance(priority, str):
+        return None, priority
+    try:
+        due_minutes = int(b.get("due_minutes") or _DEFAULT_DUE_MINUTES)
+    except (TypeError, ValueError):
+        return None, "due_minutes 必须是整数"
+
+    return {
+        "title": title,
+        "body": desc,
+        "options": opts,
+        "recommend": recommend,
+        "priority": max(0, min(priority, 1000)),
+        "due_minutes": max(1, min(due_minutes, 1440)),
+        "source": str(b.get("source") or "").strip()[:300],
+        "anchor": str(b.get("anchor") or "").strip()[:300],
+        "with_card": bool(b.get("with_card", True)),
+    }, ""
+
+
+def ask_key_of(title: str) -> str:
+    """稳定业务键：同一条请示重复发不产生两条台账。"""
+    return "ask-" + hashlib.md5(title.encode("utf-8")).hexdigest()[:10]
+
+
+def _due_at(minutes: int) -> tuple[Any, bool, str]:
+    """到期时刻：从库里的 now 起算；落在时段外就顺延到下一个时段起点。
+
+    时段外催没有意义（凌晨三点推「需要关注」等于在他不看的屏幕上刷屏），
+    所以 10 分钟倒计时只在 上午9:00-11:30 / 下午14:30-17:30 / 晚上19:00-22:00 内跑。
+    """
+    now_row = _one("select now() as n")
+    base = now_row["n"] if now_row else datetime.now(timezone.utc)
+    target = ww.to_local(base) + timedelta(minutes=max(1, minutes))
+    snapped, moved, band = ww.snap_into_window(target)
+    label = snapped.strftime("%m-%d %H:%M")
+    return (snapped - ww.TZ_OFFSET).replace(tzinfo=timezone.utc), moved, (
+        f"{label}（顺延到{band}）" if moved else label)
+
+
+# ── 纯逻辑写（HTTP 与 MCP 工具共用）────────────────────────────────────────
+def card_detail_of(fields: dict[str, Any]) -> str:
+    """五段式整段进卡片正文：用户在看板一屏看全，不用回聊天翻。"""
+    return "\n".join(
+        [
+            f"【决策描述】\n{fields['body']}",
+            "【决策选项 · 优缺点】",
+            *[
+                f"{o['key']}｜{o['label']}\n   收益：{o['pros'] or '—'}\n   代价：{o['cons']}"
+                for o in fields["options"]
+            ],
+            f"【客观推荐】\n{fields['recommend']}",
+            "拍板：在详情里选 A/B/C/D，可写批注，点「确认入库」。"
+            f"{fields['due_minutes']} 分钟不回自动挂起，AI 转做不需决策的事。",
+        ]
+    )
+
+
+def create_ask(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
+    fields, err = clean_ask(body)
+    if err:
+        return {"ok": False, "error": err}
+    key = str(body.get("ask_key") or "").strip() or ask_key_of(fields["title"])
+    if _one("select id from mem.ask where ask_key = %s", (key,)):
+        return {"ok": False, "error": f"ask_key 已存在：{key}（同一条请示不要重复发）"}
+
+    due, moved, due_note = _due_at(fields["due_minutes"])
+    row = _one(
+        """insert into mem.ask
+             (ask_key, title, body, options, recommend, priority, source, anchor,
+              status, due_at, created_at, updated_at)
+           values (%s,%s,%s,%s::jsonb,%s,%s,%s,%s,'pending',
+                   %s::timestamptz, now(), now())
+           returning id, ask_key, title, priority, status, due_at""",
+        (
+            key, fields["title"], fields["body"], _jtext(fields["options"]), fields["recommend"],
+            fields["priority"], fields["source"], fields["anchor"], due,
+        ),
+    )
+
+    card: dict[str, Any] = {"ok": False, "skipped": True}
+    if fields["with_card"]:
+        card = create_card(
+            user,
+            {
+                "card_key": f"ask-{row['id']}", "kind": "ask", "title": fields["title"],
+                "detail": card_detail_of(fields), "col": "waiting", "owner": "owner",
+                "source": fields["source"] or "ask", "anchor": fields["anchor"],
+            },
+            actor,
+        )
+        if card.get("ok"):
+            _exec("update mem.ask set card_id = %s, updated_at = now() where id = %s",
+                  (card["row"]["id"], row["id"]))
+        else:
+            log.warning("请示 %s 建卡失败：%s", key, card.get("error"))
+
+    log.info("请示入库 %s id=%s actor=%s card=%s", key, row["id"], actor,
+             card.get("row", {}).get("id"))
+    res = {"ok": True, "row": row, "ask_key": key, "card": card}
+    if moved:
+        res["due_note"] = f"到期时刻顺延到时段起点：{due_note}（时段外不催）"
+    return res
+
+
+def answer_ask(user: str, ident: str, answer_key: str, note: str, actor: str) -> dict[str, Any]:
+    ident = (ident or "").strip()
+    if not ident:
+        return {"ok": False, "error": "ask_key 或 id 必填"}
+    ask = _one(
+        "select id, ask_key, title, options, status, card_id from mem.ask "
+        "where user_id = %s and (ask_key = %s or id::text = %s)",
+        (user, ident, ident),
+    )
+    if not ask:
+        return {"ok": False, "error": f"请示不存在：{ident}"}
+    if ask["status"] not in ("pending", "deferred", "expired"):
+        return {"ok": False, "error": f"这条已是 {ask['status']}，不重复拍板"}
+    keys = [str(o.get("key")) for o in _opts_of(ask)]
+    answer_key = (answer_key or "").strip().upper()[:1]
+    if not answer_key:
+        return {"ok": False, "error": f"answer_key 必填（{'/'.join(keys)}）"}
+    if answer_key not in keys:
+        return {"ok": False, "error": f"answer_key 只允许 {'/'.join(keys)}"}
+    note = (note or "").strip()
+    if len(note) > _NOTE_MAX:
+        return {"ok": False, "error": f"批注超过 {_NOTE_MAX} 字"}
+
+    _exec(
+        """update mem.ask set
+             status = 'answered', answer_key = %s::text, answer_note = %s::text, answered_by = %s::text,
+             answered_at = now(), updated_at = now(),
+             result = jsonb_set(result, '{answer}',
+               jsonb_build_object('key', %s::text, 'note', %s::text, 'actor', %s::text, 'at', now()::text))
+           where id = %s and user_id = %s""",
+        (answer_key, note, actor, answer_key, note, actor, ask["id"], user),
+    )
+    row = _one(
+        f"""select id, ask_key, title, recommend, status, answer_key, answer_note, answered_by,
+                  {_TS.format(col='answered_at')} as answered_at, card_id
+           from mem.ask where id = %s""",
+        (ask["id"],),
+    )
+    card = None
+    if ask.get("card_id"):
+        card = move_card(user, {"id": ask["card_id"], "col": "done"}, actor)
+    log.info("请示拍板 %s -> %s by %s", ask["ask_key"], answer_key, actor)
+    return {"ok": True, "row": row, "card": card}
+
+
+def ack_ask(user: str, ident: str, note: str) -> dict[str, Any]:
+    ident = (ident or "").strip()
+    if not ident:
+        return {"ok": False, "error": "ask_key 或 id 必填"}
+    _exec(
+        """update mem.ask set ai_read_at = now(), updated_at = now(),
+             result = jsonb_set(result, '{ai}',
+               jsonb_build_object('ack_at', now()::text, 'note', %s::text))
+           where user_id = %s and (ask_key = %s or id::text = %s)""",
+        ((note or "").strip()[:500], user, ident, ident),
+    )
+    row = _one(
+        f"""select id, ask_key, status, answer_key, answer_note,
+                  {_TS.format(col='ai_read_at')} as ai_read_at
+           from mem.ask where user_id = %s and (ask_key = %s or id::text = %s)""",
+        (user, ident, ident),
+    )
+    if not row:
+        return {"ok": False, "error": f"请示不存在：{ident}"}
+    return {"ok": True, "row": row}
+
+
+def defer_asks(user: str, ident: str, minutes: int, actor: str) -> dict[str, Any]:
+    """到期没人回：只挂起，卡移「需要关注」并写卡点，绝不代替用户做动作。"""
+    ident = (ident or "").strip()
+    if ident:
+        rows = _rows(
+            "select id, ask_key, card_id from mem.ask where user_id = %s and status = 'pending' "
+            "and (ask_key = %s or id::text = %s)",
+            (user, ident, ident),
+        )
+    else:
+        rows = _rows(
+            "select id, ask_key, card_id from mem.ask "
+            "where user_id = %s and status = 'pending' and due_at < now()",
+            (user,),
+        )
+    if not rows:
+        return {"ok": True, "deferred": 0, "ids": []}
+
+    ids = [r["id"] for r in rows]
+    due, _moved, _note = _due_at(minutes)
+    _exec(
+        """update mem.ask set
+             status = 'deferred', deferred_until = %s::timestamptz,
+             due_at = %s::timestamptz, updated_at = now()
+           where id = any(%s::bigint[])""",
+        (due, due, ids),
+    )
+    for r in rows:
+        if r.get("card_id"):
+            move_card(user, {"id": r["card_id"], "col": "attention",
+                             "blocked_reason": f"请示超时没人拍板，挂起到 {_note} 复提"}, actor)
+    log.info("请示挂起 %s 条 actor=%s", len(ids), actor)
+    return {"ok": True, "deferred": len(ids), "ids": ids, "minutes": minutes}
+
+
+def pending_asks(user: str, limit: int = 10) -> list[dict[str, Any]]:
+    """AI 侧：现在有哪些请示等人拍板（按 ROI 排序，只发第一条）。"""
+    return _rows(
+        f"""
+        select id, ask_key, title, priority, status, recommend,
+               jsonb_array_length(options) as option_n,
+               {_TS.format(col='due_at')} as due_at,
+               case when due_at < now() then true else false end as overdue,
+               {_TS.format(col='created_at')} as created_at, card_id
+        from mem.ask
+        where user_id = %s and status in ('pending','deferred')
+        order by priority desc, created_at
+        limit %s
+        """,
+        (user, max(1, min(limit, 50))),
+    )
+
+
+def answered_asks(user: str, limit: int = 20) -> list[dict[str, Any]]:
+    """AI 侧：用户已拍板、AI 还没接盘的答复（含五段原文，直接照此执行并写回记忆）。"""
+    rows = _rows(
+        f"""
+        select id, ask_key, title, body, options, recommend, answer_key, answer_note,
+               answered_by, {_TS.format(col='answered_at')} as answered_at, card_id, result
+        from mem.ask
+        where user_id = %s and status = 'answered'
+          and (ai_read_at is null or ai_read_at < answered_at)
+        order by answered_at desc
+        limit %s
+        """,
+        (user, max(1, min(limit, 100))),
+    )
+    for r in rows:
+        r["options"] = _opts_of(r)
+    return rows
+
+
+# ── HTTP 端点 ───────────────────────────────────────────────────────────────
+def asks_list(request: Request) -> JSONResponse:
+    status = _qs(request, "status")
+    if status and status not in STATUS:
+        return JSONResponse({"ok": False, "error": f"status 只允许 {'/'.join(STATUS)}"}, status_code=400)
+    limit = min(int(_qs(request, "limit", "50") or 50), 200)
+    offset = max(int(_qs(request, "offset", "0") or 0), 0)
+
+    where = ["user_id = %s"]
+    params: list[Any] = [DEFAULT_USER]
+    if status:
+        where.append("status = %s")
+        params.append(status)
+    wsql = " and ".join(where)
+
+    total = _one(f"select count(*) as n from mem.ask where {wsql}", tuple(params)) or {"n": 0}
+    rows = _rows(
+        f"""
+        select id, ask_key, title, priority, status, recommend,
+               jsonb_array_length(options) as option_n,
+               answer_key, left(answer_note, 120) as answer_note, answered_by,
+               {_TS.format(col='answered_at')} as answered_at,
+               {_TS.format(col='due_at')} as due_at,
+               case when due_at < now() and status = 'pending' then true else false end as overdue,
+               {_TS.format(col='created_at')} as created_at, card_id
+        from mem.ask
+        where {wsql}
+        order by (status = 'pending') desc, priority desc, created_at desc
+        limit %s offset %s
+        """,
+        (*params, limit, offset),
+    )
+    counts = _rows(
+        "select status, count(*) as n from mem.ask where user_id = %s group by 1 order by 1",
+        (DEFAULT_USER,),
+    )
+    return JSONResponse({"ok": True, "total": total["n"], "rows": rows, "counts": counts})
+
+
+def asks_detail(request: Request) -> JSONResponse:
+    # 看板卡详情抽屉按 card_id 取（卡片只有 id，没有 ask_key）
+    ident = _qs(request, "ask_key") or _qs(request, "id")
+    card_id = _qs(request, "card_id")
+    if not ident and not card_id:
+        return JSONResponse({"ok": False, "error": "ask_key / id / card_id 必填其一"}, status_code=400)
+    row = _one(
+        f"""
+        select id, ask_key, title, body, options, recommend, priority, source, anchor,
+               status, answer_key, answer_note, answered_by,
+               {_TS.format(col='answered_at')} as answered_at,
+               {_TS.format(col='due_at')} as due_at, {_TS.format(col='deferred_until')} as deferred_until,
+               case when due_at < now() and status = 'pending' then true else false end as overdue,
+               ai_read_at, result, card_id,
+               {_TS.format(col='created_at')} as created_at,
+               {_TS.format(col='updated_at')} as updated_at
+        from mem.ask
+        where user_id = %s
+          and (ask_key = %s or id::text = %s or card_id::text = %s)
+        order by updated_at desc limit 1
+        """,
+        (DEFAULT_USER, ident, ident, card_id),
+    )
+    if not row:
+        return JSONResponse({"ok": False, "error": f"请示不存在：{ident or f'card {card_id}'}"}, status_code=404)
+    row["options"] = _opts_of(row)
+    return JSONResponse({"ok": True, "row": row})
+
+
+def asks_answers(request: Request) -> JSONResponse:
+    limit = min(int(_qs(request, "limit", "20") or 20), 100)
+    rows = answered_asks(DEFAULT_USER, limit)
+    return JSONResponse({"ok": True, "total": len(rows), "rows": rows})
+
+
+def token_hint(request: Request) -> str:
+    """只留令牌指纹，绝不落明文（口径同 task_board.py 顶注）。"""
+    raw = (request.headers.get("x-review-token") or "").strip()
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()[:8] if raw else "token"
+
+
+async def _body(request: Request) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    try:
+        data = await request.json()
+    except (json.JSONDecodeError, ValueError):
+        return None, JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    if not isinstance(data, dict):
+        return None, JSONResponse({"ok": False, "error": "请求体不是 JSON 对象"}, status_code=400)
+    return data, None
+
+
+async def asks_create(request: Request) -> JSONResponse:
+    ok, err = write_auth(request)
+    if not ok:
+        return JSONResponse({"ok": False, "error": f"需要登录会话或 x-review-token（{err}）"}, status_code=401)
+    body, bad = await _body(request)
+    if bad:
+        return bad
+    res = create_ask(DEFAULT_USER, body, "api")
+    if not res.get("ok"):
+        return JSONResponse({"ok": False, "error": res["error"]}, status_code=400)
+    return JSONResponse(res, status_code=201)
+
+
+async def asks_reply(request: Request) -> JSONResponse:
+    """面板拍板：只认登录会话（页面不带令牌）。"""
+    session = session_from_request(request)
+    if not session:
+        return JSONResponse({"ok": False, "error": "拍板只认登录会话，请重新登录"}, status_code=401)
+    body, bad = await _body(request)
+    if bad:
+        return bad
+    res = answer_ask(
+        DEFAULT_USER,
+        str(body.get("ask_key") or body.get("id") or ""),
+        str(body.get("answer_key") or body.get("key") or ""),
+        str(body.get("answer_note") or body.get("note") or ""),
+        f"page:{session.get('user') or 'owner'}",
+    )
+    if not res.get("ok"):
+        code = 409 if "不重复拍板" in res["error"] else 400
+        if "不存在" in res["error"]:
+            code = 404
+        return JSONResponse({"ok": False, "error": res["error"]}, status_code=code)
+    return JSONResponse(res)
+
+
+async def asks_answer(request: Request) -> JSONResponse:
+    """用户从 MCP / 脚本侧拍板。"""
+    ok, err = write_auth(request)
+    if not ok:
+        return JSONResponse({"ok": False, "error": f"需要登录会话或 x-review-token（{err}）"}, status_code=401)
+    body, bad = await _body(request)
+    if bad:
+        return bad
+    res = answer_ask(
+        DEFAULT_USER,
+        str(body.get("ask_key") or body.get("id") or ""),
+        str(body.get("answer_key") or body.get("key") or ""),
+        str(body.get("answer_note") or body.get("note") or ""),
+        f"token:{token_hint(request)}",
+    )
+    if not res.get("ok"):
+        code = 409 if "不重复拍板" in res["error"] else 400
+        if "不存在" in res["error"]:
+            code = 404
+        return JSONResponse({"ok": False, "error": res["error"]}, status_code=code)
+    return JSONResponse(res)
+
+
+async def asks_ack(request: Request) -> JSONResponse:
+    ok, err = write_auth(request)
+    if not ok:
+        return JSONResponse({"ok": False, "error": f"需要登录会话或 x-review-token（{err}）"}, status_code=401)
+    body, bad = await _body(request)
+    if bad:
+        return bad
+    res = ack_ask(DEFAULT_USER, str(body.get("ask_key") or body.get("id") or ""),
+                  str(body.get("note") or ""))
+    if not res.get("ok"):
+        code = 404 if "不存在" in res["error"] else 400
+        return JSONResponse({"ok": False, "error": res["error"]}, status_code=code)
+    return JSONResponse(res)
+
+
+async def asks_defer(request: Request) -> JSONResponse:
+    ok, err = write_auth(request)
+    if not ok:
+        return JSONResponse({"ok": False, "error": f"需要登录会话或 x-review-token（{err}）"}, status_code=401)
+    body, bad = await _body(request)
+    if bad:
+        return bad
+    try:
+        minutes = int(body.get("minutes") or 60)
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "minutes 必须是整数"}, status_code=400)
+    res = defer_asks(DEFAULT_USER, str(body.get("ask_key") or body.get("id") or ""),
+                     max(1, min(minutes, 1440)), "api")
+    return JSONResponse(res)
+
+
+def asks_window(request: Request) -> JSONResponse:  # noqa: ARG001
+    """看板时段与优先级口径（AI 催事前先问这句：现在该不该催）。"""
+    return JSONResponse({"ok": True, **ww.window_status(datetime.now(timezone.utc)),
+                         "priority_bands": ww.PRIORITY_BANDS})
+
+
+def register_asks(mcp) -> None:  # noqa: ANN001
+    mcp.custom_route("/console/api/asks", methods=["GET"])(asks_list)
+    mcp.custom_route("/console/api/asks/detail", methods=["GET"])(asks_detail)
+    mcp.custom_route("/console/api/asks/answers", methods=["GET"])(asks_answers)
+    mcp.custom_route("/console/api/asks/window", methods=["GET"])(asks_window)
+    mcp.custom_route("/console/api/asks/create", methods=["POST"])(asks_create)
+    mcp.custom_route("/console/api/asks/reply", methods=["POST"])(asks_reply)
+    mcp.custom_route("/console/api/asks/answer", methods=["POST"])(asks_answer)
+    mcp.custom_route("/console/api/asks/ack", methods=["POST"])(asks_ack)
+    mcp.custom_route("/console/api/asks/defer", methods=["POST"])(asks_defer)
+
+
+def register_asks_tools(mcp, need_user) -> None:  # noqa: ANN001
+    """MCP 侧的请示工具：AI 发请示、用户口头拍板、AI 接盘答复。
+
+    need_user 由 app/mcp_server.py 传入（`_need_user`），沿用 API key 认人的口径。
+    """
+
+    @mcp.tool
+    def ask(title: str, body: str, options: str, recommend: str, priority: str = "中",
+            due_minutes: int = 10, source: str = "", anchor: str = "") -> dict[str, Any]:
+        """向上请示（五段式，强制）：建一条待拍板请示，同时在看板「等你处理」开卡。
+
+        格式硬要求（cloud/owner/20261128-68345f4e.md）：title=决策标题（通俗一句话）、
+        body=决策描述（来龙去脉 + 影响范围：只影响这一处，还是定下以后同类的默认做法）、
+        options=选项数组（JSON 字符串，2~6 项，每项 {"key":"A","label":"改成什么样",
+        "desc":"","pros":"收益","cons":"代价"}，缺代价的直接拒收）、recommend=客观推荐+理由。
+        priority 用用户看板的档位名：紧急30 / 高20 / 中15 / 低10 / 卡点11 / 阻塞11
+        （用户 2026-11-29 口径，app/work_window.py），也可给 0~1000 的数字，缺省「中」。
+        一次只发一条：pending 里 priority 大的先呈报，其余压着别发。
+        due_minutes 默认 10：到点用户没回，只挂起（ask_defer），AI 转做不需决策的事；
+        倒计时只在时段内跑（上午9:00-11:30 / 下午14:30-17:30 / 晚上19:00-22:00），
+        时段外自动顺延到下一个时段起点，凌晨不催；
+        删数据 / 花钱 / 改行为这类高风险项永不自动执行。
+        用户在看板选 A/B/C/D 或写批注，点「确认入库」；之后你用 ask_answers 接到答复。
+        """
+        user = need_user()
+        return create_ask(user["id"], {
+            "title": title, "body": body, "options": options, "recommend": recommend,
+            "priority": priority, "due_minutes": due_minutes, "source": source, "anchor": anchor,
+        }, "mcp")
+
+    @mcp.tool
+    def ask_pending(limit: int = 10) -> dict[str, Any]:
+        """现在有哪些请示在等用户拍板（按 priority 排序）。发新请示前先看这个，别叠加。"""
+        user = need_user()
+        rows = pending_asks(user["id"], limit)
+        return {"ok": True, "total": len(rows), "rows": rows,
+                "window": ww.window_status(datetime.now(timezone.utc)),
+                "note": "一次只呈报第一条；其余等这条拍板后再发。overdue=true 表示已过 due_at，"
+                        "先 ask_defer 挂起，转做不需决策的事。"
+                        "window.in_window=false 时不要催，等到 next_start 再提。"}
+
+    @mcp.tool
+    def ask_answers(limit: int = 20) -> dict[str, Any]:
+        """接盘用户的答复：已拍板、你还没读过的请示（含五段原文 + 选项 + 批注）。
+
+        读到就照它执行，执行完用 remember(kind=decision) 写回结论（正文带 ask_key 出处），
+        然后 ask_ack 标记已接盘，台账才算闭合。
+        """
+        user = need_user()
+        rows = answered_asks(user["id"], limit)
+        return {"ok": True, "total": len(rows), "rows": rows}
+
+    @mcp.tool
+    def ask_answer(ask_key: str, answer_key: str, answer_note: str = "") -> dict[str, Any]:
+        """用户拍板（不打开面板时口头说一句也算）：answer_key 取 A/B/C/D，answer_note 是批注。
+
+        拍板即入库：请示置 answered，看板卡移「完成」并留痕。已拍过的不重复拍。
+        """
+        user = need_user()
+        return answer_ask(user["id"], ask_key, answer_key, answer_note, "mcp")
+
+    @mcp.tool
+    def ask_ack(ask_key: str, note: str = "") -> dict[str, Any]:
+        """标记「AI 已接到这条答复」，避免下轮重复接盘。note 写你打算怎么走这条决策。"""
+        user = need_user()
+        return ack_ask(user["id"], ask_key, note)
+
+    @mcp.tool
+    def ask_defer(ask_key: str = "", minutes: int = 60) -> dict[str, Any]:
+        """超时挂起：ask_key 留空时挂起所有已过 due_at 的 pending，卡移「需要关注」并写卡点。
+
+        只挂起、不代做动作。复提时刻自动顺延到下一个时段起点（时段外不催）。
+        """
+        user = need_user()
+        return defer_asks(user["id"], ask_key, minutes, "mcp")
+
+    @mcp.tool
+    def ask_window() -> dict[str, Any]:
+        """用户的时段与优先级口径：现在在不在时段内、下一段几点开始、档位表。
+
+        催拍板前先看这条：in_window=false 就别催，等到 next_start；
+        priority 用 紧急30 / 高20 / 中15 / 低10 / 卡点11 / 阻塞11。
+        """
+        return {"ok": True, **ww.window_status(datetime.now(timezone.utc)),
+                "priority_bands": ww.PRIORITY_BANDS,
+                "note": "时段：上午9:00-11:30 / 下午14:30-17:30 / 晚上19:00-22:00（Asia/Shanghai）"}
+

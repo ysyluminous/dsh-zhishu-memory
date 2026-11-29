@@ -367,6 +367,13 @@ from .presets import register_presets  # noqa: E402
 
 register_presets(mcp)
 
+# 决策请示台账（/console/api/asks*）：2026-11-29 用户定「请示进看板『等你处理』，
+# 选 A/B/C/D 或写批注，点确认即入库；AI 在聊天窗口外也要接到答复」。
+from .asks import register_asks, register_asks_tools  # noqa: E402
+
+register_asks(mcp)
+register_asks_tools(mcp, _need_user)
+
 
 @mcp.custom_route("/search", methods=["GET"])
 async def http_search(request: Request) -> JSONResponse:

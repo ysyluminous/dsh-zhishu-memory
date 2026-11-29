@@ -68,6 +68,13 @@ export const api = {
   taskCreate: (payload) => postJSON('/console/api/tasks', payload),
   taskMove: (payload) => postJSON('/console/api/tasks/move', payload),
   taskEvents: (id) => getJSON(`/console/api/tasks/events${qs({ id })}`),
+  // 决策请示（2026-11-29 用户定：请示进「等你处理」，选 A/B/C/D 或写批注，确认即入库）。
+  asks: ({ status = '', limit = 50, offset = 0 } = {}) =>
+    getJSON(`/console/api/asks${qs({ status, limit, offset })}`),
+  askDetail: ({ ask_key = '', id = '', card_id = '' } = {}) =>
+    getJSON(`/console/api/asks/detail${qs({ ask_key, id, card_id })}`),
+  askReply: (payload) => postJSON('/console/api/asks/reply', payload),
+  askWindow: () => getJSON('/console/api/asks/window'),
   // 预设在线管理（2026-11-29 用户定：预设住 PG，面板在线看/在线改，init.sql 分发）。
   presets: ({ q = '', group = '', limit = 200, offset = 0 } = {}) =>
     getJSON(`/console/api/presets${qs({ q, group, limit, offset })}`),
