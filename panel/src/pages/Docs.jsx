@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Table, Input, Drawer, Tag, Space, Typography, Select, Spin, Empty, Tabs } from 'antd';
+import { Alert, Table, Input, Drawer, Tag, Space, Typography, Select, Spin, Empty, Tabs, Switch } from 'antd';
 import { useLoad, api } from '../api';
 import Quiz from './Quiz';
 
@@ -10,11 +10,13 @@ function DocsTable() {
   const [kind, setKind] = useState('');
   const [offset, setOffset] = useState(0);
   const [open, setOpen] = useState(null);
+  // 版本管理 B 档（2026-11-29）：默认只看最新一版，开关打开才把被接替的旧条放回来。
+  const [history, setHistory] = useState(false);
   const limit = 20;
 
   const { data, loading, error } = useLoad(
-    () => api.docs({ q, kind, limit, offset }),
-    [q, kind, offset],
+    () => api.docs({ q, kind, limit, offset, include_history: history ? 1 : 0 }),
+    [q, kind, offset, history],
   );
   const detail = useLoad(() => (open ? api.doc(open) : Promise.resolve(null)), [open]);
 
@@ -22,6 +24,21 @@ function DocsTable() {
     { title: '路径', dataIndex: 'path', ellipsis: true },
     { title: '类型', dataIndex: 'kind', width: 110, render: (v) => <Tag>{v || '—'}</Tag> },
     { title: '标题', dataIndex: 'title', ellipsis: true },
+    {
+      title: '版本',
+      dataIndex: 'path',
+      key: 'ver',
+      width: 190,
+      render: (_, r) => (
+        <Space size={4} wrap>
+          {r.is_current === false
+            ? <Tag color="orange" title={`被 ${r.superseded_by} 接替`}>旧版</Tag>
+            : <Tag color="green">当前版</Tag>}
+          {r.versions > 1 ? <Tag title="同标题的文档数">同题 {r.versions}</Tag> : null}
+          {r.review_on ? <Tag color="blue" title="到期复审">复审 {r.review_on}</Tag> : null}
+        </Space>
+      ),
+    },
     { title: '字数', dataIndex: 'body_len', width: 90 },
     { title: '更新时间', dataIndex: 'updated_at', width: 190 },
   ];
@@ -45,7 +62,14 @@ function DocsTable() {
           onChange={(v) => { setOffset(0); setKind(v || ''); }}
           options={(data?.kinds || []).map((k) => ({ value: k.kind, label: `${k.kind} (${k.n})` }))}
         />
+        <span style={{ fontSize: 12 }}>包含历史版本</span>
+        <Switch
+          size="small"
+          checked={history}
+          onChange={(v) => { setOffset(0); setHistory(v); }}
+        />
       </Space>
+      {data?.hint ? <Text type="secondary" style={{ fontSize: 12 }}>{data.hint}</Text> : null}
       <Table
         size="small"
         rowKey="path"

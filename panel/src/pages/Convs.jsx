@@ -65,7 +65,7 @@ export default function Convs() {
               {detail.data.truncated ? '（已截断）' : ''}
             </Text>
             {(detail.data.messages || []).map((m, i) => (
-              <div key={i} style={{ borderLeft: `3px solid ${m.role === 'user' ? '#2f6fed' : '#d0d5dd'}`, paddingLeft: 8 }}>
+              <div key={i} style={{ borderLeft: `3px solid ${m.role === 'user' ? 'var(--ant-color-primary)' : 'var(--ant-color-border)'}`, paddingLeft: 8 }}>
                 <Text type="secondary" style={{ fontSize: 12 }}>
                   #{m.seq} {m.role} / {m.kind} · {m.created_at || ''}
                 </Text>

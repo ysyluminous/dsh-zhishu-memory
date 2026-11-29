@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Layout, Menu, Tag, Space, Typography, Alert } from 'antd';
+import { Layout, Menu, Tag, Space, Typography, Alert, Spin, Segmented } from 'antd';
 import {
   DashboardOutlined,
   MessageOutlined,
@@ -8,21 +8,26 @@ import {
   ApiOutlined,
   BranchesOutlined,
   LinkOutlined,
+  ProjectOutlined,
 } from '@ant-design/icons';
 import { useLoad, api } from './api';
 import Overview from './pages/Overview';
+import Tasks from './pages/Tasks';
 import Convs from './pages/Convs';
 import Docs from './pages/Docs';
 import Gate from './pages/Gate';
 import Mcp from './pages/Mcp';
 import Ctx from './pages/Ctx';
 import Compat from './pages/Compat';
+import Login from './pages/Login';
+import { useTheme } from './theme';
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
 const PAGES = [
   { key: 'overview', icon: <DashboardOutlined />, label: '概览', el: <Overview /> },
+  { key: 'tasks', icon: <ProjectOutlined />, label: '任务看板', el: <Tasks /> },
   { key: 'convs', icon: <MessageOutlined />, label: '会话', el: <Convs /> },
   { key: 'ctx', icon: <BranchesOutlined />, label: '上下文', el: <Ctx /> },
   { key: 'docs', icon: <FileTextOutlined />, label: '记忆', el: <Docs /> },
@@ -42,8 +47,11 @@ const readHash = () => {
 const isEmbed = () => new URLSearchParams(location.search).get('embed') === '1';
 
 export default function App() {
+  const { dark, mode, setMode } = useTheme();
   const [page, setPage] = useState(readHash);
   const [embed] = useState(isEmbed);
+  // 登录状态先查：未登录时只渲染登录页，连侧栏都不给（侧栏本身不含数据，少给一份可用界面）。
+  const auth = useLoad(api.authStatus, []);
   const { data, error, reload, loading } = useLoad(api.overview);
   const current = useMemo(() => PAGES.find((p) => p.key === page) || PAGES[0], [page]);
 
@@ -58,21 +66,57 @@ export default function App() {
     if (location.hash !== want) history.replaceState(null, '', want);
   }, [page]);
 
+  // 会话过期时任何页面请求都会 401：把登录状态重拉一次，让登录页弹出来。
+  useEffect(() => {
+    if (error && (error.status === 401 || error.status === 503)) auth.reload();
+  }, [error]);
+
+  const signedIn = Boolean(auth.data && (auth.data.signed_in || auth.data.by_token));
+  const authReady = auth.data && signedIn;
+
+  if (auth.loading) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', background: 'var(--ant-color-bg-layout)' }}>
+        <Spin tip="正在核对登录状态" />
+      </div>
+    );
+  }
+  if (!authReady) {
+    return (
+      <Login
+        status={auth.data}
+        onDone={() => { auth.reload(); reload(); }}
+      />
+    );
+  }
+
   return (
     <Layout style={{ minHeight: '100vh' }}>
       {!embed && (
         <Header
           style={{
-            display: 'flex', alignItems: 'center', gap: 12,
-            background: '#fff', borderBottom: '1px solid #e3e6eb', paddingInline: 16,
+            display: 'flex', alignItems: 'center', gap: 12, paddingInline: 16,
+            borderBottom: '1px solid var(--ant-color-border)',
           }}
         >
           <Text strong style={{ fontSize: 15 }}>智枢记忆</Text>
           {data?.env && <Tag color={data.env === 'prod' ? 'red' : 'orange'}>{data.env}</Tag>}
           {data?.db && <Tag>{data.db}</Tag>}
           <Space style={{ marginLeft: 'auto' }}>
+            <Segmented
+              size="small"
+              value={mode}
+              onChange={setMode}
+              options={[{ label: '亮', value: 'light' }, { label: '暗', value: 'dark' }, { label: '系统', value: 'system' }]}
+            />
             <a onClick={reload} style={{ fontSize: 13 }}>{loading ? '刷新中…' : '刷新'}</a>
             <a href="/console" style={{ fontSize: 13 }}>旧控制台</a>
+            <a
+              style={{ fontSize: 13 }}
+              onClick={async () => { try { await api.logout(); } catch { /* 退出失败也回登录页 */ } auth.reload(); }}
+            >
+              退出{auth.data?.user ? `（${auth.data.user}）` : ''}
+            </a>
           </Space>
         </Header>
       )}
@@ -84,7 +128,7 @@ export default function App() {
         />
       )}
       <Layout>
-        <Sider width={150} theme="light" style={{ borderRight: '1px solid #e3e6eb' }}>
+        <Sider width={150} theme={dark ? 'dark' : 'light'} style={{ borderRight: '1px solid var(--ant-color-border)' }}>
           <Menu
             mode="inline"
             selectedKeys={[page]}

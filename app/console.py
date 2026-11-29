@@ -24,10 +24,11 @@ from starlette.responses import HTMLResponse
 # 统一序列化出口：Decimal / datetime 等数据库原样值不再让响应 500（app/json_out.py）。
 from .json_out import SafeJSONResponse as JSONResponse
 
-from .config import DB_LABEL, MEM_DSN, REQUIRE_KEY, SERVICE_ENV
+from .config import DB_LABEL, DEFAULT_USER, MEM_DSN, REQUIRE_KEY, SERVICE_ENV
 from .mcp_audit import audit_info, load_events
 from .service import _conn
 from . import compat
+from . import doc_version as _doc_version
 
 _HERE = Path(__file__).parent
 _HTML_CACHE: str | None = None
@@ -311,15 +312,24 @@ def gate_log(request: Request) -> JSONResponse:
 def docs(request: Request) -> JSONResponse:
     like = _like(request)
     kind = (request.query_params.get("kind") or "").strip()
+    # 版本管理 B 档（2026-11-29 用户定）：默认只出最新一版，被接替的旧条藏起来；
+    # 页面勾「包含历史版本」（include_history=1）才放回旧条，并给出每条的版本标记。
+    include_history = (request.query_params.get("include_history") or "").strip() in ("1", "true", "yes")
     where = "(path like %s or coalesce(title,'') like %s)"
     params: list[Any] = [like, like]
     if kind:
         where += " and kind = %s"
         params.append(kind)
+    flags = _doc_version.user_flags(DEFAULT_USER)
+    # 只藏「被显式接替」的旧条（is_current=False）；同标题的旧条不自动藏，只标出来。
+    flagged = sorted(p for p, f in flags.items() if not f.get("is_current"))
+    if flagged and not include_history:
+        where += " and not (path = any(%s))"
+        params.append(flagged)
     total = _count(f"select count(*) as n from mem.doc where {where}", tuple(params))
     rows = _rows(
         f"""
-        select path, kind, title, length(body) as body_len,
+        select id, path, kind, title, length(body) as body_len,
                {_TS.format(col='updated_at')} as updated_at
         from mem.doc
         where {where}
@@ -328,8 +338,15 @@ def docs(request: Request) -> JSONResponse:
         """,
         (*params, _limit(request), _offset(request)),
     )
+    _doc_version.annotate_paths(DEFAULT_USER, rows)
     kinds = _rows("select kind, count(*) as n from mem.doc group by 1 order by 2 desc")
-    return JSONResponse({"ok": True, "total": total, "rows": rows, "kinds": kinds})
+    return JSONResponse({
+        "ok": True, "total": total, "rows": rows, "kinds": kinds,
+        "include_history": include_history,
+        "superseded_total": len(flagged),
+        "hint": ("已含被接替的旧条" if include_history
+                 else f"默认只出最新一版（隐藏 {len(flagged)} 条被接替的旧条）；要看历史勾「包含历史版本」"),
+    })
 
 
 def doc_detail(request: Request) -> JSONResponse:
@@ -346,6 +363,8 @@ def doc_detail(request: Request) -> JSONResponse:
     )
     if not row:
         return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+    # 单篇也要看得到版本状态（旧版/当前版/同题还有更新的/复审到期），与列表同一套标记。
+    _doc_version.annotate_paths(DEFAULT_USER, [row])
     body = row.get("body") or ""
     return JSONResponse({"ok": True, "doc": row, "body_len": len(body),
                          "body": body[:20000], "truncated": len(body) > 20000})

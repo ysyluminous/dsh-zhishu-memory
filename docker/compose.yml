@@ -43,7 +43,7 @@ services:
     build:
       context: ..
       dockerfile: docker/app.Dockerfile
-    image: zhishu-mem-app:20261127
+    image: zhishu-mem-app:20261129
     container_name: zhishu-mem-app
     restart: unless-stopped
     depends_on:
@@ -62,12 +62,22 @@ services:
       MEM_DEFAULT_USER: ${MEM_DEFAULT_USER:-owner}
       MEM_REQUIRE_KEY: ${MEM_REQUIRE_KEY:-0}
       MEM_REVIEW_TOKEN: ${MEM_REVIEW_TOKEN:-}
+      # 管理面登录（2026-11-28 用户定「先加登录，暴露面保持本机」）。
+      # 口令只以 PBKDF2 哈希存在 docker/.env，由 tools/set_panel_password.py 写入，永不进代码/聊天/git。
+      PANEL_AUTH_USER: ${PANEL_AUTH_USER:-owner}
+      PANEL_AUTH_HASH: ${PANEL_AUTH_HASH:-}
+      PANEL_AUTH_SECRET: ${PANEL_AUTH_SECRET:-}
+      PANEL_SESSION_HOURS: ${PANEL_SESSION_HOURS:-12}
+      # 以后要外网访问（DDNS + 登录）就动这两行：先配好 HTTPS 与 Secure cookie 再置 1。
+      # 现在是 0：管理面只有这台电脑能打开，端口映射一行没改。
+      PANEL_ALLOW_REMOTE: ${PANEL_ALLOW_REMOTE:-0}
+      PANEL_SECURE_COOKIE: ${PANEL_SECURE_COOKIE:-0}
       MEM_DATA_DIR: /data
       MEM_DB_LABEL: pg16:5432/mem (docker compose)
       # 台账与 /health 要能自报「我是哪个容器、哪版镜像」（2026-11-27 定）。
       # 改 tag 时这两行要一起改，启动台账和 /health 就跟着对。
       MEM_CONTAINER_NAME: zhishu-mem-app
-      MEM_IMAGE_TAG: zhishu-mem-app:20261127
+      MEM_IMAGE_TAG: zhishu-mem-app:20261129
       DSH_ENV: ${DSH_ENV:-prod}
       TZ: Asia/Shanghai
     ports:
@@ -99,12 +109,14 @@ services:
     build:
       context: ..
       dockerfile: docker/panel.Dockerfile
-    image: zhishu-mem-panel:20261127
+    image: zhishu-mem-panel:20261129
     container_name: zhishu-mem-panel
     restart: unless-stopped
     depends_on:
       - app
     ports:
+      # 面板只绑 127.0.0.1：管理面「只有这台电脑能打开」就是这一行保证的。
+      # 以后开外网（DDNS + 登录）要同时改 PANEL_ALLOW_REMOTE=1 并配 HTTPS，不许只改这行。
       - "127.0.0.1:${PANEL_PORT:-41013}:80"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/healthz >/dev/null || exit 1"]

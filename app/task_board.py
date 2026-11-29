@@ -1,0 +1,447 @@
+"""任务看板：`mem.task_board` 读写 + `/console/api/tasks*` 三个端点。
+
+为什么单独一个模块（2026-11-28 用户定）：
+- 看板的卡片不是 `mem.task`（外部定时任务注册表）、不是 `mem.queue_item`（摄取队列）、
+  也不是 `mem.todo`（0 行，真待办写在远程 `growth.time_entry(kind='task')`），
+  复用哪一张都会把别人的语义搅浑，所以新建 `mem.task_board` 一张表（批红见
+  `cloud/owner/pending/20261128-4d93d0ea.md`）。
+- 四栏固定：running 运行中 / waiting 等你处理 / attention 需要关注 / done 完成；
+  `plan` 是右上角「添加计划」的落点，前端单独显示成横条，不当第五栏。
+- 一张卡 = 一个最小点。审计的 25 张工单拆成「先确认 + 再执行」，加未闭合项、
+  待审条目、独立小点，共约 70 张（`tools/seed_task_board.py` 灌）。
+
+鉴权口径（用户 2026-11-28 批红之②，2026-11-29 改）：
+- GET 与现 7 页一致**无鉴权**：41012/41013 只绑 127.0.0.1，页面读卡片不是攻击面。
+- 写端点两条路：**登录会话 cookie**（浏览器）或 `x-review-token`（MCP 工具 / 脚本）。
+  2026-11-29 用户定「登录了就能做，页面不再问令牌」，所以面板这条路认 cookie，
+  cookie 的验签由 `app/console_auth.py` 的 ConsoleAuthMiddleware 完成（`/console/api/*` 全在里面），
+  本模块再自己认一次 cookie，是为了让「没登录」在这里留下明确的 401 审计行，而不只是被中间件挡掉。
+- MCP 工具和脚本没有 cookie，令牌这条**保留不动**，值只在 `docker/.env`，
+  不进代码、不进聊天、不进 git，代码里只读 `config.REVIEW_TOKEN`。
+- 两条路都没有时写端点一律 401（fail-closed）。
+
+审计口径：console 路径历史上**不写** `logs/auth-events.jsonl`（`app/service.py:36` 那套只覆盖
+带 key 的 MCP/HTTP 面），所以看板的每次写都往 `mem.task_event` 落一行，含被拒的写
+（action=auth_fail）。行内只记 actor / 栏位变化 / 走了哪条鉴权路（会话还是令牌）及其长度，
+**永不记口令、令牌、cookie 的值**。
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import re
+from typing import Any
+
+from starlette.requests import Request
+
+# Decimal / datetime 原样进响应不 500：统一出口（app/json_out.py）。
+from .json_out import SafeJSONResponse as JSONResponse
+
+from .config import DB_LABEL, DEFAULT_USER, MEM_DSN, REVIEW_TOKEN, SERVICE_ENV
+# 登录会话与令牌两条鉴权路都在 console_auth 里，不在这里重造（2026-11-29）。
+from .console_auth import session_from_request, token_ok as console_token_ok
+from .service import _conn
+
+COLS = ("running", "waiting", "attention", "done", "plan")
+BOARD_COLS = ("running", "waiting", "attention", "done")
+KINDS = ("task", "plan")
+OWNERS = ("owner", "ai")
+BATCHES = ("A", "B", "C", "D", "E", "F", "board")
+COL_LABELS = {
+    "running": "运行中",
+    "waiting": "等你处理",
+    "attention": "需要关注",
+    "done": "完成",
+    "plan": "计划",
+}
+_WO_RE = re.compile(r"^WO-[A-F]\d{1,3}$")
+_TITLE_MAX = 200
+_DETAIL_MAX = 4000
+
+
+# ── 数据库薄封装：只碰 task_board / task_event / v_task_board_col ──────────
+def _rows(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            cur.execute(sql, params)
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+
+def _one(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+    got = _rows(sql, params)
+    return got[0] if got else None
+
+
+def _exec(sql: str, params: tuple[Any, ...] = ()) -> int:
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            cur.execute(sql, params)
+            n = cur.rowcount
+        c.commit()
+    return n
+
+
+_SELECT_COLS = """
+  id, user_id, card_key, kind, title, detail, batch, wo, source, anchor,
+  col, blocked_reason, owner, order_idx, closed,
+  to_char(done_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as done_at,
+  to_char(created_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as created_at,
+  to_char(updated_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as updated_at,
+  created_by, updated_by, payload
+"""
+
+
+# ── 校验与纯逻辑（handler 与 tests 共用，不碰库）────────────────────────
+def write_auth(request: Request) -> tuple[bool, str]:
+    """写端点鉴权（2026-11-29 改）：登录会话 cookie 优先，其次令牌（MCP 工具 / 脚本没有 cookie）。
+
+    两条都没有 → (False, "none")，调用方一律 401。cookie 验签复用 app/console_auth.py：
+    密钥没配、会话过期都返回 None，缺省天然 fail-closed。
+    """
+    if session_from_request(request):
+        return True, "session"
+    if console_token_ok(request):
+        return True, "token"
+    return False, "none"
+
+
+def token_ok(request: Request) -> bool:
+    """旧口径只认令牌；保留给老调用方，新代码用 write_auth。"""
+    expected = (REVIEW_TOKEN or "").strip()
+    got = (request.headers.get("x-review-token") or "").strip()
+    if not expected or not got:
+        return False
+    return hmac.compare_digest(got, expected)
+
+
+def token_probe(request: Request) -> dict[str, Any]:
+    """被拒时留痕用的形状：只记走的哪条路、值多长，绝不记口令 / 令牌 / cookie 的值。"""
+    got = (request.headers.get("x-review-token") or "").strip()
+    session = session_from_request(request)
+    return {
+        "server_token": bool((REVIEW_TOKEN or "").strip()),
+        "has_session": bool(session),
+        "has_token": bool(got),
+        "token_len": len(got),
+        "via": "session" if session else ("token" if got else "none"),
+    }
+
+
+def slug_key(title: str, prefix: str = "") -> str:
+    """用户在页面上新建卡片时生成的稳定业务键：可读前缀 + 标题哈希，重复标题不撞键。"""
+    base = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "-", (title or "").strip())[:24].strip("-")
+    digest = hashlib.md5((title or "").encode("utf-8")).hexdigest()[:6]
+    head = f"{prefix}-" if prefix else ""
+    return f"{head}{base or 'card'}-{digest}"
+
+
+def clean_card(body: dict[str, Any], *, require_title: bool) -> tuple[dict[str, Any] | None, str]:
+    """入参清洗：白名单字段 + 取值范围。返回 (可用字段, 错误信息)。"""
+    b = body if isinstance(body, dict) else {}
+    title = str(b.get("title") or "").strip()
+    if require_title and not title:
+        return None, "title 必填"
+    if len(title) > _TITLE_MAX:
+        return None, f"title 超过 {_TITLE_MAX} 字"
+    kind = str(b.get("kind") or "task").strip()
+    if kind not in KINDS:
+        return None, f"kind 只允许 {'/'.join(KINDS)}"
+    col = str(b.get("col") or b.get("column") or "").strip()
+    if col and col not in COLS:
+        return None, f"col 只允许 {'/'.join(COLS)}"
+    # A–F 是大写批次，board 是看板自身的批次：统一成规范形态再判白名单，
+    # 不要把 "board" 大写化成 "BOARD" 把自己家的批次判成非法（2026-11-28 自测抓到这条）。
+    raw_batch = str(b.get("batch") or "").strip()
+    batch = ""
+    if raw_batch:
+        batch = "board" if raw_batch.lower() == "board" else raw_batch.upper()
+    if batch and batch not in BATCHES:
+        return None, f"batch 只允许 {'/'.join(BATCHES)}"
+    wo = str(b.get("wo") or "").strip().upper()
+    if wo and not _WO_RE.match(wo):
+        return None, "wo 形如 WO-A1 / WO-F12"
+    owner = str(b.get("owner") or "ai").strip()
+    if owner not in OWNERS:
+        return None, f"owner 只允许 {'/'.join(OWNERS)}"
+    try:
+        order_idx = int(b.get("order_idx") or 0)
+    except (TypeError, ValueError):
+        return None, "order_idx 必须是整数"
+    return {
+        "title": title,
+        "detail": str(b.get("detail") or "")[:_DETAIL_MAX],
+        "kind": kind,
+        "col": col,
+        "batch": batch,
+        "wo": wo,
+        "source": str(b.get("source") or "page")[:120],
+        "anchor": str(b.get("anchor") or "")[:400],
+        "blocked_reason": str(b.get("blocked_reason") or "")[:400],
+        "owner": owner,
+        "order_idx": order_idx,
+        "card_key": str(b.get("card_key") or "").strip()[:120],
+        "payload": b.get("payload") if isinstance(b.get("payload"), dict) else {},
+    }, ""
+
+
+def done_expr(col: str) -> str:
+    """进 done 落时间、离开 done 清空：一条 SQL 里说完，不给调用方留「忘了置空」的机会。"""
+    return "coalesce(done_at, now())" if col == "done" else "null"
+
+
+# ── 读 ────────────────────────────────────────────────────────────────────
+def list_cards(
+    user: str,
+    *,
+    q: str = "",
+    col: str = "",
+    batch: str = "",
+    kind: str = "",
+    limit: int = 200,
+    offset: int = 0,
+    recent_done_days: int = 0,
+) -> dict[str, Any]:
+    where = ["user_id = %s"]
+    params: list[Any] = [user]
+    if col:
+        where.append("col = %s")
+        params.append(col)
+    if batch:
+        where.append("batch = %s")
+        params.append(batch.upper())
+    if kind:
+        where.append("kind = %s")
+        params.append(kind)
+    like = f"%{q.strip()}%"
+    if q.strip():
+        where.append("(title like %s or detail like %s or wo like %s or blocked_reason like %s)")
+        params += [like, like, like, like]
+    if recent_done_days > 0:
+        # 「完成」栏默认只看近 7 天：完成卡留着不删，但满屏历史完成项会把看板压成流水账。
+        where.append("not (col = 'done' and done_at < now() - make_interval(days => %s))")
+        params.append(int(recent_done_days))
+    clause = " and ".join(where)
+
+    total = _one(f"select count(*) as n from mem.task_board where {clause}", tuple(params)) or {}
+    rows = _rows(
+        f"""
+        select {_SELECT_COLS}
+        from mem.task_board
+        where {clause}
+        order by (col = 'plan') desc, order_idx asc, id asc
+        limit %s offset %s
+        """,
+        (*params, max(1, min(limit, 500)), max(0, offset)),
+    )
+    counts = {c: 0 for c in COLS}
+    for r in _rows("select col, cards, closed, last_touched from mem.v_task_board_col where user_id = %s", (user,)):
+        counts[r["col"]] = int(r["cards"])
+    return {"total": int(total.get("n") or 0), "rows": rows, "counts": counts}
+
+
+def card_events(card_id: int, limit: int = 30) -> list[dict[str, Any]]:
+    return _rows(
+        f"""
+        select id, card_id, card_key, action, from_col, to_col, actor, note, ok, error,
+               to_char(created_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as created_at
+        from mem.task_event
+        where card_id = %s
+        order by id desc
+        limit %s
+        """,
+        (int(card_id), max(1, min(limit, 200))),
+    )
+
+
+# ── 审计：写操作留痕，失败不许影响业务响应 ──────────────────────────────
+def audit(**kw: Any) -> bool:
+    try:
+        _exec(
+            """
+            insert into mem.task_event
+              (user_id, card_id, card_key, action, from_col, to_col, actor, note, ok, error, payload)
+            values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
+            """,
+            (
+                kw.get("user_id") or DEFAULT_USER,
+                kw.get("card_id"),
+                str(kw.get("card_key") or "")[:120],
+                str(kw.get("action") or "move")[:40],
+                str(kw.get("from_col") or "")[:20],
+                str(kw.get("to_col") or "")[:20],
+                str(kw.get("actor") or "")[:40],
+                str(kw.get("note") or "")[:400],
+                bool(kw.get("ok", True)),
+                str(kw.get("error") or "")[:400],
+                json.dumps(kw.get("payload") or {}, ensure_ascii=False, default=str),
+            ),
+        )
+        return True
+    except Exception as exc:  # 留痕写不进去：业务照做，异常只回给调用方计数
+        return False
+
+
+# ── 写 ────────────────────────────────────────────────────────────────────
+def create_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
+    fields, err = clean_card(body, require_title=True)
+    if err:
+        return {"ok": False, "error": err}
+    key = fields["card_key"] or slug_key(fields["title"], fields["wo"] or fields["batch"] or "plan")
+    col = fields["col"] or ("plan" if fields["kind"] == "plan" else "running")
+    if _one("select id from mem.task_board where user_id = %s and card_key = %s", (user, key)):
+        return {"ok": False, "error": f"card_key 已存在：{key}"}
+    row = _one(
+        f"""
+        insert into mem.task_board
+          (user_id, card_key, kind, title, detail, batch, wo, source, anchor, col,
+           blocked_reason, owner, order_idx, payload, created_by, updated_by)
+        values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
+        returning {_SELECT_COLS}
+        """,
+        (
+            user, key, fields["kind"], fields["title"], fields["detail"], fields["batch"], fields["wo"],
+            fields["source"], fields["anchor"], col, fields["blocked_reason"], fields["owner"],
+            fields["order_idx"], json.dumps(fields["payload"], ensure_ascii=False, default=str),
+            actor, actor,
+        ),
+    )
+    if not row:
+        return {"ok": False, "error": "写入失败"}
+    audit(
+        user_id=user, card_id=row["id"], card_key=key, action="plan" if fields["kind"] == "plan" else "create",
+        from_col="", to_col=col, actor=actor, note="页面新建卡片",
+        payload={"wo": fields["wo"], "batch": fields["batch"]},
+    )
+    return {"ok": True, "row": row}
+
+
+def move_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
+    """拖卡 / 改状态：只允许改栏位、关闭标记、卡点说明，正文要改走审计重灌。"""
+    b = body if isinstance(body, dict) else {}
+    try:
+        card_id = int(b.get("id"))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "id 必填且为整数"}
+    to_col = str(b.get("col") or b.get("column") or "").strip()
+    if to_col not in COLS:
+        return {"ok": False, "error": f"col 只允许 {'/'.join(COLS)}"}
+    cur = _one("select id, card_key, col, kind, title, done_at, closed from mem.task_board where user_id = %s and id = %s", (user, card_id))
+    if not cur:
+        return {"ok": False, "error": "没有找到这张卡片"}
+    closed = b.get("closed")
+    closed = bool(cur["closed"]) if closed is None else bool(closed)
+    blocked = b.get("blocked_reason")
+    fields, err = clean_card(
+        {"title": cur["title"], "col": to_col, "owner": b.get("owner") or "ai",
+         "blocked_reason": b.get("blocked_reason") or "", "order_idx": b.get("order_idx") or 0},
+        require_title=False,
+    )
+    if err:
+        return {"ok": False, "error": err}
+    row = _one(
+        f"""
+        update mem.task_board
+           set col = %s,
+               done_at = {done_expr(to_col)},
+               closed = %s,
+               blocked_reason = coalesce(nullif(%s, ''), blocked_reason),
+               order_idx = %s,
+               updated_by = %s,
+               updated_at = now()
+         where user_id = %s and id = %s
+        returning {_SELECT_COLS}
+        """,
+        (to_col, closed, (blocked or ""), fields["order_idx"], actor, user, card_id),
+    )
+    if not row:
+        return {"ok": False, "error": "更新失败"}
+    audit(
+        user_id=user, card_id=card_id, card_key=cur["card_key"], action="close" if closed else "move",
+        from_col=cur["col"], to_col=to_col, actor=actor,
+        note=str(b.get("note") or "")[:400],
+        payload={"title": cur["title"][:120]},
+    )
+    return {"ok": True, "row": row, "from_col": cur["col"], "to_col": to_col}
+
+
+# ── HTTP 端点 ─────────────────────────────────────────────────────────────
+def tasks_list(request: Request) -> JSONResponse:
+    p = request.query_params
+    data = list_cards(
+        DEFAULT_USER,
+        q=p.get("q", ""),
+        col=p.get("col", ""),
+        batch=p.get("batch", ""),
+        kind=p.get("kind", ""),
+        limit=int(p.get("limit", 500) or 500),
+        offset=int(p.get("offset", 0) or 0),
+        recent_done_days=int(p.get("recent_done_days", 0) or 0),
+    )
+    return JSONResponse({
+        "ok": True,
+        "env": SERVICE_ENV,
+        "db": DB_LABEL,
+        "total": data["total"],
+        "rows": data["rows"],
+        "counts": data["counts"],
+        "labels": COL_LABELS,
+        "meta": {
+            "board_cols": BOARD_COLS,
+            # 2026-11-29 起写操作认登录会话，页面不再问审核令牌；这里只自报现状，不含任何值。
+            "auth_required": True,
+            "auth_modes": ["session", "token"],
+            "token_available": bool((REVIEW_TOKEN or "").strip()),
+            "writes": ["POST /console/api/tasks", "POST /console/api/tasks/move"],
+        },
+    })
+
+
+async def tasks_create(request: Request) -> JSONResponse:
+    actor = (request.query_params.get("actor") or "page").strip()[:40]
+    ok, via = write_auth(request)
+    if not ok:
+        audit(action="auth_fail", actor=actor, ok=False, error="POST /console/api/tasks 无登录会话且无令牌",
+              payload=token_probe(request))
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "body 必须是 JSON"}, status_code=400)
+    out = await asyncio.to_thread(create_card, DEFAULT_USER, body if isinstance(body, dict) else {}, actor)
+    return JSONResponse(out, status_code=200 if out.get("ok") else 400)
+
+
+async def tasks_move(request: Request) -> JSONResponse:
+    actor = (request.query_params.get("actor") or "page").strip()[:40]
+    ok, via = write_auth(request)
+    if not ok:
+        audit(action="auth_fail", actor=actor, ok=False, error="POST /console/api/tasks/move 无登录会话且无令牌",
+              payload=token_probe(request))
+        return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "body 必须是 JSON"}, status_code=400)
+    out = await asyncio.to_thread(move_card, DEFAULT_USER, body if isinstance(body, dict) else {}, actor)
+    return JSONResponse(out, status_code=200 if out.get("ok") else 400)
+
+
+def tasks_events(request: Request) -> JSONResponse:
+    """卡片操作留痕：只读，跟着 GET 一起无鉴权（同一台机器上的管理页）。"""
+    raw = (request.query_params.get("id") or "").strip()
+    try:
+        card_id = int(raw)
+    except (TypeError, ValueError):
+        return JSONResponse({"ok": False, "error": "id 必填且为整数"}, status_code=400)
+    return JSONResponse({"ok": True, "rows": card_events(card_id)})
+
+
+def register_task_board(mcp) -> None:
+    """挂到服务本体的同源路径（和 register_console / register_context 同一处）。"""
+    mcp.custom_route("/console/api/tasks", methods=["GET"])(tasks_list)
+    mcp.custom_route("/console/api/tasks", methods=["POST"])(tasks_create)
+    mcp.custom_route("/console/api/tasks/move", methods=["POST"])(tasks_move)
+    mcp.custom_route("/console/api/tasks/events", methods=["GET"])(tasks_events)

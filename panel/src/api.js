@@ -2,11 +2,16 @@ import { useEffect, useState } from 'react';
 
 // 所有请求只在这里：页面组件不写裸 fetch，换接口只改这一处。
 async function getJSON(url, init) {
-  const r = await fetch(url, { headers: { Accept: 'application/json' }, ...init });
+  // 登录会话是 HttpOnly cookie（app/console_auth.py），同源请求必须显式带上。
+  const r = await fetch(url, { headers: { Accept: 'application/json' }, credentials: 'include', ...init });
   let body = null;
   try { body = await r.json(); } catch { /* 非 JSON 交给下面按 HTTP 状态处理 */ }
   if (!r.ok || (body && body.ok === false)) {
-    throw new Error(body?.error || `HTTP ${r.status}`);
+    const err = new Error(body?.error || `HTTP ${r.status}`);
+    // 401/503 要让 App 弹出登录界面（未配置登录时是 503），所以把状态码带出去。
+    err.status = r.status;
+    err.loginHint = body?.login || body?.hint || '';
+    throw err;
   }
   return body;
 }
@@ -14,7 +19,11 @@ async function getJSON(url, init) {
 async function postJSON(url, payload) {
   return getJSON(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      // 写端点靠登录会话 cookie（2026-11-29 用户定：登录了就代表有权限，不再单独要审核令牌）。
+    },
     body: JSON.stringify(payload ?? {}),
   });
 }
@@ -28,13 +37,18 @@ const qs = (obj) => {
   return s ? `?${s}` : '';
 };
 
+// 2026-11-29 用户定：面板写操作认登录会话，不再存/发审核令牌。
+// 旧的 localStorage 令牌值留在这里一次性清掉，避免浏览器里残留一份没人管的口令。
+try { localStorage.removeItem('zhishu.reviewToken'); } catch { /* 隐私模式清不掉就算了 */ }
+
 export const api = {
   overview: () => getJSON('/console/api/overview'),
   convs: ({ q = '', limit = 20, offset = 0 } = {}) =>
     getJSON(`/console/api/convs${qs({ q, limit, offset })}`),
   conv: (id) => getJSON(`/console/api/conv${qs({ id })}`),
-  docs: ({ q = '', kind = '', limit = 20, offset = 0 } = {}) =>
-    getJSON(`/console/api/docs${qs({ q, kind, limit, offset })}`),
+  // 版本管理 B 档（2026-11-29）：默认只出最新一版，include_history=1 才把被接替的旧条放回来。
+  docs: ({ q = '', kind = '', limit = 20, offset = 0, include_history = 0 } = {}) =>
+    getJSON(`/console/api/docs${qs({ q, kind, limit, offset, include_history })}`),
   doc: (path) => getJSON(`/console/api/doc${qs({ path })}`),
   quiz: ({ limit = 200, offset = 0 } = {}) => getJSON(`/console/api/quiz${qs({ limit, offset })}`),
   gate: ({ q = '', source = '', limit = 20, offset = 0 } = {}) =>
@@ -48,6 +62,16 @@ export const api = {
   compatApply: (id) => postJSON('/console/api/compat/apply', { id }),
   compatPrompt: () => getJSON('/console/api/compat/prompt'),
   compatSavePrompt: (text) => postJSON('/console/api/compat/prompt', { text }),
+  // 任务看板：读写都走登录会话 cookie（2026-11-29 起不再带审核令牌）。
+  tasks: ({ q = '', col = '', batch = '', kind = '', recent_done_days = 0, limit = 500, offset = 0 } = {}) =>
+    getJSON(`/console/api/tasks${qs({ q, col, batch, kind, recent_done_days, limit, offset })}`),
+  taskCreate: (payload) => postJSON('/console/api/tasks', payload),
+  taskMove: (payload) => postJSON('/console/api/tasks/move', payload),
+  taskEvents: (id) => getJSON(`/console/api/tasks/events${qs({ id })}`),
+  // 登录：会话是服务端签名 cookie，前端不存口令、不存 token，页面刷新靠 cookie 续用。
+  authStatus: () => getJSON('/console/api/auth-status'),
+  login: (user, password) => postJSON('/console/api/login', { user, password }),
+  logout: () => postJSON('/console/api/logout', {}),
 };
 
 // 加载 / 错误 / 重试三态一处管好，避免每个页面重复写 useEffect。
