@@ -39,7 +39,7 @@ from .console import _rows
 from .config import DEFAULT_USER
 from .console_auth import session_from_request
 from . import work_window as ww
-from .task_board import _exec, _one, create_card, move_card, write_auth
+from .task_board import _exec, _one, audit, create_card, move_card, write_auth
 
 log = logging.getLogger("dsh-zhishu-memory.asks")
 
@@ -283,6 +283,11 @@ def answer_ask(user: str, ident: str, answer_key: str, note: str, actor: str) ->
         (ask["id"],),
     )
     card = None
+    # 拍板本身也要留痕（移卡那条 move 事件只说明卡动了，不说明谁选了什么）
+    audit(user_id=user, card_id=ask.get("card_id"), card_key=ask["ask_key"], action="answer",
+          from_col="waiting", to_col="done", actor=actor, note=note[:400],
+          payload={"ask_key": ask["ask_key"], "ask_id": ask["id"], "answer_key": answer_key,
+                   "answer_note": note, "title": (ask.get("title") or "")[:200]})
     if ask.get("card_id"):
         card = move_card(user, {"id": ask["card_id"], "col": "done"}, actor)
     log.info("请示拍板 %s -> %s by %s", ask["ask_key"], answer_key, actor)
@@ -301,13 +306,18 @@ def ack_ask(user: str, ident: str, note: str) -> dict[str, Any]:
         ((note or "").strip()[:500], user, ident, ident),
     )
     row = _one(
-        f"""select id, ask_key, status, answer_key, answer_note,
+        f"""select id, ask_key, title, status, answer_key, answer_note, card_id,
                   {_TS.format(col='ai_read_at')} as ai_read_at
            from mem.ask where user_id = %s and (ask_key = %s or id::text = %s)""",
         (user, ident, ident),
     )
     if not row:
         return {"ok": False, "error": f"请示不存在：{ident}"}
+    # AI 接盘也留痕：看板里能看到这条答复已被 AI 取走
+    audit(user_id=user, card_id=row.get("card_id"), card_key=row["ask_key"], action="ack",
+          from_col="done", to_col="done", actor="ai", note=(note or "").strip()[:400],
+          payload={"ask_key": row["ask_key"], "ask_id": row["id"], "answer_key": row.get("answer_key"),
+                   "title": (row.get("title") or "")[:200]})
     return {"ok": True, "row": row}
 
 

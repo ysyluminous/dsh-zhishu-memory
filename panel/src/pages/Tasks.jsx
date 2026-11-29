@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Alert, Button, Drawer, Descriptions, Empty, Input, Modal,
   Radio, Segmented, Select, Space, Switch, Tag, Typography, message,
@@ -156,6 +156,10 @@ function AskPanel({ ask, busy, onSubmit }) {
   );
 }
 
+// 2026-11-29 用户定：决策请示从聊天窗口搬进看板「等你处理」——
+// 顶部五段式（标题/描述/选项+优缺点/推荐）+ 选 A/B/C/D + 批注 + 「确认入库」，
+// 优先级档位（卡点11/阻塞11/紧急30/高20/中15/低10）与工作时段（上午9:00-11:30、
+// 下午14:30-17:30、晚上19:00-22:00）由 app/work_window.py 统一口径，页面只展示。
 export default function Tasks() {
   const [recentDone, setRecentDone] = useState(true);
   const { data, error, loading, reload } = useLoad(
