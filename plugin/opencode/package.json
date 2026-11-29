@@ -1,0 +1,20 @@
+{
+  "name": "@dsh-zhishu-memory/opencode-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode V2 的 zhishu-memory 门控插件：每轮自动 /gate 注入规则/事项/文档。",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "5.9.3"
+  }
+}
