@@ -8,9 +8,13 @@ import uvicorn
 from app import logging_setup, maintenance
 from app import boot
 from app.config import DB_LABEL, HOST, PORT, SERVICE_ENV
+from app.console_auth import ConsoleAuthMiddleware, startup_note
 from app.mcp_server import mcp
 
 app = mcp.http_app(path="/mcp")
+# 管理面登录门（2026-11-28 用户定）：一处拦住全部 /console/api/*，
+# 逐条给端点加鉴权迟早漏一条，所以走中间件。/mcp 与 /api/* 仍走各自 api key。
+app.add_middleware(ConsoleAuthMiddleware)
 
 if __name__ == "__main__":
     # 日志先于一切：这个进程是被 stdio:'ignore' 拉起的，stdout 进黑洞，
@@ -28,6 +32,9 @@ if __name__ == "__main__":
         f"/{log_cfg['keepDays']}d/{log_cfg['maxMB']}MB",
         flush=True,
     )
+    # 管理面登录门自报（2026-11-28 用户定「先加登录，暴露面保持本机」）：
+    # 门开没开、暴露面有没有离开本机，启动日志里必须有一行，不能靠人去猜。
+    print(f"[dsh-zhishu-memory] {startup_note()}", flush=True)
     # 容器形态必须自留一行启动台账（2026-11-27 定）：
     # 容器不走 tools/run_41012.py，宿主那份 lifecycle 会因此断档；这里补上，
     # 宿主形态不写（lifecycle_hooks 已写），同一份文件不重复。

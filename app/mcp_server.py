@@ -161,17 +161,20 @@ def _need_user() -> dict[str, str]:
 
 @mcp.tool
 def search(query: str, limit: int = 10, scope: str = "auto", include_pending: bool = False,
-           include_conversations: bool = True) -> dict[str, Any]:
+           include_conversations: bool = True, include_history: bool = False) -> dict[str, Any]:
     """Search personal memory (scope=personal), public CMS/X (scope=public), or both (auto).
 
     v1 review-gated: 默认只搜「已通过审核」的正式区；待审区要显式 include_pending=True 才看得到。
     返回 results（type=doc|conversation）与 conversation_hits（消息级命中，带 session/seq/at/anchor）。
+    版本管理（2026-11-29 B 档，用户定「先查最新」）：默认只出最新一版，命中项带
+    is_current / superseded_by / newer / versions；要看被接替的旧条传 include_history=True。
     """
     try:
         user = _need_user()
         return service.search(query, user["id"], limit=limit, scope=scope,
                               include_pending=include_pending,
-                              include_conversations=include_conversations)
+                              include_conversations=include_conversations,
+                              include_history=include_history)
     except Exception as e:
         return {"error": str(e), "results": []}
 
@@ -181,7 +184,7 @@ def remember(text: str, kind: str = "event", title: str = "", topics: str = "",
              source: str = "", anchor: str = "", supersedes: str = "",
              force_new: bool = False, priority: int | None = None,
              pin: bool | None = None, project: str = "",
-             mandatory: bool | None = None) -> dict[str, Any]:
+             mandatory: bool | None = None, review_on: str = "") -> dict[str, Any]:
     """【做完必须写回】Save one memory/decision for the current user. Returns the new path/id.
 
     做事顺序的最后一步：执行完把结论写回（decision/rule，正文必须带出处），
@@ -196,13 +199,17 @@ def remember(text: str, kind: str = "event", title: str = "", topics: str = "",
     kind=rule 是流程铁律；kind=redline 是硬边界（默认 priority=100 / pin，gate 无条件注入）；
     kind=postmortem 是事故复盘（自动入库、可搜、不注入 gate）。
     mandatory=true（仅 rule/redline 有效）：强制规则——gate 每轮必注，**不占注入名额、不会被淹没**。
+    supersedes=<旧条 path>：显式接替旧版（版本链闭合，旧条从检索面隐去）；正文像更正却没传时
+    返回 version.warning，只提醒不代你做决定。
+    review_on=YYYY-MM-DD：这条什么时候要复审（夜里巡检会列出到期项），规则类建议按季度给。
     """
     try:
         user = _need_user()
         return service.remember(user["id"], text, kind=kind, title=title, topics=topics,
                                 source=source, anchor=anchor, supersedes=supersedes,
                                 force_new=force_new, priority=priority,
-                                pin=pin, project=project, mandatory=mandatory)
+                                pin=pin, project=project, mandatory=mandatory,
+                                review_on=review_on)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -324,6 +331,13 @@ async def health(_: Request) -> JSONResponse:
     })
 
 
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(_: Request) -> JSONResponse:
+    # 探活快路径：不读库、不折叠规则层、不解析 issues.jsonl（WO-F12 的第②条动作）。
+    # 只回答「进程活着 + 我是哪个镜像」，给 nginx / 编排 / 夜间巡检用；深度自检走 /health。
+    return JSONResponse({"ok": True, "container": CONTAINER_NAME, "image": IMAGE_TAG})
+
+
 # 只读控制台：同源挂在服务端口（/console + /console/api/*）。
 # 2026-11-17 用户定：控制台是服务自带的独立 HTML 页，不嵌 DSH、不另起端口。
 from .console import register_console  # noqa: E402  （放在 mcp 实例之后，避免循环导入）
@@ -335,6 +349,18 @@ from .context_plan import register_context  # noqa: E402
 
 register_context(mcp)
 
+# 任务看板（/console/api/tasks*）：审计整改拆成的最小点卡片，四栏状态写回 mem.task_board。
+# 2026-11-28 用户批红：新建表 + 看板类端点；GET 与现 7 页一致无鉴权，两个写端点带 x-review-token。
+from .task_board import register_task_board  # noqa: E402
+
+register_task_board(mcp)
+
+# 管理面登录（/console/api/login|logout|auth-status）：2026-11-28 用户定「先加登录，暴露面保持本机」。
+# 拦截在 run.py 的 ConsoleAuthMiddleware（一处管全部 /console/api/*），这里只挂登录三件。
+from .console_auth import register_console_auth  # noqa: E402
+
+register_console_auth(mcp)
+
 
 @mcp.custom_route("/search", methods=["GET"])
 async def http_search(request: Request) -> JSONResponse:
@@ -344,7 +370,10 @@ async def http_search(request: Request) -> JSONResponse:
     q = request.query_params.get("q", "")
     scope = request.query_params.get("scope", "auto")
     limit = int(request.query_params.get("limit", "10"))
-    return JSONResponse(await asyncio.to_thread(service.search, q, user["id"], limit, scope))
+    # include_history：版本管理 B 档的「把被接替的旧条放回来」，默认不出（2026-11-29）。
+    hist = request.query_params.get("include_history", "") in ("1", "true", "True", "yes")
+    return JSONResponse(await asyncio.to_thread(
+        service.search, q, user["id"], limit, scope, False, True, hist))
 
 
 @mcp.custom_route("/remember", methods=["POST"])
@@ -369,6 +398,9 @@ async def http_remember(request: Request) -> JSONResponse:
             bool(body.get("force_new", False)),
             str(body.get("idem_key", "")),
             str(body.get("conversation_id", "")),
+            # 2026-11-29 版本管理 B 档：review_on（复审到期日）也要能从 HTTP 侧传，
+            # 否则只有 MCP 路线能记，夜里巡检看不到脚本写进来的到期日。
+            review_on=str(body.get("review_on", "")),
         )
         return JSONResponse(result)
     except Exception as e:

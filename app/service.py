@@ -26,7 +26,10 @@ from . import rules as _rules
 from . import issues as _issues
 # 统一可见性出口：谁被 supersede 只在这里算一次，查文档的地方统一带 hidden_param()
 from . import visibility as _visibility
+# 版本管理 B 档（2026-11-29 用户定）：命中项标「是否当前版 / 后面还有更新的」
+from . import doc_version as _doc_version
 from .config import DATA_DIR, DEFAULT_USER, MEM_DSN, REQUIRE_KEY, ZHISHU_DSN
+from . import jsonl as _jsonl
 
 
 def _conn(dsn: str):
@@ -458,7 +461,11 @@ def _personal_rows(
     op: str,
     weights: list[float] | None = None,
     include_pending: bool = False,
+    include_history: bool = False,
 ) -> list[dict[str, Any]]:
+    # 版本管理 B 档（2026-11-29 用户定）：默认只出最新——被接替的旧条照旧不出现；
+    # 显式 include_history=true 才把旧条放回来（历史要查得到，口径见 app/doc_version.py）。
+    sup_filter = "" if include_history else _visibility.hidden_param()
     score_doc, match_doc = _personal_score_and_match(
         "body", n_terms, op, quote_penalty=True, weights=weights
     )
@@ -483,7 +490,7 @@ def _personal_rows(
             where user_id = %(uid)s and ({match_doc})
               and (%(incl_pending)s or path not like '%%/pending/%%')
               and path not like '%%/rejected/%%'
-              {_visibility.hidden_param()}
+              {sup_filter}
             order by score desc, updated_at desc limit %(lim)s""",
         params,
     )
@@ -510,7 +517,7 @@ def _personal_rows(
         f"""select id, source, title, snippet, updated_at, message_count, {score_conv} as score
             from mem.conv
             where user_id = %(uid)s and ({match_conv})
-              and id <> all(%(sup)s)
+              {'' if include_history else 'and id <> all(%(sup)s)'}
             order by score desc, updated_at desc limit %(lim)s""",
         params,
     )
@@ -538,10 +545,12 @@ def _personal_rows(
     return rows[:limit]
 
 
-def search_personal(query: str, user_id: str, limit: int = 10, include_pending: bool = False) -> list[dict[str, Any]]:
+def search_personal(query: str, user_id: str, limit: int = 10, include_pending: bool = False,
+                    include_history: bool = False) -> list[dict[str, Any]]:
     """个人检索：gram 模式按 IDF 加权覆盖度召回 + 加权排序；legacy 模式保持原行为。
 
     user_id 过滤是 SQL 硬条件，检索结果不会跨用户（隔离用例见 tests/test_search_isolation.py）。
+    include_history=false（默认）时被接替的旧条不出现，只看得到当前版。
     """
     q = (query or "").strip()
     if not q:
@@ -562,16 +571,19 @@ def search_personal(query: str, user_id: str, limit: int = 10, include_pending: 
         with c.cursor() as cur:
             weights = _idf_weights(cur, user_id, len(terms), params) if gram_mode else None
             first_op = "cover" if gram_mode else "and"
-            out = _personal_rows(cur, params, len(terms), limit, first_op, weights, include_pending)
+            out = _personal_rows(cur, params, len(terms), limit, first_op, weights, include_pending,
+                                 include_history)
             if gram_mode and len(out) < 3 and len(terms) > 1:
                 # 召回不足时补一轮 OR 并合并（漏召回比排错更严重，宁可多给候选再精排）
-                extra = _personal_rows(cur, params, len(terms), limit, "or", weights, include_pending)
+                extra = _personal_rows(cur, params, len(terms), limit, "or", weights, include_pending,
+                                       include_history)
                 seen = {r.get("id") for r in out}
                 out += [r for r in extra if r.get("id") not in seen]
                 out.sort(key=lambda x: (x.get("score") or 0.0, x.get("date") or ""), reverse=True)
                 out = out[:limit]
             if not out and len(terms) > 1:
-                out = _personal_rows(cur, params, len(terms), limit, "or", weights, include_pending)
+                out = _personal_rows(cur, params, len(terms), limit, "or", weights, include_pending,
+                                     include_history)
     return out
 
 
@@ -615,13 +627,18 @@ def _search_rule_results(user_id: str, query: str,
         return results, []
     by_id = {str(r.get("id")): r for r in results}
     items: list[dict[str, Any]] = []
-    for rec in recs[:8]:
+    # WO-F2：先按 query 命中筛，再按置顶/优先级取前 8。
+    # 以前是 `recs[:8]` 先截断再匹配，规则一多（实测 active 200 条、命中排 53 位）
+    # 关键词命中的规则会被静默挤掉，search 就返回不到规则。
+    matched = [rec for rec in recs if _rule_hit(rec, query)]
+    matched.sort(key=lambda r: (bool(r.get("pinned")), int(r.get("priority") or 0)), reverse=True)
+    for rec in matched[:8]:
         path = rec.get("path") or ""
         if not path:
             continue
-        matched = _rule_hit(rec, query)
+        matched_hit = _rule_hit(rec, query)
         # gate 无条件注入；search 只在 query 命中规则标题/摘要/项目/主题时置顶。
-        if not matched:
+        if not matched_hit:
             continue
         kind = rec.get("kind") or "rule"
         item = {
@@ -633,7 +650,7 @@ def _search_rule_results(user_id: str, query: str,
             "score": round(10.0 + (int(rec.get("priority") or 0) / 100.0), 4),
             "priority": int(rec.get("priority") or 0),
             "pinned": bool(rec.get("pinned")), "project": rec.get("project") or "",
-            "topics": rec.get("topics") or [], "rule": kind == "rule", "match": matched,
+            "topics": rec.get("topics") or [], "rule": kind == "rule", "match": matched_hit,
         }
         old = by_id.get(path)
         if old is not None:
@@ -659,20 +676,22 @@ def _search_rule_results(user_id: str, query: str,
             except Exception:
                 continue
         items.append(item)
-    results.sort(key=lambda r: float(r.get("score") or 0), reverse=True)
+    # 命中的规则置顶（契约：search 命中规则标题/主题时规则排最前，WO-F2）。
+    # 以前按 score 全局排序，PG 文档分数（可达 12+）会把 10.x 分的规则挤到后面。
+    results.sort(key=lambda r: (not r.get("rule"), -float(r.get("score") or 0)))
     return results, items
 
 
 def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", include_pending: bool = False,
-           include_conversations: bool = True) -> dict[str, Any]:
+           include_conversations: bool = True, include_history: bool = False) -> dict[str, Any]:
     scope = (scope or "auto").lower()
     limit = max(1, min(limit, 50))
     if scope == "personal":
-        results = search_personal(query, user_id, limit, include_pending)
+        results = search_personal(query, user_id, limit, include_pending, include_history)
     elif scope == "public":
         results = search_public(query, limit)
     else:
-        personal = search_personal(query, user_id, limit, include_pending)
+        personal = search_personal(query, user_id, limit, include_pending, include_history)
         public = search_public(query, limit)
         results = (personal + public)[:limit]
 
@@ -695,9 +714,19 @@ def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", inclu
             ).get("matches", [])
         except Exception:
             conversation_hits = []
+    # 版本管理 B 档（2026-11-29 用户定）：命中项就地标「是否当前版 / 后面还有更新的」。
+    # 标注失败不影响检索出结果——版本层是附加信息，不能把主链路拖挂。
+    if scope != "public":
+        try:
+            with _conn(MEM_DSN) as vc:
+                _doc_version.annotate(vc, user_id, results + rule_items)
+        except Exception:
+            pass
+
     return {
         "query": query,
         "scope": scope,
+        "include_history": bool(include_history),
         "results": results,
         "count": len(results),
         "rules": rule_items,
@@ -706,6 +735,9 @@ def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", inclu
             "results 里 type=doc 的用 id（path）按需取正文；type=conversation 的用 conv_search 在会话内定位。",
             "conversation_hits 是消息级命中，带 session/seq/at/anchor，可直接用 conv_get 取上下文。",
             "只想要某一条会话的全文时用 conv_get(compact=True)；不要整段导出再本地 grep。",
+            "默认只出最新一版（被接替的旧条不出现）：is_current=false 表示这条已被新版接替，"
+            "新版在 superseded_by；newer 表示同标题后面还有更新的；versions 是同标题条数。"
+            "要看历史旧条用 include_history=true。",
         ],
     }
 
@@ -908,7 +940,7 @@ def _idem_lookup(key: str) -> dict[str, Any] | None:
         return None
     now = time.time()
     hit = None
-    for line in _IDEM_PATH.read_text(encoding="utf-8").splitlines():
+    for line in _jsonl.lines(_IDEM_PATH):
         if not line.strip():
             continue
         try:
@@ -942,7 +974,7 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
              force_new: bool = False, idem_key: str = "",
              conversation_id: str = "", priority: int | None = None,
              pin: bool | None = None, project: str = "",
-             mandatory: bool | None = None) -> dict[str, Any]:
+             mandatory: bool | None = None, review_on: str = "") -> dict[str, Any]:
     body = (text or "").strip()
     if not body:
         raise ValueError("内容不能为空")
@@ -1089,6 +1121,22 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
                  old_len=(prev_row[1] if prev_row else None), new_len=len(body),
                  reason=(("rule auto-review" if rule_auto else
                           ("write-back 摘要豁免" if auto_writeback else ""))))
+    # 版本管理 B 档（2026-11-29 用户定）：每条写入登记进版本层，带「到期复审日」。
+    # 登记失败绝不连累写入；老底账不自动判旧，所以「像更正却没传 supersedes」只回一句告警。
+    version_info: dict[str, Any] = {}
+    try:
+        with _conn(MEM_DSN) as vc:
+            version_info = _doc_version.register(
+                vc, user_id=user_id, new_id=path, old_id=(supersedes or "").strip(),
+                event="supersede" if (supersedes or "").strip() else "register",
+                title=title, kind=kind, review_on=review_on,
+                actor="ai", source=(source or "remember")[:120],
+            )
+        warn = _doc_version.correction_warning(body_core, supersedes)
+        if warn:
+            version_info["warning"] = warn
+    except Exception as exc:
+        version_info = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     rule_rec = None
     if boost_requested:
         rule_rec = _rules.set_rule(
@@ -1132,7 +1180,7 @@ def remember(user_id: str, text: str, kind: str = "event", title: str = "", topi
             "observation": obs_out, "issue": assign, "idem": "miss", "idem_key": idem,
             "auto_approved": auto_writeback,
             "priority": priority, "pinned": bool(pinned), "project": project,
-            "rule": rule_rec}
+            "rule": rule_rec, "version": version_info}
 
 
 def _doc_meta(path: str, user_id: str) -> dict[str, str] | None:
@@ -3239,11 +3287,20 @@ def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = 
 #   启动后首查建索引 ~100ms，之后按 stamp 变化重建），gate 只返回索引条目 +
 #   路径；正文由调用方按需 doc_get(path)。目标 P50 <150ms、P99 <800ms。
 # ---------------------------------------------------------------------------
-_FAST_CACHE: dict[str, Any] = {"stamp": None, "rows": [], "idf": {}, "at": 0.0}
+_FAST_CACHE: dict[str, Any] = {
+    "stamp": None, "rows": [], "by_path": {}, "df": {}, "n": 0,
+    "at": 0.0, "max_at": None, "count": 0,
+}
 _FAST_TTL_SECONDS = 60.0
 _FAST_COVER_FLOOR = 0.18
 _FAST_RULE_MAX = 3
 _FAST_DOC_K = 6
+_FAST_SQL_ROWS = (
+    "select path, kind, title, "
+    "regexp_replace(substr(body, 1, 400), '\\s+', ' ', 'g'), updated_at "
+    "from mem.doc where user_id=%s and path not like '%%/pending/%%' "
+    "and path not like '%%/rejected/%%'"
+)
 
 
 def _fast_norm(text: str) -> str:
@@ -3259,48 +3316,85 @@ def _fast_grams(text: str) -> set[str]:
     return {t[i:i + 2] for i in range(len(t) - 1)}
 
 
+def _fast_row(path: str, kind: str, title: str, desc: str, at: Any) -> dict[str, Any]:
+    d = re.sub(r"^[#>*\-\s]+", "", (desc or "").strip())[:240]
+    return {"path": path, "kind": kind or "", "title": title or "", "desc": d,
+            "at": at, "tg": _fast_grams(title), "dg": _fast_grams(d)}
+
+
 def _fast_index(user_id: str) -> dict[str, Any]:
-    """标题+描述的内存索引；stamp（条数+最新更新时间）变了才重建。"""
+    """标题+描述的内存索引。
+
+    2026-11-27 二次修：原来 stamp（条数+max(updated_at)）一变就全量重建，
+    而每写完一条记忆就会变 → 写回后的第一次 gate 必然吃 600ms 重建。
+    现在先走增量：只拉 updated_at > 上次 max 的行，按 gram 增减 df；
+    条数变少（删除/转正移走）或变更过多时才全量重建。
+    """
     now = time.monotonic()
+    cache = _FAST_CACHE
     try:
         with _conn(MEM_DSN) as c:
             with c.cursor() as cur:
                 cur.execute(
-                    "select count(*), coalesce(max(updated_at)::text, '') from mem.doc "
+                    "select count(*), max(updated_at) from mem.doc "
                     "where user_id=%s and path not like '%%/pending/%%' "
                     "and path not like '%%/rejected/%%'",
                     (user_id,),
                 )
-                stamp = cur.fetchone()
+                cnt, max_at = cur.fetchone()
     except Exception:
-        stamp = None
-    if (stamp and stamp == _FAST_CACHE["stamp"] and _FAST_CACHE["rows"]
-            and now - _FAST_CACHE["at"] < _FAST_TTL_SECONDS):
-        return _FAST_CACHE
-    rows: list[dict[str, Any]] = []
-    df: dict[str, int] = {}
+        return cache
+    cnt = int(cnt or 0)
+    stamp = (cnt, max_at)
+    if cache["rows"] and cache["stamp"] == stamp and now - cache["at"] < _FAST_TTL_SECONDS:
+        return cache
+
+    # ── 增量：只处理新增/改动的行 ──────────────────────────────
+    if cache["rows"] and cnt >= cache["count"] and cache["max_at"] and cache["stamp"] != stamp:
+        try:
+            with _conn(MEM_DSN) as c:
+                with c.cursor() as cur:
+                    cur.execute(_FAST_SQL_ROWS + " and updated_at > %s", (user_id, cache["max_at"]))
+                    changed = cur.fetchall()
+        except Exception:
+            changed = None
+        if changed is not None and len(changed) <= max(50, cnt // 10):
+            df = cache["df"]
+            rows = cache["rows"]
+            by_path = cache["by_path"]
+            for (path, kind, title, desc, at) in changed:
+                row = _fast_row(path, kind, title, desc, at)
+                old = by_path.get(path)
+                if old is not None:
+                    for g in old["tg"] | old["dg"]:
+                        df[g] = df.get(g, 0) - 1
+                    old.update(row)
+                else:
+                    by_path[path] = row
+                    rows.append(row)
+                for g in row["tg"] | row["dg"]:
+                    df[g] = df.get(g, 0) + 1
+            cache.update({"stamp": stamp, "count": cnt, "max_at": max_at,
+                          "at": now, "n": len(rows)})
+            return cache
+
+    # ── 全量重建 ──────────────────────────────────────────────
     with _conn(MEM_DSN) as c:
         with c.cursor() as cur:
-            cur.execute(
-                "select path, kind, title, "
-                "regexp_replace(substr(body, 1, 400), '\\s+', ' ', 'g'), updated_at "
-                "from mem.doc where user_id=%s and path not like '%%/pending/%%' "
-                "and path not like '%%/rejected/%%'",
-                (user_id,),
-            )
+            cur.execute(_FAST_SQL_ROWS, (user_id,))
             raw = cur.fetchall()
+    rows = []
+    by_path: dict[str, dict[str, Any]] = {}
+    df: dict[str, int] = {}
     for (path, kind, title, desc, at) in raw:
-        d = re.sub(r"^[#>*\-\s]+", "", (desc or "").strip())[:240]
-        tg = _fast_grams(title)
-        dg = _fast_grams(d)
-        for g in tg | dg:
+        row = _fast_row(path, kind, title, desc, at)
+        rows.append(row)
+        by_path[path] = row
+        for g in row["tg"] | row["dg"]:
             df[g] = df.get(g, 0) + 1
-        rows.append({"path": path, "kind": kind or "", "title": title or "",
-                     "desc": d, "at": at, "tg": tg, "dg": dg})
-    n = max(1, len(rows))
-    idf = {g: math.log((n + 1) / (v + 0.5)) + 0.5 for g, v in df.items()}
-    _FAST_CACHE.update({"stamp": stamp, "rows": rows, "idf": idf, "at": now})
-    return _FAST_CACHE
+    cache.update({"stamp": stamp, "rows": rows, "by_path": by_path, "df": df,
+                  "n": max(1, len(rows)), "at": now, "max_at": max_at, "count": cnt})
+    return cache
 
 
 def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str, Any]]:
@@ -3309,8 +3403,11 @@ def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str,
     if not qg:
         return []
     cache = _fast_index(user_id)
-    idf = cache["idf"]
-    total = sum(idf.get(g, 0.2) for g in qg) or 1.0
+    n = cache["n"] or 1
+    df = cache["df"]
+    # idf 在查询时按需算（≤200 个 gram），不再每次重建整张 idf 表
+    w = {g: math.log((n + 1) / (df.get(g, 0) + 0.5)) + 0.5 for g in qg}
+    total = sum(w.values()) or 1.0
     now = datetime.now(timezone.utc)
     scored: list[tuple[float, dict[str, Any]]] = []
     for r in cache["rows"]:
@@ -3318,8 +3415,8 @@ def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str,
             continue
         if str(r["path"]).startswith(_STATE_PATH_PREFIXES):
             continue
-        tw = sum(idf.get(g, 0.2) for g in (qg & r["tg"]))
-        dw = sum(idf.get(g, 0.2) for g in (qg & r["dg"]))
+        tw = sum(w[g] for g in (qg & r["tg"]))
+        dw = sum(w[g] for g in (qg & r["dg"]))
         cover = (3.0 * tw + dw) / total
         if cover < _FAST_COVER_FLOOR:
             continue
