@@ -40,3 +40,11 @@
         port: 41033
         serviceUrl: 'http://127.0.0.1:41012'
         servicePort: 41012
+    # 5) 上下文面板：圆环读客户端 contextPressure 投影；压缩动作已并入 mem-float 的
+    #    41033（POST /ctx/compact），41034 不再监听——一个插件只占一个端口。
+    #    回滚（恢复 41034 独立监听）：把下面改成 standalonePort: 41034，或设环境变量
+    #    MEM_CTX_PANEL_PORT=41034，然后重载 DSH；其它地方不用动。
+    - id: ctx-panel
+      name: '@ysysluminous/dsh-zhishu-memory/ctx-panel'
+      config:
+        ladder: '40/50/60'

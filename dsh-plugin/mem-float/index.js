@@ -3,14 +3,23 @@
  *
  * 一个只服务本机的 HTTP 小接口（默认 127.0.0.1:41033），给页面右下角的悬浮胶囊用：
  *   GET  /status          探测记忆服务（默认 127.0.0.1:41012）是否连得上，带 pid 与最近日志尾
- *   POST /start           用既定 launcher（launch-mem-service.ps1）把 python 服务拉起，等到 /health 真的通
- *   POST /stop            结束监听该端口的 python 进程
+ *   POST /start|/stop     已下线，返回 410：起停交给 docker compose（docker/ 目录），插件不再拉起进程
  *   GET  /workbench       工作台：记忆服务 / pg16 / Qdrant 三路探活 + 最近一次检索与写回
+ *   GET  /pyramid         记忆金字塔计数（规则/决策/文档/会话/消息），只读
  *   GET  /settings        读出四行共用的参数（滑杆的当前值 + 取值范围）
  *   POST /settings        写入 { patch: {...} }，越界值会被夹回范围
  *   POST /settings/reset  清空覆盖，回到各 loader 行的出厂 config
  *   GET  /collect/status  本机各 AI 工具会话/文档的汇集红绿灯
  *   POST /collect/run     立即汇集一次（默认按设置里的工具列表）
+ *   POST /ctx/compact     ctx-panel 的压缩动作（41034 已并入本口，见下）
+ *   GET  /status          targets[]：记忆服务 / 控制器 / PostgreSQL / Qdrant 四路逐项探活，
+ *                         每项带 errorKind（refused / timeout / http / empty / exception），
+ *                         面板据此点名「到底哪个挂了」而不是只报一句「探活失败」
+ *
+ * 2026-11-25：ctx-panel 的 41034 并进本口，压缩动作改走 `/ctx/compact`
+ * （mem-float 把 `/ctx/` 前缀剥掉，用动态 import 调 ctx-panel 的
+ * createCompactHandler；import 失败或 ctx 里没有 compaction 就回 503，不拖垮 41033）。
+ * 一个插件只占一个端口；回滚方式是给 ctx-panel 设 MEM_CTX_PANEL_PORT=41034。
  *
  * 为什么参数放在这里：四行宿主插件跑在同一个进程里，面板是它们唯一能共用的操作面。
  * 面板只跟 41033 说话，41033 写 ~/.dsh/zhishu-memory/settings.json；各行按 mtime
@@ -21,7 +30,7 @@
  * 里把 listenerPid() 调两遍的冗余（原来三目两边写的是同一个表达式）。
  */
 import { createServer } from 'node:http';
-import { spawn, execSync, execFile } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
@@ -42,7 +51,7 @@ export const name = '@ysysluminous/dsh-mem-float';
 const execFileAsync = promisify(execFile);
 
 const DEFAULTS = {
-  host: '127.0.0.1',
+  host: process.env.MEM_FLOAT_HOST || '0.0.0.0',
   port: 41033,
   serviceUrl: 'http://127.0.0.1:41012',
   servicePort: 41012,
@@ -105,10 +114,6 @@ export function apply(ctx, config) {
   const launcher = cfg.launcher || join(serviceDir, 'launch-mem-service.ps1');
   const pythonBin = cfg.python || '';
   const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)));
-  let inFlight = null;
-
-  /** 本次进程里用户是否手动点过「停止」；点过就不再自动启动。 */
-  let stoppedByUser = false;
 
   /**
    * Directories that may hold a memory service, most specific first.
@@ -202,28 +207,8 @@ export function apply(ctx, config) {
     return env;
   };
 
-  /**
-   * Start the Python service detached, so closing DSH does not take it down.
-   * Windows needs the `cmd /c start` wrapper: a plain detached spawn was
-   * observed to fail silently here (process never appears, no error).
-   * @param {string} python - Interpreter path.
-   * @param {string} dir - Service directory.
-   * @param {string} entry - Entry file relative to `dir`.
-   */
-  const spawnService = (python, dir, entry) => {
-    const env = { ...process.env, ...serviceEnv(), PORT: String(cfg.servicePort) };
-    if (process.platform === 'win32') {
-      const child = spawn('cmd.exe', ['/c', 'start', '""', '/b', python, entry], {
-        cwd: dir, env, stdio: 'ignore', windowsHide: true,
-      });
-      child.on('error', (error) => console.error(`[mem-float] 启动失败：${error?.message}`));
-      child.unref();
-      return;
-    }
-    const child = spawn(python, [entry], { cwd: dir, env, stdio: 'ignore', detached: true });
-    child.on('error', (error) => console.error(`[mem-float] 启动失败：${error?.message}`));
-    child.unref();
-  };
+  // 2026-11-26：删掉了 spawnService —— python 服务改由 docker compose（docker/ 目录）
+  // 托管，插件再拉起进程就会和容器抢 41012。
 
   const probe = async () => {
     const startedAt = Date.now();
@@ -335,18 +320,173 @@ export function apply(ctx, config) {
     return null;
   };
 
+  /**
+   * 单项探活超时（毫秒）：默认 1500，可用 `PROBE_TIMEOUT_MS` 覆盖。
+   * 四路并行各管各的，所以 /status 最坏也就 ~1.5s，不会因为某一项卡住而变慢。
+   */
+  const probeTimeoutMs = (() => {
+    const raw = Number(process.env.PROBE_TIMEOUT_MS);
+    if (!Number.isFinite(raw) || raw <= 0) return 1500;
+    return Math.min(10000, Math.max(200, raw));
+  })();
+
+  /**
+   * 把一次异常归到固定的五类里——这五类就是「到底是哪个挂了」的全部答案：
+   *   refused  连接被拒（端口没监听＝进程没起）
+   *   timeout  超时（连上了没回/压根没连上，进程卡住）
+   *   http     返回了非 2xx
+   *   empty    连上了但 body 为空或不是 JSON（多半是服务坏了，或打到了别的口）
+   *   exception 其它异常（DNS、证书、权限…）
+   * @param {any} error - 抛出来的东西。
+   * @returns {'refused'|'timeout'|'http'|'empty'|'exception'} 归类结果。
+   */
+  const errorKindOf = (error) => {
+    const name = String(error?.name || '');
+    const code = String(error?.code || error?.cause?.code || '');
+    const message = String(error?.message || error);
+    if (name === 'AbortError' || name === 'TimeoutError' || code === 'ETIMEDOUT' || /timeout/i.test(message)) return 'timeout';
+    if (code === 'ECONNREFUSED' || /ECONNREFUSED/.test(message)) return 'refused';
+    return 'exception';
+  };
+
+  /**
+   * One HTTP target of the status table.
+   * @param {string} key - Stable id (`service` / `qdrant` …).
+   * @param {string} label - Human name shown in the panel.
+   * @param {string} url - Absolute URL to probe.
+   * @param {((body: any) => string | null) | null} [detailOf] - Build the one-line detail from parsed JSON.
+   * @returns {Promise<Record<string, unknown>>} Fixed-shape row.
+   */
+  const httpTarget = async (key, label, url, detailOf = null) => {
+    const startedAt = Date.now();
+    const base = { key, label, kind: 'http', url };
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(probeTimeoutMs), cache: 'no-store' });
+      const status = response.status;
+      let text = '';
+      try { text = await response.text(); } catch { text = ''; }
+      const latencyMs = Date.now() - startedAt;
+      if (!response.ok) {
+        return {
+          ...base, ok: false, status, latencyMs, detail: null,
+          error: `HTTP ${status}${text ? ` · ${text.slice(0, 120)}` : ''}`, errorKind: 'http',
+        };
+      }
+      let body = null;
+      try { body = text ? JSON.parse(text) : null; } catch { body = null; }
+      if (body === null) {
+        return {
+          ...base, ok: false, status, latencyMs, detail: null,
+          error: text.trim() ? `返回不是 JSON：${text.slice(0, 120)}` : '返回空 body', errorKind: 'empty',
+        };
+      }
+      let detail = null;
+      try { detail = detailOf ? detailOf(body) : null; } catch { detail = null; }
+      return { ...base, ok: true, status, latencyMs, detail: detail ?? null, error: null, errorKind: null };
+    } catch (error) {
+      // fetch 的顶层信息只有一句 `fetch failed`，真正的原因在 cause 里，
+      // 拼上去面板才能显示「错误原文」，比如 `fetch failed: ECONNREFUSED`。
+      const message = String(error?.message || error);
+      const cause = String(error?.cause?.code || error?.cause?.message || '');
+      return {
+        ...base, ok: false, status: null, latencyMs: Date.now() - startedAt, detail: null,
+        error: cause && !message.includes(cause) ? `${message}: ${cause}` : message,
+        errorKind: errorKindOf(error),
+      };
+    }
+  };
+
+  /**
+   * One TCP target of the status table (port liveness only, no auth/query).
+   * @param {string} key - Stable id.
+   * @param {string} label - Human name.
+   * @param {string} host - Target host.
+   * @param {number} port - Target port.
+   * @param {string} detail - Extra line shown when the port answers.
+   * @returns {Promise<Record<string, unknown>>} Fixed-shape row.
+   */
+  const tcpTarget = async (key, label, host, port, detail) => {
+    const size = Number(port) || 0;
+    const base = { key, label, kind: 'tcp', url: `${host}:${size}` };
+    const result = await tcpProbe(host, size, probeTimeoutMs);
+    if (result.reachable) {
+      return {
+        ...base, ok: true, status: null, latencyMs: result.latencyMs,
+        detail: detail ?? null, error: null, errorKind: null,
+      };
+    }
+    const raw = String(result.error || '');
+    const errorKind = /^timeout/i.test(raw)
+      ? 'timeout'
+      : /ECONNREFUSED/.test(raw)
+        ? 'refused'
+        : 'exception';
+    return { ...base, ok: false, status: null, latencyMs: result.latencyMs, detail: null, error: raw || 'unreachable', errorKind };
+  };
+
+  /**
+   * The controller row: this very request is proof the controller answers.
+   * @returns {Record<string, unknown>} Fixed-shape row.
+   */
+  const selfTarget = () => ({
+    key: 'controller',
+    label: '控制器',
+    kind: 'self',
+    url: `http://127.0.0.1:${cfg.port}`,
+    ok: true,
+    status: 200,
+    latencyMs: 0,
+    detail: `mem-float 控制口 · 本次 /status 就是它答的（${cfg.port}）`,
+    error: null,
+    errorKind: null,
+  });
+
+  /**
+   * 四路并行探活：记忆服务 / 控制器 / PostgreSQL / Qdrant。
+   * 每项自带超时、自己吞异常，所以这里不会 reject，也不会被某一项拖慢。
+   * @returns {Promise<Array<Record<string, unknown>>>} Fixed-shape rows.
+   */
+  const probeTargets = async () => {
+    const values = readSettings();
+    const pgHost = values.pgHost || '127.0.0.1';
+    const pgPort = Number(values.pgPort) || 41023;
+    const qdrantUrl = String(values.qdrantUrl || 'http://127.0.0.1:41024').replace(/\/+$/, '');
+    return Promise.all([
+      httpTarget('service', '记忆服务', `${cfg.serviceUrl}/health`, (body) => {
+        const service = typeof body?.service === 'string' ? body.service : '';
+        const version = typeof body?.version === 'string' ? body.version.replace(/^v/i, '') : '';
+        return [service || 'memory service', version ? `v${version}` : ''].filter(Boolean).join(' ');
+      }),
+      Promise.resolve(selfTarget()),
+      tcpTarget('pg', 'PostgreSQL', pgHost, pgPort, `${values.pgDatabase || 'mem'} · 只证端口在听`),
+      httpTarget('qdrant', 'Qdrant', `${qdrantUrl}/collections`, (body) => {
+        const names = body?.result?.collections;
+        return Array.isArray(names) ? `集合 ${names.length} 个` : null;
+      }),
+    ]);
+  };
+
   const status = async () => {
-    const probed = await probe();
-    const pid = await listenerPid(cfg.servicePort);
+    // 四件事并行：四路探活（各自超时）不许把 /status 拖慢，也不许把它写崩。
+    const [probed, pid, python, targetRows] = await Promise.all([
+      probe(),
+      listenerPid(cfg.servicePort),
+      resolvePython(),
+      probeTargets().catch(() => []),
+    ]);
     const dir = resolveServiceDir();
-    const python = await resolvePython();
     return {
       ...probed,
       pid,
-      busy: Boolean(inFlight),
-      busyAction: inFlight,
+      // 起停已交给 docker compose：这两个字段保留只为让老 UI 不炸，值恒为「不在忙」。
+      busy: false,
+      busyAction: '',
+      lifecycle: lifecycleNote,
       serviceUrl: cfg.serviceUrl,
       servicePort: cfg.servicePort,
+      // 逐项探活结果（B 项）：谁挂了、挂成什么样，一行一个，errorKind 说明原因类别。
+      // 老 UI 不认这个字段也没关系：上面那些顶层字段一个都没动。
+      targets: targetRows,
       // 解析出来的真实位置，出问题时要能一眼看出「插件在找哪个目录、哪个 python」。
       serviceDir: dir,
       serviceDirSearched: serviceDirCandidates(),
@@ -475,6 +615,53 @@ export function apply(ctx, config) {
   };
 
   /**
+   * The memory pyramid's counts, for the Overview tab.
+   *
+   * Shape is fixed (rules at the top, messages at the bottom); only the numbers
+   * are live. The four buckets come from the service's own read-only console:
+   * `/console/api/docs` gives kinds, `/console/api/overview` gives docs/convs/messages.
+   * A service without the console (older builds) returns offline rather than fake zeros.
+   * @returns {Promise<Record<string, unknown>>} `{ ok, layers, checkedAt, error? }`.
+   */
+  const pyramid = async () => {
+    const [overview, docs] = await Promise.all([
+      serviceCall('/console/api/overview', { timeoutMs: 6000 }),
+      serviceCall('/console/api/docs?limit=1', { timeoutMs: 6000 }),
+    ]);
+    if (!overview.ok || !docs.ok) {
+      return {
+        ok: false,
+        error: overview.error || docs.error || 'console unavailable',
+        checkedAt: new Date().toISOString(),
+      };
+    }
+    const data = overview.data?.data || {};
+    const kinds = Object.fromEntries(
+      (Array.isArray(docs.data?.kinds) ? docs.data.kinds : [])
+        .map((item) => [String(item.kind || ''), Number(item.n) || 0]),
+    );
+    const rules = (kinds.rule || 0) + (kinds.redline || 0);
+    const decisions = (kinds.decision || 0) + (kinds.postmortem || 0);
+    const docsCount = Math.max(0, (Number(data.docs) || 0) - rules - decisions);
+    const conversations = Number(data.convs) || 0;
+    const messages = Number(data.messages) || 0;
+    const total = rules + decisions + docsCount + conversations + messages;
+    return {
+      ok: true,
+      empty: total === 0,
+      layers: [
+        { id: 'rules', count: rules },
+        { id: 'decisions', count: decisions },
+        { id: 'docs', count: docsCount },
+        { id: 'conversations', count: conversations },
+        { id: 'messages', count: messages },
+      ],
+      checkedAt: new Date().toISOString(),
+      source: cfg.serviceUrl,
+    };
+  };
+
+  /**
    * One workbench snapshot: the memory service, pg16 and Qdrant, probed together.
    * @returns {Promise<Record<string, unknown>>} Workbench payload.
    */
@@ -505,118 +692,12 @@ export function apply(ctx, config) {
     };
   };
 
-  const waitUntilUp = async (timeoutMs) => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const result = await probe();
-      if (result.connected) return result;
-      await new Promise((resolve) => setTimeout(resolve, cfg.pollMs));
-    }
-    return null;
-  };
-
-  const start = async () => {
-    if (inFlight) return { ok: false, error: `另一个操作正在进行：${inFlight}` };
-    const current = await probe();
-    if (current.connected) return { ok: true, already: true, ...current };
-
-    inFlight = 'start';
-    try {
-      const dir = resolveServiceDir();
-      if (!dir) {
-        return {
-          ok: false,
-          error: `没找到记忆服务目录。填「memory-mcp 目录」或「Git 地址」后点「执行安装」，默认装到 ${join(stateDir, 'service')}`,
-          searched: serviceDirCandidates(),
-        };
-      }
-
-      // 有 launcher 就尊重它（用户可能自己维护了退出码和日志）；没有就直接起 python。
-      const serviceLauncher = join(dir, 'launch-mem-service.ps1');
-      if (existsSync(serviceLauncher)) {
-        const psArgs = [
-          '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-          '-File', serviceLauncher, '-ServiceDir', dir, '-Port', String(cfg.servicePort),
-        ];
-        const child = spawn('cmd.exe', ['/c', 'start', '""', '/b', 'powershell.exe', ...psArgs], {
-          cwd: dir, stdio: 'ignore', windowsHide: true,
-        });
-        child.on('error', (error) => console.error(`[mem-float] 启动失败：${error?.message}`));
-        child.unref();
-      } else {
-        const python = await resolvePython();
-        if (!python) {
-          return {
-            ok: false,
-            error: '找不到 python：在「配置」里填 Python 可执行文件，或把它加进 PATH',
-            serviceDir: dir,
-          };
-        }
-        if (!existsSync(join(dir, 'run.py'))) {
-          return {
-            ok: false,
-            error: `${dir} 里没有 run.py，看起来不是 memory-mcp 目录（也没有 launcher）`,
-            serviceDir: dir,
-            python,
-          };
-        }
-        spawnService(python, dir, 'run.py');
-      }
-
-      const up = await waitUntilUp(cfg.startTimeoutMs);
-      if (up) return { ok: true, started: true, serviceDir: dir, ...up };
-      return {
-        ok: false,
-        serviceDir: dir,
-        error: `${cfg.startTimeoutMs / 1000} 秒内没等到 /health`,
-        log: tail(join(dir, 'launcher-exit.log'), 800) || tail(join(dir, 'uvicorn-41012.err.log'), 800) || tail(join(dir, 'watch-restart-latest.err.log'), 800),
-      };
-    } finally {
-      inFlight = null;
-    }
-  };
-
-  const stop = async () => {
-    if (inFlight) return { ok: false, error: `另一个操作正在进行：${inFlight}` };
-    inFlight = 'stop';
-    // 用户手动停了就别在下次加载时自动拉起来（自动启动只帮「忘了开」的人）。
-    stoppedByUser = true;
-    try {
-      const pid = await listenerPid(cfg.servicePort);
-      if (!pid) return { ok: true, already: true, message: '端口上没有进程' };
-      if (pid === process.pid) return { ok: false, error: '拒绝停止：那是我自己' };
-      execSync(`taskkill /PID ${pid} /F`, { encoding: 'utf8', timeout: 8000, windowsHide: true });
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      const after = await probe();
-      return { ok: !after.connected, stoppedPid: pid, ...after };
-    } catch (error) {
-      return { ok: false, error: String(error?.message || error) };
-    } finally {
-      inFlight = null;
-    }
-  };
-
-  /**
-   * 装载后的一次性自动启动。
-   *
-   * 别人装完插件、目录里已经有服务（或一键装完过），最常踩的坑是「服务没起来，
-   * 面板全红」。这里在后台探一次：没在跑、目录能解析、用户本次没手动停过 → 拉起来。
-   * 不装东西（不 clone、不 pip install），只做「启动」这一件安全的事。
-   * @returns {Promise<void>} Fulfilment after the attempt.
-   */
-  const maybeAutoStart = async () => {
-    try {
-      if (stoppedByUser || inFlight) return;
-      const up = await probe();
-      if (up.connected) return;
-      const dir = resolveServiceDir();
-      if (!dir) return;
-      const result = await start();
-      if (result && result.ok) console.log(`[mem-float] 自动启动记忆服务：${dir}`);
-    } catch (error) {
-      console.error(`[mem-float] 自动启动失败：${error?.message || error}`);
-    }
-  };
+  // 2026-11-26：服务生命周期交给 docker compose（docker/ 目录）。
+  // 以前这里有 waitUntilUp / start / stop / maybeAutoStart 四条路径：插件装载 8 秒后
+  // 自动拉 python、面板按钮手动起停、用 taskkill 杀端口占用进程。容器化之后它们只剩
+  // 一个结果——和容器抢 41012（日志里表现为反复 PID_CHANGED、被 TerminateProcess）。
+  // 现在插件只探活、只读状态，起停一律 `docker compose up -d` / `down`。
+  const lifecycleNote = '由 docker compose 管理（docker/ 目录）';
 
   const send = (res, code, payload) => {
     const body = JSON.stringify(payload ?? {});
@@ -1386,6 +1467,64 @@ limit ${size + 1} offset ${skip};`;
     };
   };
 
+  // ---- ctx-panel 并入（2026-11-25，用户批「做吧」）----
+  // 一个插件一个端口：ctx-panel 原来的 POST /compact（41034）现在挂在 41033 的
+  // `/ctx/compact` 上。跨插件引用用动态 import——拿不到（拆包/旧构建/被禁用）就
+  // 回 503 + 中文错误，绝不能让 41033 整个挂掉。两个插件都是 app 级 Context，
+  // 所以这里用自己的 ctx 调它的 createCompactHandler，服务解析口径与它单独监听时一致。
+  const CTX_PREFIX = '/ctx';
+  let ctxHandlerPromise = null;
+  const loadCtxHandler = () => {
+    if (!ctxHandlerPromise) {
+      ctxHandlerPromise = import('../ctx-panel/index.js').then((mod) => {
+        if (typeof mod.createCompactHandler !== 'function') {
+          throw new Error('ctx-panel 未导出 createCompactHandler（版本不匹配）');
+        }
+        return mod.createCompactHandler(ctx);
+      });
+      // 失败后清空缓存：文件刚更新或临时错误时，下一次请求还能重试。
+      ctxHandlerPromise.catch(() => { ctxHandlerPromise = null; });
+    }
+    return ctxHandlerPromise;
+  };
+
+  /**
+   * 把 `/ctx/xxx` 转给 ctx-panel：剥掉 `/ctx` 前缀，query 原样留在 req.url 上
+   * （`/ctx/compact?session=abc` → `/compact?session=abc`）。
+   * 任何失败都只影响这一次响应，不碰 41033 本身。
+   * @param {import('node:http').IncomingMessage} req - Incoming request.
+   * @param {import('node:http').ServerResponse} res - Response to finish.
+   * @param {string} pathname - Path without query string.
+   * @param {string} rawUrl - Original `req.url`.
+   * @returns {Promise<void>} Fulfilment after the handler ran.
+   */
+  const forwardCtx = async (req, res, pathname, rawUrl) => {
+    let handler;
+    try {
+      handler = await loadCtxHandler();
+    } catch (error) {
+      return send(res, 503, {
+        ok: false,
+        errorKind: 'unavailable',
+        error: `ctx-panel 未加载，压缩动作现在不可用（41034 已并入 41033 的 /ctx/*）：${String(error?.message || error)}`,
+      });
+    }
+    const rest = pathname.slice(CTX_PREFIX.length) || '/';
+    const query = rawUrl.slice(pathname.length);
+    req.url = `${rest.startsWith('/') ? rest : `/${rest}`}${query}`;
+    try {
+      await handler(req, res);
+    } catch (error) {
+      try {
+        if (!res.headersSent) {
+          send(res, 500, { ok: false, error: `ctx-panel 处理失败：${String(error?.message || error)}` });
+        } else {
+          res.end();
+        }
+      } catch { /* 连接已断，没得回 */ }
+    }
+  };
+
   const server = createServer(async (req, res) => {
     try {
       if (req.method === 'OPTIONS') {
@@ -1397,8 +1536,13 @@ limit ${size + 1} offset ${skip};`;
         return res.end();
       }
       const url = (req.url || '/').split('?')[0];
+      // ctx-panel 已并入 41033：/ctx/* 全部原样转给它（现在只有 POST /ctx/compact）。
+      if (url === CTX_PREFIX || url.startsWith(`${CTX_PREFIX}/`)) {
+        return await forwardCtx(req, res, url, req.url || '/');
+      }
       if (req.method === 'GET' && url === '/status') return send(res, 200, await status());
       if (req.method === 'GET' && url === '/workbench') return send(res, 200, await workbench());
+      if (req.method === 'GET' && url === '/pyramid') return send(res, 200, await pyramid());
       if (req.method === 'GET' && url === '/sessions') return send(res, 200, { rows: recentSessions(60) });
       if (req.method === 'GET' && url === '/backup') return send(res, 200, backupStatus());
       if (req.method === 'POST' && url === '/backup') return send(res, 200, await runBackup());
@@ -1460,11 +1604,16 @@ limit ${size + 1} offset ${skip};`;
         const body = await readBody(req);
         return send(res, 200, await runSetup(body && body.confirm === true));
       }
-      if (req.method === 'POST' && url === '/start') {
-        stoppedByUser = false;
-        return send(res, 200, await start());
+      // 起停接口已下线（2026-11-26）。返回 410 而不是 404：老 UI 缓存里还有按钮时，
+      // 点下去要看到「为什么不能点」，而不是一个语焉不详的 404。
+      if ((req.method === 'POST') && (url === '/start' || url === '/stop')) {
+        return send(res, 410, {
+          ok: false,
+          gone: true,
+          error: '插件不再拉起/停止服务：python 与 pg16 已由 docker compose 托管。用 docker compose up -d / down（docker/ 目录）。',
+          lifecycle: lifecycleNote,
+        });
       }
-      if (req.method === 'POST' && url === '/stop') return send(res, 200, await stop());
       if (req.method === 'GET' && url === '/settings') return send(res, 200, settingsPayload());
       if (req.method === 'POST' && url === '/settings') {
         const body = await readBody(req);
@@ -1535,15 +1684,16 @@ limit ${size + 1} offset ${skip};`;
   });
   server.listen(cfg.port, cfg.host, () => {
     console.log(`[mem-float] 控制接口就绪 http://${cfg.host}:${cfg.port}`);
+    // 单独一行，排查时一眼看到压缩口挂在哪（41034 已经不再监听）。
+    console.log(`[mem-float] ctx-panel 已并入 ${cfg.port}（/ctx/*）`);
   });
 
   ctx.effect(() => () => {
     try { server.close(); } catch { /* 已关闭 */ }
   }, 'mem-float: control server');
 
-  // 装载后 8 秒自动拉一次服务：目录在、服务没跑、用户没手动停 → 起。
-  // 只做启动，不 clone、不 pip install；失败只打日志。
-  setTimeout(() => { void maybeAutoStart(); }, 8 * 1000).unref?.();
+  // 2026-11-26：删掉「装载后 8 秒自动拉起」。服务由 docker compose 托管，
+  // 这里再起一个 python 就会和容器抢 41012。需要拉起时用 `docker compose up -d`。
 
   // 定时备份：每 10 分钟看一次到点没有。备份间隔为 0 时什么都不做。
   const backupTimer = setInterval(() => { void maybeScheduledBackup(); }, 10 * 60 * 1000);
@@ -1556,3 +1706,4 @@ limit ${size + 1} offset ${skip};`;
   ctx.effect(() => () => clearInterval(collectTimer), 'mem-float: collect timer');
   setTimeout(() => { void maybeScheduledCollect(); }, 60 * 1000).unref?.();
 }
+

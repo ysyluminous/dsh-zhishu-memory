@@ -5,7 +5,29 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const { useCallback, useEffect, useState } = React;
 
-    const ENDPOINT = 'http://127.0.0.1:41033';
+    // 手机/局域网/域名访问时 127.0.0.1 指的是「打开页面的那台设备」，不是 DSH 主机。
+    // 所以服务地址跟随页面主机名；同源反代可用 window.__ZHISHU_MEM_BASE__ 覆盖。
+    //
+    // 2026-11-25 修正：桌面版页面的 origin 是自定义协议 `dsh-app://app/`（不是 http），
+    // 这种页面没有同源反代，hostname 又是 `app` —— 只按 hostname 判断会把地址拼成
+    // `dsh-app://app/zhishu-mem/status`，fetch 必然失败，面板永远显示「控制器离线」。
+    // 所以：非 http(s) 协议一律走 127.0.0.1 直连（服务端 CORS 已放 *）。
+    const IS_HTTP = /^https?:$/.test(location.protocol || '');
+    const LOOPBACK = !IS_HTTP || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+    // 公网/反代访问：三个服务都走同源前缀（雷池 43444 站点已配），不暴露端口。
+    // 41034 已并入 41033（一个插件一个端口），这里留着只为「老口回退」，不再有服务监听它。
+    const PATH_MAP = { 41012: '/zhishu-svc', 41033: '/zhishu-mem', 41034: '/zhishu-ctx' };
+    const svcUrl = (port, path = '') => (LOOPBACK
+      ? `http://127.0.0.1:${port}${path}`
+      : `${location.origin}${PATH_MAP[port] || ''}${path}`);
+    const ENDPOINT = svcUrl(41033);
+
+    // 新前端（memory panel，docker compose 里的 zhishu-mem-panel）在 41013。
+    // DSH 面板里用 iframe 嵌它，hash 指定页签（#overview / #compat / #mcp…），
+    // embed=1 让页面隐藏自己的顶栏，避免和宿主的头部重复。
+    // 41013 只监听回环，所以这一条在非 loopback 环境下没有等价路径。
+    const PANEL_PORT = 41013;
+    const panelUrl = (hash) => svcUrl(PANEL_PORT, `/?embed=1#${hash || 'overview'}`);
 
     /** Sidebar panel id; shared by `sidebar.panellist` and the `main` page key. */
     const PANEL_ID = 'zhishu-memory';
@@ -24,7 +46,7 @@ window.__ModuleLoader__.load({
         checking: '检测中',
         offline: '控制器离线',
         title: '智枢记忆套件',
-        subtitle: '记忆服务（Python · zhishu-memory）',
+        subtitle: '记忆服务（Python · dsh-zhishu-memory）',
         pageSubtitle: '用户记忆库的入口：概览、配置、会话检索、实体、汇集与备份。',
         openPage: '打开工作台',
         panelLabel: '智枢记忆',
@@ -33,14 +55,11 @@ window.__ModuleLoader__.load({
         latency: '响应',
         pid: '进程',
         db: '数据库',
-        start: '启动服务',
-        stop: '停止服务',
+        lifecycle: '起停方式',
         refresh: '刷新',
         close: '关闭',
-        starting: '正在启动…',
-        stopping: '正在停止…',
         log: '最近日志',
-        hint: '连接成功表示 41012 的 /health 正常返回。启动会用 memory-mcp 的 launcher 把 python 跑成独立后台进程。',
+        hint: '连接成功表示 41012 的 /health 正常返回。服务起停已交给 docker compose（docker/ 目录），插件不再拉起 python 进程。',
         serviceSection: '服务',
         workbenchSection: '工作台',
         paramsSection: '参数 · 拖动即改，不用重启',
@@ -58,6 +77,20 @@ window.__ModuleLoader__.load({
         reprobe: '重新探活',
         probing: '探测中…',
         probeFailed: '探活失败',
+        // 逐项探活：面板上要能点名「到底哪个挂了」，不能只报一句「探活失败」。
+        targetsTitle: '四路探活',
+        targetsName: '名称',
+        targetsPort: '端口',
+        targetsDetail: '详情 / 错误',
+        targetsAllUp: '四路全通',
+        targetsDownSuffix: ' 路不通',
+        errorKinds: {
+          refused: '端口没监听（进程没起）',
+          timeout: '超时（进程卡住）',
+          http: '返回了错误状态',
+          empty: '连上了但没返回内容（多半是服务坏了）',
+          exception: '异常',
+        },
         reachable: '通',
         unreachable: '不通',
         memoryCard: '记忆服务',
@@ -71,6 +104,41 @@ window.__ModuleLoader__.load({
         noneYet: '还没有记录',
         pgProbeHint: '这里是 TCP 探活：只证明端口在听，不代表认证或查询正常。',
         tabOverview: '概览',
+        pyramidTitle: '记忆金字塔',
+        pyramidHint: '越往上越少、越可执行；gate 先查规则与结构化记忆，找不到才下钻会话。',
+        pyramidFlow: '抽取方向：消息 → 会话 → 文档 → 决策 → 规则；检索方向相反，从规则往下钻。',
+        pyramidRules: '规则 · 红线',
+        pyramidDecisions: '决策 · 事实',
+        pyramidDocs: '文档 · 记忆',
+        pyramidConvs: '历史会话',
+        pyramidMessages: '消息',
+        pyramidEmpty: '还没有可统计的数据',
+        pyramidOffline: '记忆服务未连接或控制台不可用，金字塔暂不可用',
+        pyramidTotal: '总计',
+        pipelineTitle: '数据流水线',
+        pipelineHint: '从各 AI 工具的会话与文档，到 MCP 网关、整理筛选、沉淀，再回到检索与回写。',
+        pipelineSources: 'AI 工具',
+        pipelineBus: 'MCP · streamable HTTP',
+        pipelineAccess: '跨 AI 接入',
+        pipelineGovern: '治理与评测',
+        pipelineEndpoint: '同一端点 /mcp，按 x-api-key 分用户',
+        pipelineRuleStore: 'rules.jsonl · 规则/红线',
+        pipelineGateLog: 'gate_log · 注入审计',
+        pipelineMcpAudit: 'mcp-audit · 工具调用',
+        pipelineReview: 'review · AI 自审',
+        pipelineFeedback: 'feedback · 质量评分',
+        pipeCollect: '汇集',
+        pipeCollectDetail: 'DSH / WorkBuddy / Claude Code / Codex / Cursor → 增量读取会话与 MEMORY.md，event_id 去重',
+        pipeMcp: 'MCP 网关',
+        pipeMcpDetail: 'gate / search / conv_search / remember / rule_set；x-api-key 分用户，跨 AI 同一份记忆',
+        pipeCurate: '整理 · 筛选 · 标记',
+        pipeCurateDetail: 'kind / topics / project / pending；AI 自审 review，冲突检测，规则层提权',
+        pipeSettle: '沉淀',
+        pipeSettleDetail: 'docs · decisions · postmortem · rules · redlines；规则/红线进 rules.jsonl，gate 无条件注入',
+        pipeUse: '检索 · 回写',
+        pipeUseDetail: 'gate 结构化优先，不足才下钻会话；回答后 remember / feedback / rule_set 回写',
+        pipeLoop: '反馈回路',
+        pipeLoopDetail: 'gate_log · mcp-audit · feedback → 评测、审计、提权；remember / rule_set 回写到网关与规则层',
         tabConfig: '配置',
         tabSessions: '会话',
         tabBackup: '备份',
@@ -114,7 +182,11 @@ window.__ModuleLoader__.load({
         convTruncated: '（消息过长，只显示前 4000 字）',
         convRoles: { user: '我', assistant: 'AI', tool: '工具', system: '系统' },
         tabMcp: 'MCP 服务',
-        mcpHint: '这里看的是 MCP 服务本体（41012）：状态、给别人用的 Key、以及别人调 MCP 的日志。启动/停止在「概览」；换端口后这里自动跟着走。',
+        tabActions: '动作',
+        tabCompat: '兼容 AI',
+        compatHint: '把「先调 gate、按规则→事项→文档做事」写进各 AI 工具每次会话必读的本地指令文件；只扫描不自动写，点追加才落盘（写前备份）。',
+        compatOpen: '打开控制台',
+        mcpHint: '这里看的是 MCP 服务本体（41012）：状态、给别人用的 Key、以及别人调 MCP 的日志。起停由 docker compose 管（docker/ 目录）；换端口后这里自动跟着走。',
         mcpConsole: '打开控制台',
         mcpReload: '刷新',
         mcpUrl: 'MCP 地址',
@@ -136,7 +208,7 @@ window.__ModuleLoader__.load({
         mcpNoClients: '24h 内没有客户端连上来。',
         mcpNoCalls: '还没有调用记录。',
         mcpBusy: '正在处理…',
-        mcpLegacyHint: '当前连的服务没有本地面板接口（/keys 或 /console/api/mcp 不可用）——这通常是旧的 memory-mcp。切到 zhishu-memory 之后，这里就能管 Key 和看审计。',
+        mcpLegacyHint: '当前连的服务没有本地面板接口（/keys 或 /console/api/mcp 不可用）——这通常是旧的 memory-mcp。切到 dsh-zhishu-memory 之后，这里就能管 Key 和看审计。',
         backupNow: '立即备份',
         backupLast: '上次备份',
         backupDir: '目录',
@@ -267,6 +339,22 @@ window.__ModuleLoader__.load({
             label: '实例身份',
             hint: 'prod = 线上库；local-dev = 本机库。会显示在 /health 与控制台，用来区分两个实例。',
           },
+          logEnabled: {
+            label: '服务日志',
+            hint: '服务是用 stdio 忽略的方式拉起的，不开这个就一个字都不会落盘。日志在 ~/.dsh/zhishu-memory/logs。',
+          },
+          logLevel: {
+            label: '日志级别',
+            hint: 'error / warn / info / debug。平时留 warn；排查时调到 info 或 debug 再重启，查完调回去。',
+          },
+          logKeepDays: {
+            label: '日志保留天数',
+            hint: '超过 N 天的日志文件自动删除（启动时 + 每小时各清一次）。',
+          },
+          logMaxMB: {
+            label: '单文件上限（MB）',
+            hint: '单个日志超过这个大小自动轮转，最多保留 3 个分片。',
+          },
           backupEveryHours: {
             label: '定时备份间隔',
             hint: '0 = 只手动备份；24 = 每天一次。改动下一轮生效。',
@@ -284,7 +372,7 @@ window.__ModuleLoader__.load({
         checking: 'Checking',
         offline: 'Controller offline',
         title: 'Zhishu memory suite',
-        subtitle: 'Memory service (Python · zhishu-memory)',
+        subtitle: 'Memory service (Python · dsh-zhishu-memory)',
         pageSubtitle: 'Entry point for the owner memory store: overview, config, conversation search, entities, collect and backups.',
         openPage: 'Open workbench',
         panelLabel: 'Zhishu memory',
@@ -293,14 +381,11 @@ window.__ModuleLoader__.load({
         latency: 'Latency',
         pid: 'PID',
         db: 'Database',
-        start: 'Start service',
-        stop: 'Stop service',
+        lifecycle: 'Lifecycle',
         refresh: 'Refresh',
         close: 'Close',
-        starting: 'Starting…',
-        stopping: 'Stopping…',
         log: 'Recent log',
-        hint: 'Connected means /health on 41012 answers. Start runs the memory-mcp launcher as a detached background process.',
+        hint: 'Connected means /health on 41012 answers. Lifecycle is owned by docker compose (docker/); the plugin no longer spawns python.',
         serviceSection: 'Service',
         workbenchSection: 'Workbench',
         paramsSection: 'Parameters · takes effect next turn',
@@ -318,6 +403,19 @@ window.__ModuleLoader__.load({
         reprobe: 'Probe again',
         probing: 'Probing…',
         probeFailed: 'Probe failed',
+        targetsTitle: 'Per-target probes',
+        targetsName: 'Name',
+        targetsPort: 'Port',
+        targetsDetail: 'Detail / error',
+        targetsAllUp: 'All four up',
+        targetsDownSuffix: ' down',
+        errorKinds: {
+          refused: 'Port not listening (process not started)',
+          timeout: 'Timed out (process stuck)',
+          http: 'Returned an error status',
+          empty: 'Connected but returned nothing (service is broken)',
+          exception: 'Exception',
+        },
         reachable: 'up',
         unreachable: 'down',
         memoryCard: 'Memory service',
@@ -331,6 +429,41 @@ window.__ModuleLoader__.load({
         noneYet: 'No record yet',
         pgProbeHint: 'TCP probe only: the port answers; it does not prove authentication or queries.',
         tabOverview: 'Overview',
+        pyramidTitle: 'Memory pyramid',
+        pyramidHint: 'Fewer and more actionable at the top; gate checks rules and structured memory first, then drops to conversations.',
+        pyramidFlow: 'Extraction: messages → conversations → documents → decisions → rules. Retrieval drills the other way.',
+        pyramidRules: 'Rules',
+        pyramidDecisions: 'Decisions',
+        pyramidDocs: 'Documents',
+        pyramidConvs: 'Conversations',
+        pyramidMessages: 'Messages',
+        pyramidEmpty: 'Nothing to count yet',
+        pyramidOffline: 'Memory service is offline or the console is unavailable; the pyramid is unavailable',
+        pyramidTotal: 'Total',
+        pipelineTitle: 'Data pipeline',
+        pipelineHint: 'From each AI tool’s sessions and documents, through the MCP gateway, curation and storage, then back to retrieval and write-back.',
+        pipelineSources: 'AI tools',
+        pipelineBus: 'MCP · streamable HTTP',
+        pipelineAccess: 'Cross-AI access',
+        pipelineGovern: 'Governance & eval',
+        pipelineEndpoint: 'one /mcp endpoint, users split by x-api-key',
+        pipelineRuleStore: 'rules.jsonl · rules/redlines',
+        pipelineGateLog: 'gate_log · injection audit',
+        pipelineMcpAudit: 'mcp-audit · tool calls',
+        pipelineReview: 'review · AI self-review',
+        pipelineFeedback: 'feedback · quality scores',
+        pipeCollect: 'Collect',
+        pipeCollectDetail: 'DSH / WorkBuddy / Claude Code / Codex / Cursor → incremental sessions and MEMORY.md, deduped by event_id',
+        pipeMcp: 'MCP gateway',
+        pipeMcpDetail: 'gate / search / conv_search / remember / rule_set; x-api-key isolates users, all AIs share one memory',
+        pipeCurate: 'Curation · filter · mark',
+        pipeCurateDetail: 'kind / topics / project / pending; AI review, conflict checks, rule promotion',
+        pipeSettle: 'Settle',
+        pipeSettleDetail: 'docs · decisions · postmortem · rules · redlines; rules/redlines live in rules.jsonl and gate injects them',
+        pipeUse: 'Retrieve · write back',
+        pipeUseDetail: 'gate checks structured memory first, then conversations; after answering, remember / feedback / rule_set',
+        pipeLoop: 'Feedback loop',
+        pipeLoopDetail: 'gate_log · mcp-audit · feedback → evaluation, audit, promotion; remember / rule_set write back to the gateway and rules layer',
         tabConfig: 'Config',
         tabSessions: 'Sessions',
         tabBackup: 'Backup',
@@ -374,7 +507,11 @@ window.__ModuleLoader__.load({
         convTruncated: '(message too long, first 4000 chars)',
         convRoles: { user: 'me', assistant: 'AI', tool: 'tool', system: 'system' },
         tabMcp: 'MCP service',
-        mcpHint: 'The MCP service itself (41012): status, keys for other tools, and the log of their calls. Start/stop lives in Overview; this page follows the configured port.',
+        tabActions: 'Actions',
+        tabCompat: 'Compat AI',
+        compatHint: 'Writes the "call gate first, then rules → items → docs" order into each AI tool\'s always-read local instruction file. Scan only; nothing is written until you click, and every write is backed up.',
+        compatOpen: 'Open console',
+        mcpHint: 'The MCP service itself (41012): status, keys for other tools, and the log of their calls. Lifecycle is owned by docker compose (docker/); this page follows the configured port.',
         mcpConsole: 'Open console',
         mcpReload: 'Refresh',
         mcpUrl: 'MCP URL',
@@ -396,7 +533,7 @@ window.__ModuleLoader__.load({
         mcpNoClients: 'No client connected in the last 24h.',
         mcpNoCalls: 'No calls yet.',
         mcpBusy: 'Working…',
-        mcpLegacyHint: 'The connected service has no local panel API (/keys or /console/api/mcp unavailable) — usually the old memory-mcp. Keys and audit light up after switching to zhishu-memory.',
+        mcpLegacyHint: 'The connected service has no local panel API (/keys or /console/api/mcp unavailable) — usually the old memory-mcp. Keys and audit light up after switching to dsh-zhishu-memory.',
         backupNow: 'Back up now',
         backupLast: 'Last backup',
         backupDir: 'Directory',
@@ -526,6 +663,22 @@ window.__ModuleLoader__.load({
           memEnv: {
             label: 'Instance identity',
             hint: 'prod = production DB; local-dev = local DB. Shown in /health and the console to tell two instances apart.',
+          },
+          logEnabled: {
+            label: 'Service log',
+            hint: 'The service is launched with stdout ignored, so nothing reaches a file unless this is on. Logs land in ~/.dsh/zhishu-memory/logs.',
+          },
+          logLevel: {
+            label: 'Log level',
+            hint: 'error / warn / info / debug. Keep warn normally; switch to info+debug and restart while investigating, then turn it back down.',
+          },
+          logKeepDays: {
+            label: 'Keep log days',
+            hint: 'Log files older than N days are deleted automatically (on start and hourly).',
+          },
+          logMaxMB: {
+            label: 'Log size cap (MB)',
+            hint: 'A single file rotates past this size, keeping up to 3 shards.',
           },
           backupEveryHours: {
             label: 'Backup interval',
@@ -657,12 +810,12 @@ window.__ModuleLoader__.load({
     function WorkbenchBody({ locale, mode = 'modal', initialTab = null, onClose = null, onOpenPage = null, onFirstInstall = null }) {
       const t = T[locale] || T.zh;
       const [status, setStatus] = useState(null);
-      const [busy, setBusy] = useState('');
       const [notice, setNotice] = useState('');
       const [settings, setSettings] = useState(null);
       const [draft, setDraft] = useState({});
       const [saving, setSaving] = useState('');
       const [bench, setBench] = useState(null);
+      const [pyramid, setPyramid] = useState(null);
       const [probing, setProbing] = useState(false);
       const [tab, setTabState] = useState(
         // MCP 页只在整页里存在；模态框从「上次停的页签」恢复时不要把 mcp 带进来。
@@ -757,6 +910,23 @@ window.__ModuleLoader__.load({
         const timer = setInterval(probeBench, 10000);
         return () => clearInterval(timer);
       }, [probeBench]);
+
+      /** Memory pyramid counts; static shape, live numbers. */
+      const loadPyramid = useCallback(async () => {
+        try {
+          const res = await fetch(`${ENDPOINT}/pyramid`, { cache: 'no-store' });
+          const body = await res.json();
+          setPyramid(body && typeof body === 'object' ? body : { ok: false });
+        } catch (error) {
+          setPyramid({ ok: false, error: String(error?.message || error) });
+        }
+      }, []);
+
+      useEffect(() => {
+        loadPyramid();
+        const timer = setInterval(loadPyramid, 15000);
+        return () => clearInterval(timer);
+      }, [loadPyramid]);
 
       // 首次安装：配置没写完就把模态框弹出来（setupDone=false 时生效）。
       const autoOpened = React.useRef(false);
@@ -1095,24 +1265,8 @@ window.__ModuleLoader__.load({
         else if (tab === 'mcp') loadMcp();
       }, [tab, loadSessions, loadBackup, loadSettings, loadPlan, loadEntities, loadCollect, loadMcp]);
 
-      const act = useCallback(async (action) => {
-        setBusy(action);
-        setNotice(action === 'start' ? t.starting : t.stopping);
-        try {
-          const res = await fetch(`${ENDPOINT}/${action}`, { method: 'POST' });
-          const body = await res.json();
-          setNotice(body.ok
-            ? (action === 'start'
-              ? (body.already ? '本来就通着，无需启动' : `已启动，pid ${body.pid ?? '-'}`)
-              : `已停止${body.stoppedPid ? `（pid ${body.stoppedPid}）` : ''}`)
-            : `失败：${body.error || '未知原因'}`);
-          await refresh();
-        } catch (error) {
-          setNotice(`失败：${String(error?.message || error)}`);
-        } finally {
-          setBusy('');
-        }
-      }, [refresh, t]);
+      // 2026-11-26：起停按钮下线，服务生命周期交给 docker compose。
+      // 这里不再保留 act()，避免有人从控制台里再调一次 /start。
 
       const save = useCallback(async () => {
         setSaving('save');
@@ -1277,6 +1431,63 @@ window.__ModuleLoader__.load({
           ok === true ? t.reachable : ok === false ? t.unreachable : t.checking)),
       lines.filter(Boolean));
 
+      // ---- 逐项探活（B 项）：说清楚「到底哪个挂了」 ----
+      // 数据来自 /status 的 targets[]（四路并行、每项自带超时）。这里只做三件事：
+      // 取端口、把 errorKind 翻成人话、拼出「名称 端口：原因」这句点名。
+      const targets = status && Array.isArray(status.targets) ? status.targets : [];
+      /** IPv4/host:port 或 URL 里取端口，取不到返回空串。 */
+      const portOf = (item) => {
+        const raw = String((item && item.url) || '');
+        const hit = raw.match(/:(\d{2,5})(?:[/?#]|$)/);
+        return hit ? hit[1] : '';
+      };
+      const kindText = (item) => (t.errorKinds && t.errorKinds[item && item.errorKind]) || (item && item.errorKind) || '';
+      const targetState = (item) => (item && item.ok === true ? 'up' : item && item.ok === false ? 'down' : 'unknown');
+      const failedTargets = targets.filter((item) => item && item.ok === false);
+      /** 点名串：`记忆服务 41012：端口没监听（进程没起）`，多条用分号连。 */
+      const namedFailure = failedTargets
+        .map((item) => {
+          const port = portOf(item);
+          return `${item.label || item.key}${port ? ` ${port}` : ''}：${kindText(item) || '不通'}`;
+        })
+        .join('；');
+      const cellStyle = { padding: '3px 6px', borderBottom: '1px solid rgba(127,127,127,.12)', verticalAlign: 'top' };
+
+      const targetsSection = targets.length
+        ? h('div', { style: { marginTop: 12 } },
+          h('div', {
+            style: { ...divider, paddingTop: 10, display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 10 },
+          },
+          h('strong', { style: { fontSize: 13 } }, t.targetsTitle),
+          h('span', { style: { fontSize: 11, opacity: .55 } },
+            failedTargets.length ? `${failedTargets.length}${t.targetsDownSuffix}` : t.targetsAllUp)),
+          namedFailure
+            ? h('div', { style: { marginTop: 6, fontSize: 12, lineHeight: '18px', color: '#f85149' } }, namedFailure)
+            : null,
+          h('table', { style: { width: '100%', marginTop: 8, borderCollapse: 'collapse', fontSize: 11.5 } },
+            h('thead', null, h('tr', null,
+              [t.targetsName, t.targetsPort, t.status, t.latency, t.targetsDetail]
+                .map((text, index) => h('th', {
+                  key: `th-${index}`,
+                  style: {
+                    ...cellStyle, textAlign: 'left', fontWeight: 600, opacity: .5,
+                    borderBottom: '1px solid rgba(127,127,127,.20)',
+                  },
+                }, text)))),
+            h('tbody', null, targets.map((item) => h('tr', { key: item.key || item.label || portOf(item) },
+              h('td', { style: cellStyle }, item.label || item.key || '—'),
+              h('td', { style: { ...cellStyle, fontVariantNumeric: 'tabular-nums' } }, portOf(item) || '—'),
+              h('td', { style: cellStyle },
+                h('span', { style: dot(targetState(item)) }),
+                item.ok === true ? t.reachable : item.ok === false ? t.unreachable : t.checking),
+              h('td', { style: { ...cellStyle, fontVariantNumeric: 'tabular-nums' } },
+                item.latencyMs == null ? '—' : `${item.latencyMs} ms`),
+              h('td', { style: { ...cellStyle, opacity: item.ok === true ? .6 : .9, wordBreak: 'break-all' } },
+                item.ok === true
+                  ? (item.detail || '—')
+                  : `${kindText(item)}${item.error ? ` · ${item.error}` : ''}`))))))
+        : null;
+
       const benchSection = h('div', { style: { marginTop: 14 } },
         h('div', {
           style: { ...divider, paddingTop: 12, display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 10 },
@@ -1285,7 +1496,9 @@ window.__ModuleLoader__.load({
         h('span', { style: { fontSize: 11, opacity: .55 } }, probing ? t.probing : clock(bench && bench.checkedAt))),
 
         bench && bench.error
-          ? h('div', { style: { marginTop: 8, fontSize: 12, opacity: .8 } }, `${t.probeFailed}：${bench.error}`)
+          ? h('div', { style: { marginTop: 8, fontSize: 12, opacity: .8 } },
+            // 点名失败的那一路，而不是只说一句「探活失败」。
+            `${t.probeFailed}：${namedFailure || bench.error}`)
           : null,
 
         bench && bench.memory
@@ -1381,23 +1594,241 @@ window.__ModuleLoader__.load({
       tabButton('collect', t.tabCollect),
       tabButton('backup', t.tabBackup),
       // MCP 服务是「页面级」功能：只在整页工作台出现，不挤进模态框。
-      wide ? tabButton('mcp', t.tabMcp) : null);
+      wide ? tabButton('mcp', t.tabMcp) : null,
+      // 兼容 AI：跨工具常驻指令检测/追加（新前端 panel 的 #compat 页提供页面）。
+      wide ? tabButton('compat', t.tabCompat) : null,
+      // 动作面板：自动动作的时机 / 开关 / 审计（内容见 /actions/ui）。
+      tabButton('actions', t.tabActions));
 
       const overviewBody = h('div', null,
+        (() => {
+          const labels = {
+            rules: t.pyramidRules,
+            decisions: t.pyramidDecisions,
+            docs: t.pyramidDocs,
+            conversations: t.pyramidConvs,
+            messages: t.pyramidMessages,
+          };
+          const card = (...children) => h('div', {
+            style: {
+              marginBottom: 14, padding: '13px 14px 12px', borderRadius: 12,
+              border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.18))',
+              background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,.06))',
+            },
+          }, ...children);
+          if (!pyramid) return card(h('div', { style: { fontSize: 12, opacity: .6 } }, t.checking));
+          if (pyramid.ok === false) {
+            return card(
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                h('strong', { style: { fontSize: 13 } }, t.pyramidTitle),
+                h('span', { style: { fontSize: 11, opacity: .55 } }, t.pyramidOffline)),
+              h('button', {
+                type: 'button', onClick: loadPyramid,
+                style: { ...btn(false), marginTop: 8, padding: '4px 10px', fontSize: 11 },
+              }, t.refresh),
+            );
+          }
+          const rawLayers = Array.isArray(pyramid.layers) ? pyramid.layers : [];
+          const byId = Object.fromEntries(rawLayers.map((layer) => [layer.id, layer]));
+          const layers = ['rules', 'decisions', 'docs', 'conversations', 'messages']
+            .map((id) => ({ id, count: Number(byId[id]?.count) || 0 }));
+          if (pyramid.empty || layers.every((layer) => !layer.count)) {
+            return card(
+              h('strong', { style: { fontSize: 13 } }, t.pyramidTitle),
+              h('div', { style: { marginTop: 6, fontSize: 12, opacity: .6 } }, t.pyramidEmpty),
+            );
+          }
+          const total = layers.reduce((sum, layer) => sum + (Number(layer.count) || 0), 0);
+          const compact = (value) => value >= 1e6
+            ? `${(value / 1e6).toFixed(1)}m`
+            : value >= 1e3
+              ? `${(value / 1e3).toFixed(1)}k`
+              : String(value);
+          const accent = 'var(--dsw-alias-accent-default, #2563eb)';
+          const bounds = [8, 58, 106, 154, 202, 248];
+          const topHalf = 50;
+          const bottomHalf = 176;
+          const widthAt = (y) => topHalf + (bottomHalf - topHalf) * ((y - 8) / 240);
+          const nodes = layers.map((layer, index) => {
+            const label = labels[layer.id] || layer.id;
+            const count = Number(layer.count) || 0;
+            const y0 = bounds[index];
+            const y1 = bounds[index + 1];
+            const mid = (y0 + y1) / 2;
+            return h('g', { key: layer.id },
+              index === 0
+                ? h('line', {
+                  x1: 130, y1: 8, x2: 230, y2: 8,
+                  stroke: accent, strokeOpacity: .9, strokeWidth: 2, strokeLinecap: 'round',
+                })
+                : null,
+              h('line', {
+                x1: 180 - widthAt(y1), y1, x2: 180 + widthAt(y1), y2: y1,
+                stroke: accent, strokeOpacity: .28, strokeWidth: 1,
+              }),
+              h('text', {
+                x: 180, y: mid - 2, textAnchor: 'middle',
+                fill: 'currentColor', fontSize: 10.5, fontWeight: 600, letterSpacing: '.2px',
+              }, label),
+              h('text', {
+                x: 180, y: mid + 12, textAnchor: 'middle',
+                fill: 'currentColor', fontSize: 12, fontWeight: 700,
+                style: { fontVariantNumeric: 'tabular-nums' },
+              }, compact(count)));
+          });
+          return card(
+            h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8 } },
+              h('strong', { style: { fontSize: 13 } }, t.pyramidTitle),
+              h('span', { style: { marginLeft: 'auto', fontSize: 10.5, opacity: .5 } },
+                `${t.pyramidTotal} ${compact(total)}`)),
+            h('div', { style: { marginTop: 5, fontSize: 11, lineHeight: '16px', opacity: .58 } }, t.pyramidHint),
+            h('div', { style: { marginTop: 3, fontSize: 10.5, lineHeight: '15px', opacity: .45 } }, t.pyramidFlow),
+            h('svg', {
+              viewBox: '0 0 360 260', role: 'img',
+              'aria-label': `${t.pyramidTitle}: ${layers.map((layer) => `${labels[layer.id]} ${layer.count}`).join(', ')}`,
+              style: { width: '100%', maxWidth: 520, display: 'block', margin: '8px auto 0' },
+            },
+            h('defs', null,
+              h('linearGradient', { id: 'memPyrFill', x1: 0, y1: 0, x2: 0, y2: 1 },
+                h('stop', { offset: '0%', stopColor: accent, stopOpacity: .78 }),
+                h('stop', { offset: '52%', stopColor: accent, stopOpacity: .34 }),
+                h('stop', { offset: '100%', stopColor: accent, stopOpacity: .08 }))),
+            h('polygon', {
+              points: '130,8 230,8 356,248 4,248',
+              fill: 'url(#memPyrFill)', stroke: accent, strokeOpacity: .38, strokeWidth: 1,
+              strokeLinejoin: 'round',
+            }),
+            nodes));
+        })(),
+        (() => {
+          const chip = (text) => h('span', {
+            style: {
+              fontSize: 10, lineHeight: '15px', padding: '1px 7px', borderRadius: 999,
+              border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.20))',
+              background: 'rgba(127,127,127,.05)', whiteSpace: 'nowrap', opacity: .85,
+            },
+          }, text);
+          const stages = [
+            { n: '01', title: t.pipeCollect, detail: t.pipeCollectDetail, tag: 'ingest' },
+            { n: '02', title: t.pipeMcp, detail: t.pipeMcpDetail, tag: 'mcp' },
+            { n: '03', title: t.pipeCurate, detail: t.pipeCurateDetail, tag: 'review' },
+            { n: '04', title: t.pipeSettle, detail: t.pipeSettleDetail, tag: 'store' },
+            { n: '05', title: t.pipeUse, detail: t.pipeUseDetail, tag: 'gate' },
+          ];
+          const sideCard = (title, lines) => h('div', {
+            style: {
+              padding: '10px 12px', borderRadius: 10,
+              border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.16))',
+              background: 'rgba(127,127,127,.04)',
+            },
+          },
+          h('strong', { style: { fontSize: 11.5 } }, title),
+          h('div', { style: { marginTop: 6 } }, lines));
+          const sideLine = (label, text) => h('div', {
+            style: { display: 'flex', gap: 7, alignItems: 'baseline', marginTop: 5, minWidth: 0 },
+          },
+          h('span', {
+            style: {
+              flex: '0 0 auto', fontSize: 9.5, lineHeight: '15px', padding: '0 4px', borderRadius: 4,
+              background: 'rgba(127,127,127,.09)', opacity: .7,
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+            },
+          }, label),
+          h('span', { style: { fontSize: 10.5, lineHeight: '15px', opacity: .6, minWidth: 0 } }, text));
+          return h('div', {
+            style: {
+              marginBottom: 14, padding: '13px 14px 12px', borderRadius: 12,
+              border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.18))',
+              background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,.06))',
+            },
+          },
+          h('strong', { style: { fontSize: 13 } }, t.pipelineTitle),
+          h('div', { style: { marginTop: 5, fontSize: 11, lineHeight: '16px', opacity: .58 } }, t.pipelineHint),
+          h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 9 } },
+            h('span', { style: { fontSize: 10.5, opacity: .5 } }, t.pipelineSources),
+            ['DSH', 'WorkBuddy', 'Claude Code', 'Codex', 'Cursor'].map((name) => chip(name)),
+            h('span', { style: { fontSize: 11, opacity: .35 } }, '→'),
+            h('span', {
+              style: {
+                fontSize: 10, lineHeight: '15px', padding: '1px 8px', borderRadius: 999,
+                border: '1px solid var(--dsw-alias-accent-default, #2563eb)',
+                color: 'var(--dsw-alias-accent-default, #2563eb)', whiteSpace: 'nowrap',
+              },
+            }, t.pipelineBus)),
+          h('div', {
+            style: {
+              display: 'flex', gap: 20, flexWrap: 'wrap', alignItems: 'flex-start',
+              marginTop: 14, maxWidth: 1120, marginLeft: 'auto', marginRight: 'auto',
+            },
+          },
+          h('div', {
+            style: { flex: '1 1 520px', minWidth: 280, maxWidth: 760, position: 'relative', paddingLeft: 26 },
+          },
+          h('div', {
+            style: {
+              position: 'absolute', left: 7, top: 5, bottom: 10, width: 1,
+              background: 'var(--dsw-alias-border-subtle, rgba(127,127,127,.18))',
+            },
+          }),
+          stages.map((stage, index) => h('div', {
+            key: stage.n,
+            style: { position: 'relative', paddingBottom: index === stages.length - 1 ? 0 : 17 },
+          },
+          h('span', {
+            style: {
+              position: 'absolute', left: -26, top: 0, width: 16, height: 16, borderRadius: '50%',
+              display: 'grid', placeItems: 'center', fontSize: 8, fontWeight: 700,
+              color: 'var(--dsw-alias-accent-default, #2563eb)',
+              border: '1px solid var(--dsw-alias-accent-default, #2563eb)',
+              background: 'var(--dsw-alias-bg-layer-1, #1b1d22)',
+              fontVariantNumeric: 'tabular-nums',
+            },
+          }, stage.n),
+          h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' } },
+            h('strong', { style: { fontSize: 12.5 } }, stage.title),
+            h('span', {
+              style: {
+                fontSize: 9.5, lineHeight: '15px', padding: '0 5px', borderRadius: 4, opacity: .5,
+                background: 'rgba(127,127,127,.09)', whiteSpace: 'nowrap',
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+              },
+            }, stage.tag)),
+          h('div', { style: { marginTop: 2, fontSize: 10.5, lineHeight: '16px', opacity: .6, maxWidth: 620 } },
+            stage.detail)))),
+          h('div', {
+            style: { flex: '0 1 250px', minWidth: 200, display: 'grid', gap: 10 },
+          },
+          sideCard(t.pipelineAccess, [
+            h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
+              ['DSH', 'WorkBuddy', 'Claude', 'Codex', 'Cursor'].map((name) => chip(name))),
+            sideLine('mcp', t.pipelineEndpoint),
+          ]),
+          sideCard(t.pipelineGovern, [
+            sideLine('review', t.pipelineReview),
+            sideLine('rules', t.pipelineRuleStore),
+            sideLine('gate', t.pipelineGateLog),
+            sideLine('audit', t.pipelineMcpAudit),
+            sideLine('feedback', t.pipelineFeedback),
+          ]))),
+          h('div', {
+            style: {
+              display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 14, padding: '9px 11px',
+              borderRadius: 9, border: '1px dashed var(--dsw-alias-border-subtle, rgba(127,127,127,.24))',
+              background: 'rgba(127,127,127,.035)',
+            },
+          },
+          h('span', { style: { fontSize: 14, lineHeight: '16px', opacity: .5 } }, '↺'),
+          h('div', { style: { flex: 1 } },
+            h('strong', { style: { fontSize: 11.5 } }, t.pipeLoop),
+            h('div', { style: { marginTop: 1, fontSize: 10.5, lineHeight: '15px', opacity: .55 } }, t.pipeLoopDetail))));
+        })(),
         row(t.status, label),
         row(t.address, (status && status.serviceUrl) || 'http://127.0.0.1:41012'),
-        row('服务目录', (status && status.serviceDir) || '未找到（配置里填目录或 Git 地址）'),
-        row('Python', (status && status.python) || '未找到'),
-        status && status.hasLauncher ? row('launcher', '有（用它启动）') : row('launcher', '没有 → 直接起 python run.py'),
+        row(t.lifecycle, (status && status.lifecycle) || '由 docker compose 管理（docker/ 目录）'),
         status && status.latencyMs != null ? row(t.latency, `${status.latencyMs} ms`) : null,
-        status && status.pid ? row(t.pid, String(status.pid)) : null,
         status && status.health && status.health.db ? row(t.db, status.health.db) : null,
         h('div', { style: { display: 'flex', gap: 8, marginTop: 14 } },
-          h('button', { type: 'button', disabled: Boolean(busy), onClick: () => act('start'), style: btn(true) },
-            busy === 'start' ? t.starting : t.start),
-          h('button', { type: 'button', disabled: Boolean(busy), onClick: () => act('stop'), style: btn(false) },
-            busy === 'stop' ? t.stopping : t.stop),
-          h('button', { type: 'button', disabled: Boolean(busy), onClick: () => refresh(), style: btn(false) }, t.refresh)),
+          h('button', { type: 'button', onClick: () => refresh(), style: btn(false) }, t.refresh)),
         h('div', { style: { marginTop: 10, fontSize: 11, lineHeight: '17px', opacity: .55 } }, t.hint),
         logText ? h('pre', {
           style: {
@@ -1406,6 +1837,8 @@ window.__ModuleLoader__.load({
             background: 'rgba(127,127,127,.10)', opacity: .85,
           },
         }, logText) : null,
+        // 四路探活小表：名称 / 端口 / 状态点 / 耗时 / 详情或错误原文。
+        targetsSection,
         benchSection);
 
       const setupBody = h('div', { style: { marginTop: 14 } },
@@ -1724,7 +2157,7 @@ window.__ModuleLoader__.load({
       const mcpClients = Array.isArray(mcpAuditData && mcpAuditData.clients) ? mcpAuditData.clients : [];
       const mcpEvents = Array.isArray(mcpAuditData && mcpAuditData.events) ? mcpAuditData.events : [];
       const mcpAuditFile = (mcpAuditData && mcpAuditData.audit && mcpAuditData.audit.path) || '—';
-      const mcpConsoleUrl = String(mcpServer.endpoint || '').replace(/\/mcp\/?$/, '/console');
+      const mcpConsoleUrl = svcUrl(PANEL_PORT, '/#mcp');
       const mcpUp = Boolean(mcpHealth && mcpHealth.ok !== false);
       // 旧服务（memory-mcp）的 /keys 要企业登录态：面板拿不到，就别让人点出 401。
       const mcpKeysReady = Boolean(mcpKeys && mcpKeys.ok);
@@ -1842,12 +2275,41 @@ window.__ModuleLoader__.load({
                   `${event.d != null ? `${event.d} ms` : ''} ${event.ok === false ? '✗' : '✓'}`)))),
               h('div', { style: { marginTop: 8, fontSize: 11, lineHeight: '16px', opacity: .55 } }, t.mcpHint))));
 
+      // 动作面板（2026-11-20）：内容由记忆服务自带的 /actions/ui 渲染，
+      // 这里只嵌 iframe。理由：那一页要「列表 + 开关 + 审计日志」三块交互，
+      // 在 2378 行渲染代码里重造一遍风险高、且改错会白屏；接口和页面都已在
+      // 41012 上验过，嵌 iframe 是零风险的等价做法。
+      const actionsBody = h('div', null,
+        h('iframe', {
+          src: svcUrl(41012, '/actions/ui'),
+          title: 'memory actions',
+          style: {
+            width: '100%', height: '620px', border: 'none',
+            borderRadius: '8px', background: '#0d1117',
+          },
+        }));
+
+      // 兼容 AI：跨工具常驻指令（MEMORY.md/CLAUDE.md/AGENTS.md…）的检测与追加。
+      // 页面由前端 panel 的 /?embed=1#compat 提供，iframe 只负责显示——与「动作」页
+      // 同一个零风险做法：扫描/预览/写盘/备份都在服务端，改错也白屏不到插件。
+      const compatBody = h('div', null,
+        h('iframe', {
+          src: panelUrl('compat'),
+          title: 'compat ai',
+          style: {
+            width: '100%', height: '640px', border: 'none',
+            borderRadius: '8px', background: 'transparent',
+          },
+        }));
+
       const content = tab === 'overview' ? overviewBody
         : tab === 'config' ? configBody
           : tab === 'sessions' ? sessionsBody
             : tab === 'entities' ? entitiesBody
               : tab === 'collect' ? collectBody
-                : tab === 'mcp' ? mcpBody : backupBody;
+                : tab === 'mcp' ? mcpBody
+                  : tab === 'compat' ? compatBody
+                    : tab === 'actions' ? actionsBody : backupBody;
 
       // Page mode mirrors the host's entry pages: a wide, scrollable column with
       // its own title row; the modal keeps the compact dialog shell.
@@ -1985,6 +2447,296 @@ window.__ModuleLoader__.load({
       })));
     }
 
+    // ---- 上下文面板 v3：圆环（composer dock，order 2）+ 点击弹模态（shell.overlay）----
+    // 数字读内置 `contextPressure` 投影（与内置 usage 计量同一源），本地订阅、不轮询 Host；
+    // 压缩动作走 mem-float 的 41033 `/ctx/compact`——41034 已并入本口（一个插件一个端口）。
+    // 41034 只留作回退：旧构建，或回滚期间 ctx-panel 又单独监听时才会用到。
+    const CTX_COMPACT = svcUrl(41033, '/ctx/compact');
+    const CTX_COMPACT_LEGACY = svcUrl(41034, '/compact');
+
+    /**
+     * 打一次压缩动作：先新口 41033 `/ctx/compact`，404 或网络错误再试老口 41034。
+     * 这样旧构建和回滚期间都不会「点一下就报错」。
+     * @param {string} sessionId - 要压缩的会话。
+     * @returns {Promise<{out: any, status: number}>} 解析后的 body 与 HTTP 状态码。
+     */
+    const postCompact = async (sessionId) => {
+      const query = `?session=${encodeURIComponent(sessionId)}`;
+      const once = async (url) => {
+        const res = await fetch(`${url}${query}`, { method: 'POST' });
+        return { status: res.status, out: await res.json().catch(() => ({})) };
+      };
+      try {
+        const first = await once(CTX_COMPACT);
+        if (first.status !== 404) return first;
+      } catch { /* 新口网络错误 → 试老口 */ }
+      return once(CTX_COMPACT_LEGACY);
+    };
+    const CTX_LADDER = [40, 50, 60];
+    const CTX_SAMPLE_WINDOW_MS = 10 * 60 * 1000;
+    /** 与内置 context-occupancy 同一算法：projectedTokens 优先，窗口必须为正。 */
+    function ctxOccupancy(pressure) {
+      const used = pressure && (pressure.projectedTokens ?? pressure.pressureTokens);
+      const win = pressure && pressure.contextWindow;
+      if (!Number.isFinite(used) || !Number.isFinite(win) || win <= 0) return null;
+      return {
+        used,
+        window: win,
+        pct: Math.max(0, Math.min(100, Math.round((used / win) * 100))),
+      };
+    }
+
+    function ctxLadderIndex(pct) {
+      let idx = 0;
+      for (let i = 0; i < CTX_LADDER.length; i += 1) if (pct >= CTX_LADDER[i]) idx = i + 1;
+      return idx;
+    }
+
+    /** 用 10 分钟窗口内的本地采样估斜率（%/分钟）；样本不足时只报下一个阈值。 */
+    function ctxPredict(samples, pct) {
+      const next = CTX_LADDER.find((v) => v > pct);
+      if (!Number.isFinite(next)) return { next: null, turns: 0, slope: 0 };
+      if (samples.length < 2) return { next, turns: null, slope: 0 };
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      const minutes = Math.max(1, (last.t - first.t) / 60000);
+      const slope = (last.pct - first.pct) / minutes;
+      if (!(slope > 0.01)) return { next, turns: null, slope };
+      return { next, turns: Math.max(1, Math.ceil((next - pct) / slope)), slope };
+    }
+
+    // 模块级单例：圆环把投影写进来，模态从这里读；不再请求 Host 的 /ctx。
+    const ctxStore = {
+      sessionId: null, data: null, open: false, busy: false, notice: '',
+      samples: [], compactions: [], listeners: new Set(),
+      sub(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); },
+      emit() { for (const fn of this.listeners) fn(); },
+      set(patch) { Object.assign(this, patch); this.emit(); },
+      publish(sessionId, pressure) {
+        if (sessionId !== this.sessionId) {
+          this.sessionId = sessionId || null;
+          this.samples = [];
+          this.compactions = [];
+        }
+        const occ = ctxOccupancy(pressure);
+        if (!occ) {
+          this.set({
+            data: {
+              available: false,
+              session: this.sessionId,
+              ladder: CTX_LADDER,
+              compactions: this.compactions.slice(-5),
+              reason: this.sessionId ? '等待 contextPressure 投影' : '没有活跃会话',
+            },
+          });
+          return;
+        }
+        this.samples = this.recordSample(occ.pct);
+        this.set({
+          data: {
+            available: true,
+            session: this.sessionId,
+            pct: occ.pct,
+            used: occ.used,
+            window: occ.window,
+            ladder: CTX_LADDER,
+            ladderIdx: ctxLadderIndex(occ.pct),
+            predict: ctxPredict(this.samples, occ.pct),
+            compactions: this.compactions.slice(-5),
+          },
+        });
+      },
+      recordSample(pct) {
+        const now = Date.now();
+        const list = this.samples.filter((s) => now - s.t <= CTX_SAMPLE_WINDOW_MS);
+        const last = list[list.length - 1];
+        if (!last || last.pct !== pct) list.push({ t: now, pct });
+        return list.slice(-60);
+      },
+      async compact() {
+        const sessionId = this.sessionId;
+        if (!sessionId) { this.set({ notice: '没有活跃会话' }); return; }
+        this.set({ busy: true, notice: '压缩中…' });
+        const startedAt = Date.now();
+        try {
+          const { out, status } = await postCompact(sessionId);
+          // 压缩期间切了会话：丢弃旧会话的结果，别把记录串到新会话上。
+          if (this.sessionId !== sessionId) return;
+          if (out.ok) {
+            const row = {
+              t: new Date().toISOString(),
+              session: sessionId,
+              beforePct: out.beforePct ?? null,
+              afterPct: out.afterPct ?? null,
+              ms: out.ms ?? (Date.now() - startedAt),
+            };
+            this.compactions = [...this.compactions, row].slice(-20);
+            this.set({
+              notice: `已压缩 ${row.beforePct ?? '?'}% → ${row.afterPct ?? '?'}%`,
+              data: this.data ? { ...this.data, compactions: this.compactions.slice(-5) } : this.data,
+            });
+          } else {
+            this.set({ notice: `失败：${out.error || status}` });
+          }
+        } catch (error) {
+          this.set({ notice: `请求失败：${String((error && error.message) || error)}` });
+        } finally {
+          this.set({ busy: false });
+        }
+      },
+    };
+
+    function useCtxStore() {
+      const [, force] = React.useState(0);
+      React.useEffect(() => ctxStore.sub(() => force((n) => n + 1)), []);
+      return ctxStore;
+    }
+
+    /** 圆环百分比：数据来自会话级 `useProjection`；悬停摘要，点击开模态。 */
+    function ContextRing(props) {
+      // 正常路径一定有标准 props；拆成两个组件，避免条件调用 Hook 改变 Hook 顺序。
+      if (!props || typeof props.useProjection !== 'function') {
+        return h('button', {
+          type: 'button', title: '上下文投影不可用', 'aria-label': '上下文投影不可用',
+          onClick: () => ctxStore.set({ open: true }),
+          style: {
+            appearance: 'none', display: 'inline-flex', alignItems: 'center', gap: 6,
+            height: 22, padding: '0 8px', borderRadius: 999, cursor: 'pointer',
+            border: '1px solid var(--dsw-alias-border-default, rgba(255,255,255,.12))',
+            background: 'transparent', color: 'inherit', fontSize: 11,
+          },
+        }, h('span', { style: { opacity: .85 } }, '—'));
+      }
+      return h(ContextRingLive, props);
+    }
+
+    function ContextRingLive(props) {
+      const sessionId = props.sessionId;
+      const pressure = props.useProjection('contextPressure');
+      React.useEffect(() => { ctxStore.publish(sessionId, pressure); }, [sessionId, pressure]);
+      const occ = ctxOccupancy(pressure);
+      const pct = occ ? occ.pct : null;
+      const r = 6.5;
+      const c = 2 * Math.PI * r;
+      const on = pct == null ? 0 : (pct / 100) * c;
+      const stroke = pct == null ? '#8b949e' : pct >= 60 ? '#f85149' : pct >= 40 ? '#d29922' : '#3fb950';
+      const title = pct == null
+        ? (sessionId ? '等待 contextPressure 投影…' : '没有活跃会话')
+        : `上下文 ${pct}%（阈 ${CTX_LADDER.join('/')}）· 点击查看详情`;
+      return h('button', {
+        type: 'button', title, 'aria-label': title, onClick: () => ctxStore.set({ open: true }),
+        style: {
+          appearance: 'none', display: 'inline-flex', alignItems: 'center', gap: 6,
+          height: 22, padding: '0 8px', borderRadius: 999, cursor: 'pointer',
+          border: '1px solid var(--dsw-alias-border-default, rgba(255,255,255,.12))',
+          background: 'transparent', color: 'inherit', fontSize: 11,
+        },
+      },
+        h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': true },
+          h('circle', { cx: 8, cy: 8, r, fill: 'none', stroke: 'rgba(255,255,255,.16)', strokeWidth: 2.5 }),
+          h('circle', {
+            cx: 8, cy: 8, r, fill: 'none', stroke, strokeWidth: 2.5, strokeLinecap: 'round',
+            strokeDasharray: `${on} ${c - on}`, transform: 'rotate(-90 8 8)',
+          })),
+        h('span', { style: { opacity: .85 } }, pct == null ? '—' : `${pct}%`)
+      );
+    }
+
+    /**
+     * 详情弹窗：默认「上下文」，可切到「记忆服务 / 兼容 AI」。
+     * 2026-11-25 用户定：右下角胶囊去掉，入口只剩 composer 的上下文环，
+     * 高频功能留在 tab 里，低频的去整页工作台（侧栏「智枢记忆」）。
+     */
+    function ContextModal() {
+      const store = useCtxStore();
+      const [tab, setTab] = React.useState('ctx');
+      // 关掉再打开仍回到「上下文」；不记住上次的 tab，避免误进低频页。
+      React.useEffect(() => { if (!store.open) setTab('ctx'); }, [store.open]);
+      if (!store.open) return null;
+      const d = store.data || {};
+      const ready = Boolean(d.available);
+      const can = ready && !store.busy;
+      const row = (k, v) => h('div', {
+        style: { display: 'flex', justifyContent: 'space-between', gap: 12, padding: '3px 0', fontSize: 12 },
+      }, h('span', { style: { opacity: .6 } }, k), h('span', null, v));
+      const tabBtn = (id, label) => h('button', {
+        type: 'button',
+        onClick: () => setTab(id),
+        style: {
+          appearance: 'none', border: 0, background: 'transparent', cursor: 'pointer',
+          color: 'inherit', padding: '6px 2px 7px', marginRight: 18, fontSize: 13,
+          opacity: tab === id ? 1 : .55,
+          borderBottom: `2px solid ${tab === id ? 'var(--dsw-alias-accent-default, #2563eb)' : 'transparent'}`,
+        },
+      }, label);
+      const frame = (port, path) => h('iframe', {
+        src: svcUrl(port, path),
+        title: 'memory panel',
+        style: { width: '100%', height: 440, border: 'none', borderRadius: 8, background: 'transparent' },
+      });
+
+      const ctxBody = [
+        row('状态', ready ? '本地投影（contextPressure）' : (d.reason || '等待投影')),
+        row('占用', ready ? `${d.pct}%` : '—'),
+        row('Tokens', ready ? `${Math.round(d.used / 1000)}K / ${Math.round(d.window / 1000)}K` : '—'),
+        row('阈值阶梯', ready ? (d.ladder || []).join(' / ') : '—'),
+        row('当前档位', ready ? (['未过档', '轻整理', '结构化压缩', '强制压缩'][d.ladderIdx] || '—') : '—'),
+        row('预测', ready && d.predict && d.predict.next != null
+          ? (d.predict.turns == null ? `下限 ${d.predict.next}%（用量持平）` : `约 ${d.predict.turns} 分钟后到 ${d.predict.next}%`)
+          : '—'),
+        h('div', { style: { marginTop: 8, borderTop: '1px solid rgba(255,255,255,.08)', paddingTop: 8 } },
+          h('div', { style: { fontSize: 12, opacity: .6, marginBottom: 4 } }, '最近压缩'),
+          (d.compactions && d.compactions.length)
+            ? d.compactions.slice(-3).reverse().map((x, i) => h('div', { key: i, style: { fontSize: 12, opacity: .8 } },
+                `${String(x.t || '').slice(11, 19)}  ${x.beforePct ?? '?'}% → ${x.afterPct ?? '?'}%  ${Math.round((x.ms || 0) / 100) / 10}s`))
+            : h('div', { style: { fontSize: 12, opacity: .5 } }, '暂无')),
+        h('div', { style: { display: 'flex', gap: 8, marginTop: 12, alignItems: 'center' } },
+          h('button', {
+            type: 'button', disabled: !can, onClick: () => ctxStore.compact(),
+            title: ready ? 'POST 41033 /ctx/compact → ctx.compaction.compactNow' : (d.reason || ''),
+            style: {
+              appearance: 'none', fontSize: 12, padding: '5px 12px', borderRadius: 8, cursor: can ? 'pointer' : 'not-allowed',
+              opacity: can ? 1 : 0.5, border: 0, background: 'var(--dsw-alias-accent-default, #2563eb)', color: '#fff',
+            },
+          }, store.busy ? '压缩中…' : '立即压缩'),
+          store.notice ? h('span', { style: { fontSize: 12, opacity: .8 } }, store.notice) : null,
+        ),
+      ];
+
+      return h('div', {
+        onClick: () => ctxStore.set({ open: false }),
+        style: {
+          position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,.45)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16,
+        },
+      },
+        h('div', {
+          onClick: (e) => e.stopPropagation(),
+          role: 'dialog', 'aria-modal': 'true', 'aria-label': '上下文与记忆',
+          style: {
+            width: tab === 'ctx' ? 380 : 760, maxWidth: '94vw', maxHeight: '86vh', overflow: 'auto',
+            padding: 16, borderRadius: 12,
+            border: '1px solid var(--dsw-alias-border-default, rgba(255,255,255,.12))',
+            background: 'var(--dsw-alias-bg-elevated, rgba(28,30,34,.98))',
+            color: 'var(--dsw-alias-text-primary, #e6edf3)',
+            boxShadow: '0 16px 40px rgba(0,0,0,.4)',
+          },
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 } },
+            h('strong', { style: { fontSize: 14 } }, tab === 'ctx' ? '上下文' : tab === 'mem' ? '记忆服务' : '兼容 AI'),
+            h('button', {
+              type: 'button', onClick: () => ctxStore.set({ open: false }),
+              style: { appearance: 'none', background: 'transparent', border: 0, color: 'inherit', cursor: 'pointer', fontSize: 16, lineHeight: '16px' },
+            }, '×')),
+          h('div', { style: { display: 'flex', borderBottom: '1px solid rgba(127,127,127,.18)', marginBottom: 10 } },
+            tabBtn('ctx', '上下文'), tabBtn('mem', '记忆服务'), tabBtn('compat', '兼容 AI')),
+          tab === 'ctx' ? ctxBody
+            : tab === 'mem' ? frame(PANEL_PORT, '/?embed=1#overview')
+              : frame(PANEL_PORT, '/?embed=1#compat')
+        )
+      );
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -2013,11 +2765,7 @@ window.__ModuleLoader__.load({
           }
         };
 
-        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name: 'shell.overlay',
-          id: 'mem-float.button',
-          inject: () => ({ locale }),
-        }, (props) => h(Boundary, null, h(MemFloat, { ...props, openWorkspace }))));
+        // 2026-11-25 用户定：右下角胶囊不再显示，功能并入「上下文」弹窗的 tab。
 
         // 左侧面板入口：同一个 id 既做侧栏条目，也做 main 里那一页的 key。
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
@@ -2026,6 +2774,19 @@ window.__ModuleLoader__.load({
           order: 40,
           label: () => text.panelLabel,
         }, (props) => h(Boundary, null, h(WorkbenchGlyph, props))));
+
+        // 上下文 v2：圆环挂在 composer dock（排在 activity/usage 右侧），模态挂在 shell.overlay。
+        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
+          name: 'conversation.composer.dock',
+          id: 'ctx-panel',
+          order: 2,
+        }, (props) => h(Boundary, null, h(ContextRing, props))));
+
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'ctx-panel.modal',
+          order: 90,
+        }, (props) => h(Boundary, null, h(ContextModal, props))));
 
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',

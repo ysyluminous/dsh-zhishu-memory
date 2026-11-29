@@ -1,31 +1,20 @@
-﻿/**
- * ctx-guard · 上下文预算守卫
+/**
+ * ctx-guard · 上下文预算守卫（v2：每轮带真实用量）
  *
- * 目标：不让会话在无人察觉的情况下越长越贵。三种模式：
- *   off   关闭
- *   smart 每 noteEveryTurns 轮，在回合开始时给 agent 追加一条极短的自省提示（默认）
- *   hard  每一轮都提示（只在调试或止血时用）
+ * 2026-11-22 变更（用户要求）：
+ *   - 从「每 N 轮一句自省」升级为「每轮带真实上下文百分比」，因为模型看不到自己的用量，
+ *     只能靠人贴截图 → 出现过拿 80% 旧数字说话的事故。
+ *   - 百分比来自 Host 服务 ctx.tokenMeter.contextPressure(session)，与界面面板同源。
+ *   - 注入受「阶梯 + 变化量」双重约束，避免注入本身吃掉压缩收益：
+ *       仅在 |Δ| ≥ deltaPct（默认 3）或跨越阶梯（默认 40/50/60）时注入。
+ *   - 阶梯与档位来自 lib/settings.js 的 compaction 段，胶囊/设置页改完下一轮生效。
  *
- * 提示不改变既有的消息、不裁剪历史、不碰工具结果——它只是把「要不要压缩、
- * 要不要落 mem.doc、要不要开新会话」这个判断交回给 AI 自己。真正的裁剪交给
- * DSH 自带的 compaction-basic 与 tool-result-pruner（参数在 profile 的
- * cordis.patch.yml 里收紧）。
+ * 行格式（固定，便于正则与模型解析）：
+ *   ctx 42% | 阈 40/50/60          常规
+ *   ctx 51% | 该结构化压缩          跨过 50
+ *   ctx 61% | 强制压缩 + 保尾部      跨过 60
  *
- * 每次注入都写一行 JSONL，方便做开启前后对照。
- *
- * 2026-11-18 修复（这是「开了插件就发不出消息」的真因）：
- * `agent.inject()` 的签名是 `inject(message: UserMessage)`，要的是**消息对象**，
- * 不是一个字符串（dsh-agent/src/runtime-types.ts:271，messages 的形状由
- * dsh-llm/src/message.ts:246 的 createUserMessage 给出：{ id, role, content, source }）。
- * 以前这里传了裸字符串，字符串被原样塞进 next-step 收件箱（会话日志里能直接看到
- * `agent/inbox/spliced ... "inserted":["[预算自检] ..."]`）；下一个 pre-step 里
- * 任何一处 `message.source.kind` 都会在 undefined 上读属性
- * （dsh-repeat-tool-reminder/src/index.ts:231、dsh-agent-loop/src/runtime-context.ts:24），
- * 于是每一轮都在第 2 步开头抛
- * "Cannot read properties of undefined (reading 'kind')"，turn 以 error 收尾。
- *
- * 参数（noteEveryTurns / noteMaxChars / 开关 / 模式）由 lib/settings.js 提供：
- * 悬浮面板改了之后下一轮就生效，不用重启。
+ * 兼容：tokenMeter 不可用时退回旧的「每 N 轮自省」模式，不报错、不阻塞。
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -35,19 +24,22 @@ import { dirname, join } from 'node:path';
 import { readSettings } from '../lib/settings.js';
 
 export const name = '@ysysluminous/dsh-ctx-guard';
+// 不声明 inject：声明会让守卫在服务未就绪时不加载；改为运行时解析并降级。
 
 const DEFAULTS = {
   enabled: true,
-  mode: 'smart',
+  mode: 'meter', // meter = 每轮用量；smart = 旧版每 N 轮；hard = 每轮旧提示；off
   noteEveryTurns: 8,
   noteMaxChars: 220,
-  // 留空 = `~/.dsh/zhishu-memory/ctx-guard.jsonl`。以前这里写死了一台机器的
-  // 绝对路径，别人装上直接写不进去（公开发布的阻塞项之一）。
+  ladder: [40, 50, 60],
+  deltaPct: 3,
   logPath: '',
 };
 
-const NOTE = (turn, every) =>
-  `[预算自检] 本会话已 ${turn} 轮（每 ${every} 轮提示一次）：先判断这件事能否 3 个动作内解决；长内容写 mem.doc，回执只带 doc id；同一内容读超过两轮，就先说一句「建议压缩或开新会话」，不要闷头继续。`;
+const TURN_NOTE = (turn, every) =>
+  `[预算自检] 本会话已 ${turn} 轮（每 ${every} 轮提示一次）：先判断这件事能否 3 个动作内解决；长内容写 mem.doc，回执只带 doc id。`;
+
+const LADDER_LABEL = ['轻整理', '结构化压缩', '强制压缩 + 保尾部'];
 
 function writeLog(path, row) {
   try {
@@ -56,35 +48,119 @@ function writeLog(path, row) {
   } catch { /* 日志失败不影响主流程 */ }
 }
 
+/** 百分比 → 已跨过几档（0..ladder.length）。 */
+function ladderIndex(pct, ladder) {
+  let idx = 0;
+  for (let i = 0; i < ladder.length; i += 1) if (pct >= ladder[i]) idx = i + 1;
+  return idx;
+}
+
+/** 读数：失败返回 null（调用方退回旧模式）。 */
+function readPressure(ctx, agent) {
+  try {
+    const meter = (ctx && (ctx.tokenMeter || (typeof ctx.get === 'function' ? ctx.get('tokenMeter') : undefined)));
+    const session = agent && agent.session;
+    if (!meter || typeof meter.contextPressure !== 'function' || !session) return null;
+    const p = meter.contextPressure(session);
+    const used = Number(p && p.pressureTokens);
+    const win = Number(p && p.contextWindow);
+    if (!Number.isFinite(used) || !Number.isFinite(win) || win <= 0) return null;
+    return { pct: Math.max(0, Math.min(100, Math.round((used / win) * 100))), used, win };
+  } catch {
+    return null;
+  }
+}
+
 export function apply(ctx, config) {
   const cfg = { ...DEFAULTS, ...(config || {}) };
   const logPath = cfg.logPath || join(homedir(), '.dsh', 'zhishu-memory', 'ctx-guard.jsonl');
+  // 每会话的注入状态：上次注入的百分比与档位
+  const lastState = new Map();
 
   ctx.effect(() => ctx.on('agent/pre-step', async (event, next) => {
     const decision = await next();
     try {
-      // 每轮重新读：面板上的滑杆改完，下一轮就是新值。
       const live = readSettings({
         noteEveryTurns: cfg.noteEveryTurns,
         noteMaxChars: cfg.noteMaxChars,
         ctxGuardEnabled: cfg.enabled,
         ctxGuardMode: cfg.mode,
+        compactionLadder: cfg.ladder,
+        ctxDeltaPct: cfg.deltaPct,
       });
       const mode = String(live.ctxGuardMode || 'smart');
       if (!live.ctxGuardEnabled || mode === 'off') return decision;
       if (decision?.kind !== 'enter') return decision;
+
       const { agent, step, turn } = event || {};
       if (step !== 1) return decision;
       const currentTurn = Number(turn) || 0;
+      const sessionKey = agent?.session?.id ?? agent?.id ?? 'unknown';
+
+      // ---- meter 模式：每轮带真实百分比 ----
+      if (mode === 'meter' || mode === 'hard' || mode === 'smart') {
+        const pressure = readPressure(ctx, agent);
+        if (pressure) {
+          const ladderRaw = live.compactionLadder;
+          const parsed = Array.isArray(ladderRaw)
+            ? ladderRaw.map(Number)
+            : String(ladderRaw || '40/50/60').split(/[/,，\s]+/).filter(Boolean).map(Number);
+          const ladder = parsed.length === 3 && parsed.every((n) => Number.isFinite(n))
+            ? parsed
+            : cfg.ladder;
+          const delta = Math.max(1, Number(live.ctxDeltaPct) || cfg.deltaPct);
+          const idx = ladderIndex(pressure.pct, ladder);
+          const prev = lastState.get(sessionKey) || { pct: -999, idx: 0 };
+
+          const crossed = idx !== prev.idx;
+          const moved = Math.abs(pressure.pct - prev.pct) >= delta;
+          // smart 模式额外要求轮次到点；meter/hard 每轮都评估，但同样受 Δ/阶梯约束
+          const due = mode === 'smart'
+            ? currentTurn % Math.max(1, Number(live.noteEveryTurns) || 8) === 0
+            : true;
+
+          if (!crossed && !(moved && due)) {
+            return decision; // 用量没显著变化，不重复注入
+          }
+
+          const text = crossed && idx > 0
+            ? `ctx ${pressure.pct}% | ${LADDER_LABEL[idx - 1]}`
+            : `ctx ${pressure.pct}% | 阈 ${ladder.join('/')}`;
+
+          if (typeof agent?.inject === 'function') {
+            agent.inject({
+              id: `ctx-guard-${randomUUID()}`,
+              role: 'user',
+              content: [{ type: 'text', text }],
+              source: { kind: 'ctx-guard' },
+            });
+          }
+          lastState.set(sessionKey, { pct: pressure.pct, idx });
+          writeLog(logPath, {
+            t: new Date().toISOString(),
+            agent: agent?.id ?? null,
+            session: sessionKey,
+            turn: currentTurn,
+            step,
+            pct: pressure.pct,
+            used: pressure.used,
+            window: pressure.win,
+            ladderIdx: idx,
+            crossed,
+            chars: text.length,
+            mode: 'meter',
+          });
+          return decision;
+        }
+      }
+
+      // ---- 退回旧模式（tokenMeter 不可用时） ----
       const every = Math.max(1, Number(live.noteEveryTurns) || 8);
       const maxChars = Math.max(60, Number(live.noteMaxChars) || 220);
       if (mode !== 'hard' && currentTurn % every !== 0) return decision;
-
-      let text = NOTE(currentTurn, every);
+      let text = TURN_NOTE(currentTurn, every);
       if (text.length > maxChars) text = `${text.slice(0, maxChars - 1)}…`;
-
       if (typeof agent?.inject === 'function') {
-        // 必须是合法 UserMessage：字符串会让下一轮 pre-step 在 message.source 上崩。
         agent.inject({
           id: `ctx-guard-${randomUUID()}`,
           role: 'user',
@@ -93,14 +169,8 @@ export function apply(ctx, config) {
         });
       }
       writeLog(logPath, {
-        t: new Date().toISOString(),
-        agent: agent?.id ?? null,
-        session: agent?.session?.id ?? null,
-        turn: currentTurn,
-        step,
-        chars: text.length,
-        mode,
-        every,
+        t: new Date().toISOString(), agent: agent?.id ?? null, session: sessionKey,
+        turn: currentTurn, step, chars: text.length, mode: `${mode}(fallback)`, every,
       });
     } catch (error) {
       writeLog(logPath, { t: new Date().toISOString(), error: String(error?.message || error) });
@@ -108,3 +178,5 @@ export function apply(ctx, config) {
     return decision;
   }, { prepend: true }), 'ctx-guard: pre-step budget note');
 }
+
+export { ladderIndex, readPressure };

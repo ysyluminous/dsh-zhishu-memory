@@ -1,6 +1,6 @@
 {
   "name": "@ysysluminous/dsh-zhishu-memory",
-  "version": "2.1.0",
+  "version": "2.1.2",
   "description": "Memory suite for DeepSeek Harness: recalls past decisions before each turn and writes the answer back after it, guards the context budget, asks before irreversible actions, and ships a workbench in the corner capsule (memory service / pg16 / Qdrant probes, setup, session log, backups, live parameters).",
   "type": "module",
   "license": "MIT",
@@ -41,6 +41,7 @@
     "./ctx-guard": "./ctx-guard/index.js",
     "./redline": "./redline/index.js",
     "./mem-float": "./mem-float/index.js",
+    "./ctx-panel": "./ctx-panel/index.js",
     "./ctx-guard/locale/*.json": "./ctx-guard/locale/*.json",
     "./redline/locale/*.json": "./redline/locale/*.json",
     "./mem-float/locale/*.json": "./mem-float/locale/*.json",
@@ -56,6 +57,7 @@
     "ctx-guard",
     "redline",
     "mem-float",
+    "ctx-panel",
     "cordis.patch.yml",
     "locale/*.json",
     "docs",

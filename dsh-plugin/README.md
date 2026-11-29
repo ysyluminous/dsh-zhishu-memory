@@ -61,6 +61,20 @@ A `.env` next to the service source is now **optional** (kept only for running t
 
 Remove the bundle (`dsh plugin remove …` or Plugin Manager). Disabling individual rows leaves the other three working. `~/.dsh/zhishu-memory/` holds the audit log, backups and settings; delete it to start over.
 
+## Ports
+
+One plugin, one port. The whole suite listens on a single local control port:
+
+| Port | Who | What |
+|---|---|---|
+| `41012` | the Python memory service | `/health`, `/gate`, `/ingest`, `/remember`, `/console/...` |
+| `41033` | `mem-float` (this bundle) | `/status`, `/settings`, `/start`, `/stop`, `/workbench`, `/pyramid`, `/sessions`, `/conversations*`, `/mcp/*`, `/entities*`, `/collect*`, `/backup`, and `/ctx/compact` |
+| `41034` | — | **retired.** `ctx-panel`'s `POST /compact` now lives at `41033/ctx/compact` |
+
+`/status` answers with a `targets[]` array — memory service, controller, PostgreSQL and Qdrant probed in parallel, each row carrying `ok`, `latencyMs`, `detail`, `error` and an `errorKind` of `refused` (port not listening → process not started) / `timeout` (stuck) / `http` (non-2xx) / `empty` (connected but no JSON) / `exception`. That is what lets the panel name the thing that is down instead of saying "probe failed". Per-item timeout is 1500 ms, override with `PROBE_TIMEOUT_MS`.
+
+**Rolling 41034 back:** set `standalonePort: 41034` on the `ctx-panel` row (or `MEM_CTX_PANEL_PORT=41034` in the environment) and reload DSH. `ctx-panel` then listens on `41034` again exactly as before; both clients keep a 41034 fallback, so nothing else needs changing.
+
 ## License
 
 MIT.
@@ -72,5 +86,7 @@ MIT.
 四行共用一个本地记忆服务：**记忆桥**（开工前查、收工后写回）、**预算自检**（每 N 轮一句提示，不裁剪历史）、**红线守卫**（不可逆命令先批红）、**右下角胶囊**（工作台：概览 / 配置 / 会话 / 备份 / 一键装环境）。
 
 - 所有机器相关配置都在 `~/.dsh/zhishu-memory/settings.json`，删掉即回出厂值；改完下一轮生效，不用重启 DSH。
+- **一个插件一个端口**：控制面只有 `41033`（含压缩口 `/ctx/compact`）；`41034` 已并入、不再监听。回滚：给 `ctx-panel` 行写 `standalonePort: 41034`（或设 `MEM_CTX_PANEL_PORT=41034`）后重载 DSH。
+- `/status` 返回 `targets[]`：记忆服务 / 控制器 / PostgreSQL / Qdrant 四路并行探活，`errorKind` 分 `refused`（端口没监听）/ `timeout`（卡住）/ `http`（非 2xx）/ `empty`（连上但没内容）/ `exception`，面板据此点名「哪个挂了」。
 - 默认只连本机（`127.0.0.1`），不配置就不读不写；`writeBack` 可关成只读。
 - 安装后胶囊会**自动弹出**到 Setup，先把环境准备好再用。

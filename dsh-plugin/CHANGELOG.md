@@ -2,7 +2,14 @@
 
 ## 未发布
 
+### 改
+
+- **一个插件一个端口：`ctx-panel` 的 41034 并入 `mem-float` 的 41033（2026-11-25，用户批「做吧」）**：`ctx-panel/index.js` 把「处理一次 /compact」抽成导出的 `createCompactHandler(ctx)`，`apply()` 默认**不再监听 41034**；只有显式给了端口（`MEM_CTX_PANEL_PORT` 环境变量或 loader `standalonePort`）才照旧单独监听，那条分支就是回滚路径。`mem-float` 在 41033 的路由里把 `/ctx/*` 交给这个 handler（`/ctx/compact` → 内部 `/compact`，query 原样带上），跨插件引用走 `await import('../ctx-panel/index.js')` 并用 **mem-float 自己的 ctx**；import 失败或 ctx 里没有 `compaction` 一律回 503 + 中文错误，绝不把 41033 拖挂。启动日志多一行「ctx-panel 已并入 41033（/ctx/*）」。两个面板（`client.js`、`ctx-panel/client.js`）先打 `41033/ctx/compact`，**404 或网络错误再试老口 41034**——旧构建与回滚期间都能用。触发原因：41034 不通时从外面分不清是 ctx-panel 没加载还是记忆服务挂了。
+- **`/status` 能点名「到底哪个挂了」**：新增固定字段的 `targets[]`，四路并行探活（记忆服务 `/health`、控制器 self、PostgreSQL TCP、Qdrant `/collections`），每行 `{key,label,kind,url,ok,status,latencyMs,detail,error,errorKind}`；`errorKind` 分 `refused`（端口没监听＝进程没起）/ `timeout`（卡住）/ `http`（非 2xx）/ `empty`（连上了但 body 空或不是 JSON）/ `exception`。单项超时 1500ms（`PROBE_TIMEOUT_MS` 可覆盖），任一项挂只标红自己、整体仍 ≤ ~1.5s；顶层老字段（`connected`/`httpStatus`/`latencyMs`/`pid`/`serviceDir`…）一个没删。工作台概览页把这四行渲染成小表（名称 / 端口 / 状态点 / 耗时 / 详情或错误原文），顶部那句「探活失败：…」改成点名，例如「记忆服务 41012：端口没监听（进程没起）」。起因：2026-11-25 排障时只知道「探活失败」，不知道是哪一路。
+
 ### 修
+
+- **注入层把规则和事项丢了，现在按分层注入（2026-11-25，有 `mem.gate_log` + 回放证据）**：`formatContext()` 以前只读 `data.results`，gate 已经算好的「规则/红线」和「事项导航（含祖先链）」整块没进模型——每轮只注入 3 条文档、约 900 字，规则 0 条、事项 0 条。实测 24 条真实 query：gate 侧平均 5176 字（规则 55.5% / 文档 41.1% / 事项 2.1%），插件侧只给 ~900 字且全是文档。现在改成 `规则 → 开工必读 → 事项（导航+祖先链）→ 文档` 四层，默认预算 3000 字（超了先砍文档、再缩规则摘要，规则永远优先），旧响应（无 `rules`/`context`）自动退回原渲染。回归测试 `tests/format-context.test.mjs` 6 条；真实样本 2994 字、规则 6 条、事项祖先链在。
 
 - **自动注入质量三处修正（2026-11-19，有 `mem.gate_log` 证据）**：① `_idf_weights` 以前对 `df<3` 的词给 `1e-6`，把**最有区分度的稀有词**（路径 / 标识符 / 错误串）连同噪声一起清零，只剩「内容 / 自动 / 注入」这类高频词决定召回；改成标准平滑（`df=1 → 1.0`、`df=2 → 0.59`）。② 召回加相关度下限：绝对下限 `MEM_GATE_MIN_SCORE`（默认 2.0）+ 相对最佳分 22%，一条都不够就**注入 0 条**，不再「永远塞满 3 条」。③ 太短/太泛的输入（「继续」「好的」，去空白后 <6 字）直接不召回——以前它能命中一条高分长文，塞进注入就是噪声。用最近 8 轮真实 query 复跑：token / 7890 代理 / .env 三组原本各注入 3 条无关记录，现在都是 0 条；有真命中的（PG16 迁移、伤寒论、WorkBuddy 文档）仍保留 2–3 条。
 - **`tools/omnihist-migrate.mjs` 的去重探针不再空值崩溃**：`--source` 指向没有会话的来源、或空库里跑全量时，探针仍会进分支、拿 `undefined` 去查 `message` 表，`Math.min(3, 0)` 还会把去重模式误判成 `hash`（下一步 INSERT 就可能撞主键）。现在 sample 为空直接按 `seq` 去重；mem 有这个会话但 omnihist 侧没有消息时也按 `seq`；整套探测包了 try/catch，任何一步读不到都回落 `seq` 而不是整场失败。顺手把 `--source` 传空串归一成「全量」，避免 `where` 和参数不一致。
