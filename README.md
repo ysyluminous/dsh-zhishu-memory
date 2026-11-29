@@ -62,6 +62,20 @@ agent（DSH / Claude Code / Cursor / 任意 MCP 客户端）
 
 ## 快速开始
 
+### 方式一：Docker（推荐，一个 compose 管三个容器）
+
+```powershell
+cd docker
+copy .env.example .env     # 填 MEM_PG_PASSWORD / MEM_DATA_DIR
+docker compose up -d --build
+# 服务 http://127.0.0.1:41012 · 前端 http://127.0.0.1:41013 · 旧控制台 /console
+```
+
+pg16、python 服务、前端各一个容器，端口沿用 41023 / 41012，只发布到回环。
+迁移步骤、回滚和备份脚本见 [`docker/README.md`](docker/README.md)。
+
+### 方式二：本机 python（开发用）
+
 ```bash
 git clone <this repo>
 cd dsh-zhishu-memory

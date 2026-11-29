@@ -1,0 +1,57 @@
+# zhishu-memory MCP 工具审计（2026-11-19）
+
+目标：把「记忆/检索」和「zhishu 业务/采集管线」分开，避免 AI 面对 50 个工具选错。
+证据：`dsh-plugin` 代码只直接用到 `search` / `conv_get` / `gate` / `remember` / `core` / `observation` / `doc_history`；`logs/mcp-audit.jsonl` 目前只有本地探针，没有生产调用统计。以下按「用途 + 证据 + 处理」分类。
+
+## 保留（核心检索）
+
+| 工具 | 理由 |
+|---|---|
+| `search` | 全局检索；`scope=public` 同时覆盖文章/资源，保留 |
+| `conv_list` / `conv_search` / `conv_get` | 会话发现、定位、读原文；三者边界清晰 |
+| `doc_get` | search 只回 snippet，读全文必需 |
+| `gate` | 回答前强制召回；规则/红线注入入口 |
+| `help` / `capabilities` | 首次选型，防工具误用 |
+| `stats` / `whoami` | 身份和库存自检 |
+
+## 保留（治理/沉淀）
+
+| 工具 | 理由 |
+|---|---|
+| `remember` | 写入入口；`kind=rule/redline/postmortem` 已支持 |
+| `review` | AI 自审 pending |
+| `rule_set` / `rule_list` | 规则提权/查看；gate 注入 |
+| `pending` / `doc_history` / `history_verify` | 积压、变更链、哈希校验 |
+| `feedback` | 记忆质量反馈 |
+| `core` / `observation` | 旧常驻/观测机制；`dsh-plugin` 仍用 `core`，暂留 |
+
+## 保留（zhishu 业务/文章资源）
+
+| 工具 | 理由 |
+|---|---|
+| `search(scope=public)` | 搜索 CMS/X/文章，明确有用 |
+| `related` | 资源/文章关联图谱 |
+| `me_entitlements` / `check_access` / `consume` | 公开内容的权限/配额；如果公开内容有付费墙，必需 |
+
+## 保留但非核心（个人效率）
+
+`idea_*`（7）/ `todo_*`（3）/ `ledger_*`（3）/ `growth_*`（5）：是个人工作流，不是检索底座；目前没有 MCP 调用证据，但也不占检索路径。**先留**，下一轮用审计日志确认 7 天内 0 调用再考虑移到 REST/工作台。
+
+## 已从 MCP 下架（2026-11-19）
+
+`queue_add` / `queue_list` / `queue_update` / `queue_stats` / `prompt_list` / `prompt_get` / `prompt_upsert`：
+
+- 它们是采集/抽取管线的管理操作，不是 AI 检索；混在 MCP 里会让模型误选。
+- **只移除 MCP 暴露**；`service.py` 函数和 REST/工作台接口保留，随时可恢复。
+- 结果：MCP 工具 50 → 43。
+
+## 重叠但暂不合并
+
+- `conv_search` vs `conv_get(keyword=...)`：前者跨会话定位 + context + 语义排序；后者单会话分页/读全文。`help` 已写边界。
+- `core` vs `rule_set`：`core` 是旧「常驻文档」机制（最多 20、需 `MEM_CORE=on`）；规则层是新的高权重机制。保留 `core` 兼容 `dsh-plugin`，新代码统一走规则层。
+
+## 下一步
+
+1. 用 `logs/mcp-audit.jsonl` 统计 7 天工具调用；0 调用的个人效率工具再评估下架。
+2. 任何下架只动 `@mcp.tool` 暴露，不动 service/REST，避免数据/流程断链。
+3. 新增工具必须写进 `help`/`capabilities`，否则不算完成。
