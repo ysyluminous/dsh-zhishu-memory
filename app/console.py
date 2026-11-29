@@ -329,7 +329,7 @@ def docs(request: Request) -> JSONResponse:
     total = _count(f"select count(*) as n from mem.doc where {where}", tuple(params))
     rows = _rows(
         f"""
-        select id, path, kind, title, length(body) as body_len,
+        select path, kind, title, length(body) as body_len,
                {_TS.format(col='updated_at')} as updated_at
         from mem.doc
         where {where}
