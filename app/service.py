@@ -3345,6 +3345,16 @@ def partial_stats(threshold_pct: float = 5.0, min_samples: int = 20) -> dict:
     }
 _FAST_TTL_SECONDS = 60.0
 _FAST_COVER_FLOOR = 0.18
+# 2026-11-30（定，F1）：cover 的分母封顶。
+# 病根：分母原本是「整条 query 的权重和」，随 query 长度线性涨；分子（文档标题+描述
+# 能覆盖的权重）几乎不涨 → 134 字就跌破 0.18、551 字更低。这是对长文本的系统性判罚。
+# 封顶值标定（定锚 40 条、docs 4720、权重口径）：
+#   下界 536.83 = 短 query(<150 字) 的权重和最大值 → 保证短 query 分数逐条不变
+#   上界 729.10 = 长 query(>=150 字) 的最小 best_num(131.24) / 0.18 → 最弱长 query 也能过线
+#   取几何中位 sqrt(536.83*729.10)=625.7 → 626
+# 语料大变动（docs 翻倍 / 新增大量长文档）后要复标；与 _FAST_COVER_FLOOR 同性质，
+# 都是标定常数，不是从 gram 计数直接搬来的（上一版把 gram 计数 489 当权重用，量纲错）。
+_FAST_DOC_CAP = 626.0
 _FAST_RULE_MAX = 3
 _FAST_DOC_K = 6
 _FAST_SQL_ROWS = (
@@ -3450,7 +3460,11 @@ def _fast_index(user_id: str) -> dict[str, Any]:
 
 
 def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str, Any]]:
-    """只比标题+描述：cover = (3×标题覆盖 + 1×描述覆盖) / 查询权重，再乘 kind 权重与时间衰减。"""
+    """只比标题+描述：cover = (3×标题覆盖 + 1×描述覆盖) / min(查询权重, DOC_CAP)，再乘 kind 权重与时间衰减。
+
+    2026-11-30：分母加 min(_, _FAST_DOC_CAP) 封顶（F1）。封顶只对长 query 生效；
+    同一 query 内所有文档共用同一个分母，所以**排序不变**，只改变「谁过 0.18 线」。
+    """
     qg = _fast_grams(query)
     if not qg:
         return []
@@ -3460,6 +3474,7 @@ def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str,
     # idf 在查询时按需算（≤200 个 gram），不再每次重建整张 idf 表
     w = {g: math.log((n + 1) / (df.get(g, 0) + 0.5)) + 0.5 for g in qg}
     total = sum(w.values()) or 1.0
+    denom = min(total, _FAST_DOC_CAP)  # F1：分母封顶，长 query 不再被线性稀释
     now = datetime.now(timezone.utc)
     scored: list[tuple[float, dict[str, Any]]] = []
     for r in cache["rows"]:
@@ -3469,7 +3484,7 @@ def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str,
             continue
         tw = sum(w[g] for g in (qg & r["tg"]))
         dw = sum(w[g] for g in (qg & r["dg"]))
-        cover = (3.0 * tw + dw) / total
+        cover = (3.0 * tw + dw) / denom
         if cover < _FAST_COVER_FLOOR:
             continue
         score = cover * _KIND_WEIGHT.get(r["kind"] or "", 1.0) * _recall_decay(
