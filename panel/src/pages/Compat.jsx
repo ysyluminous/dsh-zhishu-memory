@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import {
   Table, Tag, Space, Typography, Button, Modal, Drawer, Input, Alert,
-  Card, Descriptions, message, Empty, Spin, Tooltip,
+  Card, Descriptions, message, Empty, Spin, Tooltip, Tabs,
 } from 'antd';
 import { useLoad, api } from '../api';
+import CompatRules from './CompatRules';
+import CompatEffect from './CompatEffect';
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -17,7 +19,7 @@ const STATUS = {
   unreadable: { color: 'red', label: '读不了' },
 };
 
-export default function Compat() {
+function CompatTools() {
   const scan = useLoad(api.compat);
   const [preview, setPreview] = useState(null);
   const [previewData, setPreviewData] = useState(null);
@@ -27,7 +29,31 @@ export default function Compat() {
   const [promptMeta, setPromptMeta] = useState(null);
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState('');
+  const [applyAllBusy, setApplyAllBusy] = useState(false);
   const [modal, contextHolder] = Modal.useModal();
+
+  const doApplyAll = () => {
+    modal.confirm({
+      title: '一键覆盖所有工具？',
+      width: 560,
+      content: (
+        <div style={{ fontSize: 13 }}>
+          <p style={{ marginBottom: 6 }}>把当前提示词（v{scan.data?.version ?? '?'}）写入所有可写的工具指令文件；已是最新和不可写的会跳过。</p>
+          <p style={{ marginBottom: 0 }}>每个工具写前各自备份，单个失败不影响其它。</p>
+        </div>
+      ),
+      okText: '确认覆盖', cancelText: '取消',
+      onOk: async () => {
+        setApplyAllBusy(true);
+        try {
+          const r = await api.compatApplyAll({ only_stale: true });
+          message.success(`完成：写入 ${r.written} 个，跳过/失败 ${r.failed} 个`);
+          scan.reload();
+        } catch (e) { message.error(`一键覆盖失败：${e.message || e}`); }
+        finally { setApplyAllBusy(false); }
+      },
+    });
+  };
 
   const openPreview = async (row) => {
     setPreview(row);
@@ -210,6 +236,7 @@ export default function Compat() {
       />
 
       <Space size={8} wrap>
+        <Button type="primary" loading={applyAllBusy} onClick={doApplyAll}>一键覆盖所有工具</Button>
         {Object.entries(data?.counts || {}).map(([k, v]) => (
           <Tag key={k} color={STATUS[k]?.color}>{STATUS[k]?.label || k} · {v}</Tag>
         ))}
@@ -279,5 +306,18 @@ export default function Compat() {
         </Text>
       </Drawer>
     </Space>
+  );
+}
+
+export default function Compat() {
+  const [tab, setTab] = useState('tools');
+  return (
+    <Tabs activeKey={tab} onChange={setTab} size="small"
+      items={[
+        { key: 'tools', label: '工具写入', children: <CompatTools /> },
+        { key: 'rules', label: '规则管理', children: <CompatRules /> },
+        { key: 'effect', label: '生效复盘', children: <CompatEffect /> },
+      ]}
+    />
   );
 }

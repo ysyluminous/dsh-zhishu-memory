@@ -62,6 +62,13 @@ export const api = {
   compatApply: (id) => postJSON('/console/api/compat/apply', { id }),
   compatPrompt: () => getJSON('/console/api/compat/prompt'),
   compatSavePrompt: (text) => postJSON('/console/api/compat/prompt', { text }),
+  // 通道端规则库（2026-11-30）：多规则增量管理 + 一键覆盖 + 复盘
+  compatRules: () => getJSON('/console/api/compat/rules'),
+  compatRuleCreate: (payload) => postJSON('/console/api/compat/rules', payload),
+  compatRuleUpdate: (payload) => postJSON('/console/api/compat/rules/update', payload),
+  compatRuleDelete: (payload) => postJSON('/console/api/compat/rules/delete', payload),
+  compatApplyAll: (payload = {}) => postJSON('/console/api/compat/apply-all', payload),
+  compatEffect: ({ days = 7 } = {}) => getJSON(`/console/api/compat/effect${qs({ days })}`),
   // 任务看板：读写都走登录会话 cookie（2026-11-29 起不再带审核令牌）。
   tasks: ({ q = '', col = '', batch = '', kind = '', recent_done_days = 0, limit = 500, offset = 0 } = {}) =>
     getJSON(`/console/api/tasks${qs({ q, col, batch, kind, recent_done_days, limit, offset })}`),
