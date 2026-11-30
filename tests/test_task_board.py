@@ -161,6 +161,42 @@ def check_clean_card() -> None:
        and tb.clean_card(None, require_title=False)[0]["title"] == "")
     ok("看板批次保持小写 board", tb.clean_card({"title": "t", "batch": "board"}, require_title=True)[0]["batch"] == "board"
        and tb.clean_card({"title": "t", "batch": "BOARD"}, require_title=True)[0]["batch"] == "board")
+    # M1 新字段：gate / ask_key / accept_criteria
+    ok("gate 白名单（缺省 none）",
+       tb.clean_card({"title": "t"}, require_title=True)[0]["gate"] == "none"
+       and tb.clean_card({"title": "t", "gate": "approve"}, require_title=True)[0]["gate"] == "approve"
+       and tb.clean_card({"title": "t", "gate": "wait"}, require_title=True)[1].startswith("gate 只允许"))
+    ok("accept_criteria 收成数组且去空",
+       tb.clean_card({"title": "t", "accept_criteria": [" 甲 ", "", "乙"]}, require_title=True)[0]["accept_criteria"]
+       == ["甲", "乙"])
+    ok("accept_criteria 非数组被拦",
+       tb.clean_card({"title": "t", "accept_criteria": "甲"}, require_title=True)[1].startswith("accept_criteria"))
+    ok("accept_criteria 超 20 条被拦",
+       tb.clean_card({"title": "t", "accept_criteria": ["x"] * 21}, require_title=True)[1].startswith("accept_criteria 最多"))
+    ok("ask_key 透传",
+       tb.clean_card({"title": "t", "ask_key": "ask-9"}, require_title=True)[0]["ask_key"] == "ask-9")
+
+
+# ── M1 分类铁律：AI 不把自家活塞进等人栏 / 工单进 running 要有验收标准 ──
+def check_gate_rule() -> None:
+    ok("AI 的 none 卡不得进等你处理",
+       tb.gate_error("task", "none", "ai", "waiting", None) != "")
+    ok("AI 的 none 卡不得进需要关注",
+       tb.gate_error("task", "none", "ai", "attention", None) != "")
+    ok("人的 none 卡可进等你处理（存量例外）",
+       tb.gate_error("task", "none", "owner", "waiting", None) == "")
+    ok("有 gate 的卡可进等你处理",
+       tb.gate_error("ask", "decide", "owner", "waiting", None) == "")
+    ok("AI 工单进运行中必须有验收标准",
+       tb.gate_error("task", "none", "ai", "running", None) != "")
+    ok("写了验收标准就放行 running",
+       tb.gate_error("task", "none", "ai", "running", ["能连库"]) == "")
+    ok("待验收同样要有验收标准",
+       tb.gate_error("task", "accept", "ai", "review", None) != "")
+    ok("计划卡不受验收标准约束",
+       tb.gate_error("plan", "none", "ai", "running", None) == "")
+    ok("完成栏不拦（存量归档不受影响）",
+       tb.gate_error("task", "none", "ai", "done", None) == "")
 
 
 def check_done_expr() -> None:
@@ -169,11 +205,16 @@ def check_done_expr() -> None:
 
 
 def check_col_set() -> None:
-    ok("五栏口径（含 plan）", tb.COLS == ("running", "waiting", "attention", "done", "plan"))
-    ok("看板只展示四栏", tb.BOARD_COLS == ("running", "waiting", "attention", "done"))
+    # 2026-11-30 M1：加 review「待验收」，COLS 六栏、看板五栏（plan 仍是横条不算栏）
+    ok("六栏口径（含 review + plan）",
+       tb.COLS == ("running", "waiting", "attention", "review", "done", "plan"))
+    ok("看板展示五栏（含待验收）",
+       tb.BOARD_COLS == ("running", "waiting", "attention", "review", "done"))
     ok("栏位标签齐全", set(tb.COL_LABELS) == set(tb.COLS))
     ok("栏位标签是中文", all(v for v in tb.COL_LABELS.values()))
-    ok("kind 只有 task/plan", tb.KINDS == ("task", "plan"))
+    ok("kind 只有 task/plan/ask", tb.KINDS == ("task", "plan", "ask"))
+    ok("gate 五档含 none", tb.GATES == ("none", "decide", "approve", "accept", "info"))
+    ok("gate 标签齐全", set(tb.GATE_LABELS) == set(tb.GATES))
 
 
 # ── 留痕：写不进去不许影响业务 ────────────────────────────────────────────
@@ -240,6 +281,7 @@ def main() -> int:
     check_token()
     check_slug_key()
     check_clean_card()
+    check_gate_rule()
     check_done_expr()
     check_col_set()
     check_audit_never_breaks()

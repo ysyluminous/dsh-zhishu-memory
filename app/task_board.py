@@ -5,8 +5,9 @@
   也不是 `mem.todo`（0 行，真待办写在远程 `growth.time_entry(kind='task')`），
   复用哪一张都会把别人的语义搅浑，所以新建 `mem.task_board` 一张表（批红见
   `cloud/owner/pending/20261128-4d93d0ea.md`）。
-- 四栏固定：running 运行中 / waiting 等你处理 / attention 需要关注 / done 完成；
-  `plan` 是右上角「添加计划」的落点，前端单独显示成横条，不当第五栏。
+- 看板五栏：running 运行中 / waiting 等你处理 / attention 需要关注 / review 待验收 / done 完成
+  （2026-11-30 M1 加 review，底稿 docs/ops/board-taxonomy-20261129.md 第六节）；
+  `plan` 是右上角「添加计划」的落点，前端单独显示成横条，不当第六栏。
 - 一张卡 = 一个最小点。审计的 25 张工单拆成「先确认 + 再执行」，加未闭合项、
   待审条目、独立小点，共约 70 张（`tools/seed_task_board.py` 灌）。
 
@@ -44,22 +45,36 @@ from .config import DB_LABEL, DEFAULT_USER, MEM_DSN, REVIEW_TOKEN, SERVICE_ENV
 from .console_auth import session_from_request, token_ok as console_token_ok
 from .service import _conn
 
-COLS = ("running", "waiting", "attention", "done", "plan")
-BOARD_COLS = ("running", "waiting", "attention", "done")
+COLS = ("running", "waiting", "attention", "review", "done", "plan")
+BOARD_COLS = ("running", "waiting", "attention", "review", "done")
 # ask = 决策请示卡（2026-11-29 用户定：请示进「等你处理」，选 A/B/C/D 或批注后确认入库）
 KINDS = ("task", "plan", "ask")
 OWNERS = ("owner", "ai")
+# gate = 「在等人做什么动作」（2026-11-30 M1，底稿 docs/ops/board-taxonomy-20261129.md 第三节）。
+# 以前拍板 / 授权 / 验收 / 知会全被压成 col='waiting' + 一句 blocked_reason 文案，看板里
+# 既没有选项也没有验收标准；M1 把它钉进数据结构，视图是 gate 的派生结果，不新增一份数据。
+GATES = ("none", "decide", "approve", "accept", "info")
+GATE_LABELS = {
+    "none": "没人等",
+    "decide": "拍板",
+    "approve": "授权",
+    "accept": "验收",
+    "info": "知会",
+}
 BATCHES = ("A", "B", "C", "D", "E", "F", "board")
 COL_LABELS = {
     "running": "运行中",
     "waiting": "等你处理",
     "attention": "需要关注",
+    "review": "待验收",
     "done": "完成",
     "plan": "计划",
 }
 _WO_RE = re.compile(r"^WO-[A-F]\d{1,3}$")
 _TITLE_MAX = 200
 _DETAIL_MAX = 4000
+_CRITERIA_MAX = 20          # 验收标准最多 20 条，多了就是没在写验收标准
+_CRITERIA_ITEM_MAX = 200
 
 
 # ── 数据库薄封装：只碰 task_board / task_event / v_task_board_col ──────────
@@ -88,6 +103,9 @@ def _exec(sql: str, params: tuple[Any, ...] = ()) -> int:
 _SELECT_COLS = """
   id, user_id, card_key, kind, title, detail, batch, wo, source, anchor,
   col, blocked_reason, owner, order_idx, closed,
+  gate, ask_key,
+  coalesce(accept_criteria, '[]'::jsonb)::text as accept_criteria,
+  accept_result::text as accept_result,
   to_char(done_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as done_at,
   to_char(created_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as created_at,
   to_char(updated_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as updated_at,
@@ -167,6 +185,18 @@ def clean_card(body: dict[str, Any], *, require_title: bool) -> tuple[dict[str, 
     owner = str(b.get("owner") or "ai").strip()
     if owner not in OWNERS:
         return None, f"owner 只允许 {'/'.join(OWNERS)}"
+    # gate = 在等人做什么动作（M1）。缺省 none，缺字段的旧卡一律按 none 读，不动存量。
+    gate = str(b.get("gate") or "none").strip()
+    if gate not in GATES:
+        return None, f"gate 只允许 {'/'.join(GATES)}"
+    ask_key = str(b.get("ask_key") or "").strip()[:120]
+    # accept_criteria：验收标准清单，最多 _CRITERIA_MAX 条、每条不超过 _CRITERIA_ITEM_MAX 字。
+    criteria_raw = b.get("accept_criteria") or []
+    if not isinstance(criteria_raw, (list, tuple)):
+        return None, "accept_criteria 必须是数组"
+    criteria = [str(x).strip()[:_CRITERIA_ITEM_MAX] for x in criteria_raw if str(x).strip()]
+    if len(criteria) > _CRITERIA_MAX:
+        return None, f"accept_criteria 最多 {_CRITERIA_MAX} 条"
     try:
         order_idx = int(b.get("order_idx") or 0)
     except (TypeError, ValueError):
@@ -182,6 +212,9 @@ def clean_card(body: dict[str, Any], *, require_title: bool) -> tuple[dict[str, 
         "anchor": str(b.get("anchor") or "")[:400],
         "blocked_reason": str(b.get("blocked_reason") or "")[:400],
         "owner": owner,
+        "gate": gate,
+        "ask_key": ask_key,
+        "accept_criteria": criteria,
         "order_idx": order_idx,
         "card_key": str(b.get("card_key") or "").strip()[:120],
         "payload": b.get("payload") if isinstance(b.get("payload"), dict) else {},
@@ -191,6 +224,22 @@ def clean_card(body: dict[str, Any], *, require_title: bool) -> tuple[dict[str, 
 def done_expr(col: str) -> str:
     """进 done 落时间、离开 done 清空：一条 SQL 里说完，不给调用方留「忘了置空」的机会。"""
     return "coalesce(done_at, now())" if col == "done" else "null"
+
+
+def gate_error(kind: str, gate: str, owner: str, col: str, criteria: list[str] | None) -> str:
+    """写入侧分类铁律（底稿 docs/ops/board-taxonomy-20261129.md 第三节治理规则 2/3）。
+
+    把人的三件事（拍板 decide / 授权 approve / 验收 accept）与 AI 的活分开：
+    - gate=none 的 AI 卡不得进 waiting/attention：AI 不许把自家活塞进「等你处理」；
+      owner=owner 的人工卡例外（存量 50 张工单执行卡就是这种，M2 再统一 retax）。
+    - kind=task 进 running 必须先写 accept_criteria：没验收标准的活不许开跑。
+    只读纯判断，不碰库；create/move 两条写入路径共用。
+    """
+    if gate == "none" and owner == "ai" and col in ("waiting", "attention"):
+        return f"{GATE_LABELS['none']}的卡不得进「{COL_LABELS[col]}」（AI 不许把自家活塞进等人栏）"
+    if kind == "task" and col in ("running", "review") and not (criteria or []):
+        return "工单进「运行中」/「待验收」必须先写验收标准（accept_criteria）"
+    return ""
 
 
 # ── 读 ────────────────────────────────────────────────────────────────────
@@ -292,19 +341,24 @@ def create_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
         return {"ok": False, "error": err}
     key = fields["card_key"] or slug_key(fields["title"], fields["wo"] or fields["batch"] or "plan")
     col = fields["col"] or ("plan" if fields["kind"] == "plan" else "running")
+    bad = gate_error(fields["kind"], fields["gate"], fields["owner"], col, fields["accept_criteria"])
+    if bad:
+        return {"ok": False, "error": bad}
     if _one("select id from mem.task_board where user_id = %s and card_key = %s", (user, key)):
         return {"ok": False, "error": f"card_key 已存在：{key}"}
     row = _one(
         f"""
         insert into mem.task_board
           (user_id, card_key, kind, title, detail, batch, wo, source, anchor, col,
-           blocked_reason, owner, order_idx, payload, created_by, updated_by)
-        values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s)
+           blocked_reason, owner, gate, ask_key, accept_criteria, order_idx, payload,
+           created_by, updated_by)
+        values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,%s)
         returning {_SELECT_COLS}
         """,
         (
             user, key, fields["kind"], fields["title"], fields["detail"], fields["batch"], fields["wo"],
             fields["source"], fields["anchor"], col, fields["blocked_reason"], fields["owner"],
+            fields["gate"], fields["ask_key"], json.dumps(fields["accept_criteria"], ensure_ascii=False),
             fields["order_idx"], json.dumps(fields["payload"], ensure_ascii=False, default=str),
             actor, actor,
         ),
@@ -329,9 +383,22 @@ def move_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
     to_col = str(b.get("col") or b.get("column") or "").strip()
     if to_col not in COLS:
         return {"ok": False, "error": f"col 只允许 {'/'.join(COLS)}"}
-    cur = _one("select id, card_key, col, kind, title, done_at, closed from mem.task_board where user_id = %s and id = %s", (user, card_id))
+    cur = _one(
+        "select id, card_key, col, kind, title, done_at, closed, owner, gate, accept_criteria "
+        "from mem.task_board where user_id = %s and id = %s", (user, card_id))
     if not cur:
         return {"ok": False, "error": "没有找到这张卡片"}
+    # M1 分类铁律：拖卡改 col 时同样要卡。accept_criteria 在 PG 里是 jsonb，驱动已转成 list；
+    # 万一拿到字符串（老数据/直连），解析兜底，不让校验因类型抛异常。
+    ac = cur.get("accept_criteria")
+    if isinstance(ac, str):
+        try:
+            ac = json.loads(ac)
+        except (ValueError, TypeError):
+            ac = []
+    bad = gate_error(cur["kind"], cur.get("gate") or "none", cur.get("owner") or "ai", to_col, ac)
+    if bad:
+        return {"ok": False, "error": bad}
     closed = b.get("closed")
     closed = bool(cur["closed"]) if closed is None else bool(closed)
     blocked = b.get("blocked_reason")
