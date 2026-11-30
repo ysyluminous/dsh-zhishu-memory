@@ -199,8 +199,14 @@ export default function Tasks() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // 每列独立页码 + 全局排序（列 key 稳定：视图+栏位）
+  // 每列独立页码 + 打开/已关闭状态（列 key 稳定：视图+栏位）
   const [pages, setPages] = useState({});
+  const [statuses, setStatuses] = useState({});
+  const statusOf = (key) => statuses[key] || 'open';
+  const setStatus = (key, val) => {
+    setStatuses((v) => ({ ...v, [key]: val }));
+    setPages((v) => ({ ...v, [key]: 1 })); // 切状态回第一页
+  };
   const [sortBy, setSortBy] = useState(() => {
     try { return localStorage.getItem('zhishu.board.sort') || 'updated'; } catch { return 'updated'; }
   });
@@ -438,16 +444,30 @@ export default function Tasks() {
     </div>
   );
 
-  // 可拖放栏（AI 台三栏 + 我的台决策/验收之间）
+  // 状态切换小控件：打开 / 已关闭，各自带数量。
+  const statusSwitch = (key, openN, closedN) => (
+    <Segmented size="small" value={statusOf(key)} onChange={(v) => setStatus(key, v)}
+      options={[
+        { value: 'open', label: `打开 ${openN}` },
+        { value: 'closed', label: `已关闭 ${closedN}` },
+      ]} />
+  );
+
+  // 可拖放栏（AI 台三栏 + 我的台决策/验收之间）：默认只看打开，切「已关闭」看归档。
   const column = (col, list, section, title) => {
     const key = `${view}:${col}`;
-    const info = pageInfo(key, list);
+    const open = list.filter((r) => !r.closed);
+    const closed = list.filter((r) => !!r.closed);
+    const shown = statusOf(key) === 'closed' ? closed : open;
+    const info = pageInfo(`${key}:${statusOf(key)}`, shown);
+    const closedMode = statusOf(key) === 'closed';
     return (
       <div key={col}
-        onDragOver={(e) => { e.preventDefault(); setOver(col); }}
+        onDragOver={(e) => { e.preventDefault(); if (!closedMode) setOver(col); }}
         onDragLeave={() => setOver((v) => (v === col ? '' : v))}
         onDrop={(e) => {
           e.preventDefault(); setOver('');
+          if (closedMode) return; // 已关闭列表不接受拖放
           const r = drag; setDrag(null);
           if (r && r.col !== col) moveTo(r, col);
         }}
@@ -456,45 +476,50 @@ export default function Tasks() {
           borderRadius: 8, padding: 10, display: 'flex', flexDirection: 'column', gap: 8,
           minHeight: 220, minWidth: 0,
         }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
           <span style={{ width: 8, height: 8, borderRadius: 4, background: DOT[col], display: 'inline-block' }} />
           <span style={{ fontSize: 15, color: TEXT, fontWeight: 600 }}>{title || LABEL[col]}</span>
           <span style={metaStyle}>{info.total}{info.total > PAGE_SIZE ? ` · 第${info.page}/${info.pageCount}页` : ''}</span>
-          {col === 'review' ? (
-            <span style={{ marginLeft: 'auto' }}>
-              <Button size="small" onClick={() => setAcceptOpen(true)}>+ 加待验收</Button>
-            </span>
+          <span style={{ marginLeft: 'auto' }}>{statusSwitch(key, open.length, closed.length)}</span>
+          {col === 'review' && !closedMode ? (
+            <Button size="small" onClick={() => setAcceptOpen(true)}>+ 加待验收</Button>
           ) : null}
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minHeight: 0 }}>
           {info.total === 0 ? (
             <div style={{ ...metaStyle, padding: '12px 2px' }}>
-              {col === 'done' && recentDone ? '近 7 天没有完成的卡；关掉「近 7 天」看全部' : '这一栏是空的'}
+              {closedMode ? '没有已关闭的卡' : col === 'done' && recentDone ? '近 7 天没有完成的卡；关掉「近 7 天」看全部' : '这一栏是空的'}
             </div>
           ) : info.slice.map((r) => card(r, section))}
         </div>
-        {pager(key, info, true)}
+        {pager(`${key}:${statusOf(key)}`, info, true)}
       </div>
     );
   };
 
-  // 思路列：不接拖放（plan 不是看板栏位），但同样排序 + 每页 8 条。
+  // 思路列：不接拖放（plan 不是看板栏位），同样排序 + 分页 + 打开/已关闭切换。
   const ideaColumn = () => {
     const key = `${view}:plan`;
-    const info = pageInfo(key, groups.me.idea);
+    const open = groups.me.idea.filter((r) => !r.closed);
+    const closed = groups.me.idea.filter((r) => !!r.closed);
+    const shown = statusOf(key) === 'closed' ? closed : open;
+    const info = pageInfo(`${key}:${statusOf(key)}`, shown);
     return (
       <div style={{
         background: SOFT, border: `1px solid ${LINE}`, borderRadius: 8, padding: 10,
         display: 'flex', flexDirection: 'column', gap: 8, minHeight: 220, minWidth: 0,
       }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
           <span style={{ width: 8, height: 8, borderRadius: 4, background: DOT.plan, display: 'inline-block' }} />
           <span style={metaStyle}>{info.total}{info.total > PAGE_SIZE ? ` · 第${info.page}/${info.pageCount}页` : ''}</span>
+          <span style={{ marginLeft: 'auto' }}>{statusSwitch(key, open.length, closed.length)}</span>
         </div>
         {info.total === 0 ? (
-          <div style={{ ...metaStyle, padding: '12px 2px' }}>还没记思路。用上面「快速记一条」写一句。</div>
+          <div style={{ ...metaStyle, padding: '12px 2px' }}>
+            {statusOf(key) === 'closed' ? '没有已关闭的思路' : '还没记思路。用上面「快速记一条」写一句。'}
+          </div>
         ) : info.slice.map((r) => card(r, 'idea'))}
-        {pager(key, info, true)}
+        {pager(`${key}:${statusOf(key)}`, info, true)}
       </div>
     );
   };
@@ -507,7 +532,10 @@ export default function Tasks() {
     </div>
   );
 
-  const aiAttentionCards = groups.ai.attention;
+  const aiAttentionCards = groups.ai.attention.filter((r) => !r.closed);
+  const openCount = (list) => list.filter((r) => !r.closed).length;
+  const meOpen = openCount(groups.me.idea) + openCount(groups.me.decide) + openCount(groups.me.accept);
+  const aiOpen = openCount(groups.ai.running) + openCount(groups.ai.attention) + openCount(groups.ai.done);
 
   return (
     <div style={{ background: BG, borderRadius: 8, padding: 16, minHeight: '100%' }}>
@@ -516,8 +544,8 @@ export default function Tasks() {
         <Segmented
           value={view} onChange={setView}
           options={[
-            { value: 'me', label: `我的台 ${groups.me.idea.length + groups.me.decide.length + groups.me.accept.length}` },
-            { value: 'ai', label: `AI 台 ${groups.ai.running.length + groups.ai.attention.length + groups.ai.done.length}` },
+            { value: 'me', label: `我的台 ${meOpen}` },
+            { value: 'ai', label: `AI 台 ${aiOpen}` },
           ]}
         />
         <span style={metaStyle}>{data?.db || 'mem'} · 共 {data?.total ?? '—'} 张 · 快捷键 1 我的台 / 2 AI 台</span>
