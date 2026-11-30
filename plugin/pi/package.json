@@ -1,0 +1,16 @@
+{
+  "name": "@dsh-zhishu-memory/pi-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pi 的 zhishu-memory 门控扩展：每轮 /gate 注入规则/事项/文档 + 待拍板请示呈报 + 收尾写回提醒。",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "install:pi": "node install.mjs",
+    "install:check": "node install.mjs --check",
+    "install:remove": "node install.mjs --uninstall",
+    "syntax": "node --experimental-strip-types --check index.ts"
+  }
+}

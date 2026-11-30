@@ -5,7 +5,7 @@ zhishu-memory 的宿主适配层。所有代码放在这里，跟着 `dsh-zhishu
 ```text
 plugin/
   opencode/     OpenCode V2 插件（已接入）
-  pi/           Pi 插件（预留，后续尝试）
+  pi/           Pi 扩展（已接入，含请示呈报与写回提醒）
 ```
 
 ## 共同契约
@@ -32,7 +32,16 @@ plugin/
 
 ### Pi
 
-预留目录：`plugin/pi/`。接入时复制 OpenCode 的 `index.ts` 思路，按 Pi 的 hook 名称替换：
+扩展源码在 `plugin/pi/index.ts`，安装命令写挂载壳到 `~/.pi/agent/extensions/zhishu-memory-gate/`：
+
+```bat
+node D:\code\dsh-zhishu-memory\plugin\pi\install.mjs
+node D:\code\dsh-zhishu-memory\plugin\pi\check.mjs
+```
+
+Pi 的 hook 口径（已确认，文档 `docs/extensions.md`）：
 
 - OpenCode：`session.hook("context")`
-- Pi：待确认（等 Pi 插件 API 文档）
+- Pi：`pi.on("before_agent_start")` 注入、`pi.on("agent_end")` 收尾检查、`pi.on("session_start")` 起报
+
+细节、凭据口径、超时与「小模型自拍板」护栏见 `plugin/pi/README.md`。
