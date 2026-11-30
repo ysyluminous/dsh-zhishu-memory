@@ -106,3 +106,17 @@ Buffers 全 shared hit（不是 IO、不是解析）。
 这不是「谁错」，是 `3*tw + dw`（标题 3 倍、描述 1 倍）与 `word_similarity + density`
 两套打分**没有对齐**。在决定「统一还是明确分工」之前，先按这组数走；**不许在量出来之前动权重**。
 出处：`service.py:395-454`（`_personal_score_and_match`）、`:3472`（`3.0*tw + dw`）。
+
+## 六、注入 3 条落在对方 top10 的比例（2026-11-30，比 top1 严格一致更贴近体感）
+
+| 样本 | gate top3 落在 search top10 | search top3 落在 gate top10 |
+|---|---|---|
+| 定锚 40 | **30.7%** | **25.4%** |
+| 固定集 v1（15） | 71.1% | 75.6% |
+| 定锚 长 query(≥150) | **24.4%** | **22.2%** |
+
+长 query 只有约 1/4 重叠——用户查同一个问题时，gate 注入的 3 条和 /search 看到的 10 条基本不是一批。
+这比 top1 严格一致率（长 query 10%）更贴近体感，也说明差异主要在**召回层**（fast 只比 title+desc、
+search 比 title+body），不只是排序权重。
+
+出处：`service.py:3377-3488`（`_fast_index`/`_fast_docs`）、`:549-588`（`search_personal`）、`:395-454`（打分）。
