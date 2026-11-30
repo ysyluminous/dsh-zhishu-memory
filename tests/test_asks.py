@@ -44,7 +44,8 @@ GOOD = {
 def check_clean() -> None:
     fields, err = ak.clean_ask(GOOD)
     ok("五段齐全通过", fields is not None and err == "")
-    ok("默认 10 分钟超时", fields and fields["due_minutes"] == 10)
+    # 2026-11-29 卡81批注：10 分钟实测全部超时零答复，默认改 60 分钟；断言跟随常量不再写死
+    ok("默认 60 分钟超时", fields and fields["due_minutes"] == ak._DEFAULT_DUE_MINUTES == 60)
     ok("默认上看板卡", fields and fields["with_card"] is True)
     ok("缺省 priority=中15", fields and fields["priority"] == 15)
 
@@ -136,8 +137,21 @@ def check_bands_window() -> None:
     ok("时段外给出下一段起点", st["in_window"] is False and st["next_start"].endswith("14:30"))
 
 
+def check_restore_gate() -> None:
+    """复提闸门（2026-11-29 实测 bug：defer 有去无回，卡永远停在「需要关注」）。"""
+    def loc(h: int, m: int) -> datetime:
+        return datetime(2026, 11, 30, h, m) - ww.TZ_OFFSET
+
+    ok("上午 09:30 放行复提", ak.restore_gate(ww.to_local(loc(9, 30))) is True)
+    ok("晚上 21:40 放行复提", ak.restore_gate(ww.to_local(loc(21, 40))) is True)
+    ok("凌晨 03:00 不复提不催", ak.restore_gate(ww.to_local(loc(3, 0))) is False)
+    ok("12:00 空隙不复提", ak.restore_gate(ww.to_local(loc(12, 0))) is False)
+    ok("22:00 端点仍放行", ak.restore_gate(ww.to_local(loc(22, 0))) is True)
+
+
 def main() -> int:
-    for fn in (check_clean, check_card_detail, check_key, check_option_keys, check_bands_window):
+    for fn in (check_clean, check_card_detail, check_key, check_option_keys, check_bands_window,
+               check_restore_gate):
         print(f"== {fn.__name__}")
         fn()
     print(f"\n{'FAIL ' + ', '.join(FAILS) if FAILS else 'ALL PASS'}")

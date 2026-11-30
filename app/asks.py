@@ -3,7 +3,8 @@
 规则口径：
 - 五段式（cloud/owner/20261128-68345f4e.md）：决策标题 / 决策描述 / 决策选项 / 选项优缺点 /
   客观推荐选项，缺一段不算交付；一次只发一条，按 priority 大的先发。
-- 超时（默认 10 分钟）没人回 → 只挂起（deferred，卡移「需要关注」），AI 转做不需决策的事；
+- 超时（默认 60 分钟）没人回 → 只挂起（deferred，卡移「需要关注」），AI 转做不需决策的事；
+  挂起到期由复提闸门放回「等你处理」（restore_due_asks，随 defer 一并跑，时段外不放行）；
   删数据 / 花钱 / 改行为这类高风险项永不自动执行（挂起不会替你拍板）。
 - 拍板双路：面板「等你处理」卡片（只认登录会话）；MCP 工具（用户对任何 AI 说一句也行）。
   答复落 mem.ask，AI 侧用 ask_pending / ask_answer 接盘，确认后进记忆条目。
@@ -49,7 +50,8 @@ _OPTION_KEYS = ("A", "B", "C", "D", "E", "F")
 _TITLE_MAX = 200
 _BODY_MAX = 4000
 _NOTE_MAX = 2000
-_DEFAULT_DUE_MINUTES = 10
+_DEFAULT_DUE_MINUTES = 60  # 2026-11-29 改（卡 81 / ask-9 批注「60 分钟不回自动挂起」）：
+# 台账实测 10 分钟内 10 条请示全部超时、零答复，10 分钟用户根本来不及回。
 
 
 def _qs(request: Request, key: str, default: str = "") -> str:
@@ -168,7 +170,7 @@ def _due_at(minutes: int) -> tuple[Any, bool, str]:
     """到期时刻：从库里的 now 起算；落在时段外就顺延到下一个时段起点。
 
     时段外催没有意义（凌晨三点推「需要关注」等于在他不看的屏幕上刷屏），
-    所以 10 分钟倒计时只在 上午9:00-11:30 / 下午14:30-17:30 / 晚上19:00-22:00 内跑。
+    所以 60 分钟倒计时只在 上午9:00-11:30 / 下午14:30-17:30 / 晚上19:00-22:00 内跑。
     """
     now_row = _one("select now() as n")
     base = now_row["n"] if now_row else datetime.now(timezone.utc)
@@ -191,8 +193,8 @@ def card_detail_of(fields: dict[str, Any]) -> str:
                 for o in fields["options"]
             ],
             f"【客观推荐】\n{fields['recommend']}",
-            "拍板：在详情里选 A/B/C/D，可写批注，点「确认入库」。"
-            f"{fields['due_minutes']} 分钟不回自动挂起，AI 转做不需决策的事。",
+            "拍板：在详情里选 A/B/C/D，可写批注，点「确认入库」。",
+            f"拍板：{fields['due_minutes']} 分钟不回自动挂起，AI 转做不需决策的事。",
         ]
     )
 
@@ -321,8 +323,75 @@ def ack_ask(user: str, ident: str, note: str) -> dict[str, Any]:
     return {"ok": True, "row": row}
 
 
+def restore_gate(local_dt: datetime) -> bool:
+    """复提闸门：只有用户在线的时段才把挂起项放回「等你处理」。
+
+    挂起时 deferred_until 已经顺延到时段起点，所以时段外一律不放行——
+    凌晨三点到期的请示等到早上 09:00 一起回来，不在他不在的屏幕上刷屏。
+    """
+    return ww.in_window(local_dt)
+
+
+def restore_due_asks(user: str, actor: str, at: datetime | None = None) -> tuple[list[int], str]:
+    """挂起到期的请示复提（2026-11-29 卡 84 实测 bug：defer 有去无回）。
+
+    deferred 且 deferred_until 已到期 → 恢复 pending、卡回「等你处理」、写一条 restore 事件。
+    历史那两次复提（卡 77 / 事件 86、99）是 OpenCode 手工补的，库里从来没有自动路径。
+    时段外直接返回空，不恢复也不催。
+
+    at 为注入时钟（自测用，传 UTC）：缺省取库里的 now()，生产调用不传。
+    """
+    if at is None:
+        now_row = _one("select now() as n")
+        base = now_row["n"] if now_row else datetime.now(timezone.utc)
+    else:
+        base = at if at.tzinfo else at.replace(tzinfo=ww.TZ_OFFSET)
+    local = ww.to_local(base)
+    if not restore_gate(local):
+        return [], local.strftime("%m-%d %H:%M")
+    rows = _rows(
+        f"""select id, ask_key, card_id, priority, title,
+                  {_TS.format(col='deferred_until')} as deferred_until
+             from mem.ask
+            where user_id = %s and status = 'deferred' and deferred_until <= %s::timestamptz
+            order by priority desc, deferred_until""",
+        (user, base.astimezone(timezone.utc) if base.tzinfo else base),
+    )
+    if not rows:
+        return [], local.strftime("%m-%d %H:%M")
+
+    ids: list[int] = []
+    for r in rows:
+        row = _one(
+            """update mem.ask set
+                 status = 'pending', deferred_until = null, updated_at = now()
+               where id = %s and status = 'deferred'
+               returning id, ask_key""",
+            (r["id"],),
+        )
+        if not row:
+            continue
+        ids.append(int(r["id"]))
+        if r.get("card_id"):
+            move_card(user, {"id": r["card_id"], "col": "waiting",
+                             "blocked_reason": f"挂起至 {r.get('deferred_until') or '—'} 已到期，复提"},
+                      actor)
+        audit(user_id=user, card_id=r.get("card_id"), card_key=r["ask_key"], action="restore",
+              from_col="attention", to_col="waiting", actor=actor,
+              note=f"挂起到期复提（挂起至 {r.get('deferred_until') or '—'}）",
+              payload={"ask_key": r["ask_key"], "ask_id": r["id"],
+                       "deferred_until": r.get("deferred_until"),
+                       "title": (r.get("title") or "")[:200]})
+    log.info("请示复提 %s 条 actor=%s", len(ids), actor)
+    return ids, local.strftime("%m-%d %H:%M")
+
+
 def defer_asks(user: str, ident: str, minutes: int, actor: str) -> dict[str, Any]:
-    """到期没人回：只挂起，卡移「需要关注」并写卡点，绝不代替用户做动作。"""
+    """到期没人回：只挂起，卡移「需要关注」并写卡点，绝不代替用户做动作。
+
+    顺带把上一轮到期的挂起项复提回来（restore_due_asks），挂起这才算真正闭合。
+    """
+    restored, _stamp = restore_due_asks(user, actor)
     ident = (ident or "").strip()
     if ident:
         rows = _rows(
@@ -337,7 +406,7 @@ def defer_asks(user: str, ident: str, minutes: int, actor: str) -> dict[str, Any
             (user,),
         )
     if not rows:
-        return {"ok": True, "deferred": 0, "ids": []}
+        return {"ok": True, "deferred": 0, "ids": [], "restored": restored}
 
     ids = [r["id"] for r in rows]
     due, _moved, _note = _due_at(minutes)
@@ -352,8 +421,8 @@ def defer_asks(user: str, ident: str, minutes: int, actor: str) -> dict[str, Any
         if r.get("card_id"):
             move_card(user, {"id": r["card_id"], "col": "attention",
                              "blocked_reason": f"请示超时没人拍板，挂起到 {_note} 复提"}, actor)
-    log.info("请示挂起 %s 条 actor=%s", len(ids), actor)
-    return {"ok": True, "deferred": len(ids), "ids": ids, "minutes": minutes}
+    log.info("请示挂起 %s 条 复提 %s 条 actor=%s", len(ids), len(restored), actor)
+    return {"ok": True, "deferred": len(ids), "ids": ids, "restored": restored, "minutes": minutes}
 
 
 def pending_asks(user: str, limit: int = 10) -> list[dict[str, Any]]:
@@ -599,7 +668,7 @@ def register_asks_tools(mcp, need_user) -> None:  # noqa: ANN001
 
     @mcp.tool
     def ask(title: str, body: str, options: str, recommend: str, priority: str = "中",
-            due_minutes: int = 10, source: str = "", anchor: str = "") -> dict[str, Any]:
+            due_minutes: int = _DEFAULT_DUE_MINUTES, source: str = "", anchor: str = "") -> dict[str, Any]:
         """向上请示（五段式，强制）：建一条待拍板请示，同时在看板「等你处理」开卡。
 
         格式硬要求（cloud/owner/20261128-68345f4e.md）：title=决策标题（通俗一句话）、
@@ -609,7 +678,7 @@ def register_asks_tools(mcp, need_user) -> None:  # noqa: ANN001
         priority 用用户看板的档位名：紧急30 / 高20 / 中15 / 低10 / 卡点11 / 阻塞11
         （用户 2026-11-29 口径，app/work_window.py），也可给 0~1000 的数字，缺省「中」。
         一次只发一条：pending 里 priority 大的先呈报，其余压着别发。
-        due_minutes 默认 10：到点用户没回，只挂起（ask_defer），AI 转做不需决策的事；
+        due_minutes 默认 60：到点用户没回，只挂起（ask_defer），AI 转做不需决策的事；
         倒计时只在时段内跑（上午9:00-11:30 / 下午14:30-17:30 / 晚上19:00-22:00），
         时段外自动顺延到下一个时段起点，凌晨不催；
         删数据 / 花钱 / 改行为这类高风险项永不自动执行。
@@ -663,6 +732,8 @@ def register_asks_tools(mcp, need_user) -> None:  # noqa: ANN001
         """超时挂起：ask_key 留空时挂起所有已过 due_at 的 pending，卡移「需要关注」并写卡点。
 
         只挂起、不代做动作。复提时刻自动顺延到下一个时段起点（时段外不催）。
+        本调用顺带复提：上一轮挂起且 deferred_until 已到期的请示恢复 pending、卡回「等你处理」、
+        写 restore 事件；返回体的 restored 就是这一批 id（时段外恒为空）。
         """
         user = need_user()
         return defer_asks(user["id"], ask_key, minutes, "mcp")
