@@ -267,6 +267,25 @@ def _legacy_terms(q: str) -> list[str]:
     return [t for t in _TERM_SPLIT.split(q.strip()) if t.strip()][:_MAX_TERMS]
 
 
+def _is_noise_digit_term(t: str) -> bool:
+    """1-2 位纯数字 gram：长 query 里「P1 / 23:30 / 11-14」切出来的碎片。
+
+    它们 idf 低、几乎每篇都命中（日期、编号），在 cover 分子分母里都是纯噪声——
+    #01 实测：错误文档靠 1/2/3/30/23 五个数字 gram 把 dw 堆到 1.38 就过了门槛。
+    """
+    return t.isdigit() and len(t) <= 2
+
+
+def _is_code_query(q: str) -> bool:
+    """query 本身是编号/日期查询时，数字必须保留。
+
+    判据：去掉数字与标点后剩下的字符 < 6 个。例如 `41012`、`11-14`、`P1`、`2026-11-14 17:20`。
+    审计和复盘天天搜日期编号，一刀切过滤会把精确命中打掉——这条例外写进 runbook。
+    """
+    rest = re.sub(r"[0-9\s\-_/.:：,，。;；、|()（）\[\]【】]+", "", q or "")
+    return len(rest) < 6
+
+
 def _gram_terms(q: str) -> list[str]:
     """中文按 2-gram 切（2026-11-16 P1）：旧行为把整句当一个 term 做 ilike，必 0 条。"""
     terms: list[str] = []
@@ -286,6 +305,11 @@ def _gram_terms(q: str) -> list[str]:
             continue
         seen.add(w.lower())
         terms.append(w)
+    # 数字碎片先过滤再截 12，让有效词占满预算（不是先截再滤，否则白截）
+    if not _is_code_query(q):
+        cleaned = [t for t in terms if not _is_noise_digit_term(t)]
+        if cleaned:  # 滤完不能为空，否则回退
+            terms = cleaned
     return terms[:_GRAM_LIMIT]
 
 
