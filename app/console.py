@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -58,17 +59,31 @@ def _one(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
     return got[0] if got else None
 
 
+# 管理面（面向人）的参数辅助函数：非法值静默取默认，**不**回 400。
+# 2026-11-30 定：页面弹 400 只是让用户看一行英文错误，收益为零；
+# 但保留默认也要留痕——非法值被忽略时记一行 warn（参数名 + 收到值）。
+_log = logging.getLogger("dsh-zhishu-memory.console")
+
+
 def _limit(request: Request, default: int = 50, cap: int = 200) -> int:
+    raw = request.query_params.get("limit")
+    if raw is None or raw == "":
+        return max(1, min(default, cap))
     try:
-        return max(1, min(int(request.query_params.get("limit", default)), cap))
+        return max(1, min(int(raw), cap))
     except (TypeError, ValueError):
+        _log.warning("console 参数非法已忽略：limit=%r，用默认 %d", raw, default)
         return default
 
 
 def _offset(request: Request) -> int:
+    raw = request.query_params.get("offset")
+    if raw is None or raw == "":
+        return 0
     try:
-        return max(0, int(request.query_params.get("offset", 0)))
+        return max(0, int(raw))
     except (TypeError, ValueError):
+        _log.warning("console 参数非法已忽略：offset=%r，用默认 0", raw)
         return 0
 
 
