@@ -112,6 +112,33 @@ def _fail(exc: BaseException, status_code: int = 400) -> JSONResponse:
     )
 
 
+class _ParamError(ValueError):
+    """查询参数非法。端点层统一转 400 并指明参数名——调用方传错参数不许算服务故障。"""
+
+
+def _qint(request: Request, name: str, default: int,
+          lo: int | None = None, hi: int | None = None) -> int:
+    """取整数查询参数：缺省/空串用默认值，非法值抛 _ParamError（→ 400）。
+
+    2026-11-30 工单「参数错误一律 400」：以前 `int(request.query_params.get(...))`
+    遇到 `?limit=abc` 直接 ValueError → 500；有 try 的分支则静默改成默认值，
+    两种都不对——调用方看不出自己传错了。上限/下限越界同样按参数错误回 400。
+    """
+    raw = request.query_params.get(name)
+    if raw is None or raw == "":
+        v = default
+    else:
+        try:
+            v = int(raw)
+        except (TypeError, ValueError):
+            raise _ParamError(f"参数 {name} 必须是整数（收到 {raw!r}）")
+    if lo is not None and v < lo:
+        raise _ParamError(f"参数 {name} 不能小于 {lo}（收到 {v}）")
+    if hi is not None and v > hi:
+        raise _ParamError(f"参数 {name} 不能大于 {hi}（收到 {v}）")
+    return v
+
+
 def _key_from_headers() -> str | None:
     try:
         headers = get_http_headers()
@@ -384,7 +411,10 @@ async def http_search(request: Request) -> JSONResponse:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     q = request.query_params.get("q", "")
     scope = request.query_params.get("scope", "auto")
-    limit = int(request.query_params.get("limit", "10"))
+    try:
+        limit = _qint(request, "limit", 10, lo=1)
+    except _ParamError as e:
+        return _fail(e)
     # include_history：版本管理 B 档的「把被接替的旧条放回来」，默认不出（2026-11-29）。
     hist = request.query_params.get("include_history", "") in ("1", "true", "True", "yes")
     return JSONResponse(await asyncio.to_thread(
@@ -581,8 +611,11 @@ async def http_related(request: Request) -> JSONResponse:
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     node_id = request.query_params.get("id", "")
-    depth = int(request.query_params.get("depth", "1"))
-    limit = int(request.query_params.get("limit", "20"))
+    try:
+        depth = _qint(request, "depth", 1, lo=1)
+        limit = _qint(request, "limit", 20, lo=1)
+    except _ParamError as e:
+        return _fail(e)
     return JSONResponse(await asyncio.to_thread(service.related, user["id"], node_id, depth, limit))
 
 
@@ -687,11 +720,15 @@ async def http_queue(request: Request) -> JSONResponse:
     user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
+    try:
+        limit = _qint(request, "limit", 50, lo=1)
+    except _ParamError as e:
+        return _fail(e)
     return JSONResponse(await asyncio.to_thread(
         service.queue_list, user["id"],
         request.query_params.get("status", ""),
         request.query_params.get("source_type", ""),
-        int(request.query_params.get("limit", "50")),
+        limit,
     ))
 
 
@@ -858,12 +895,16 @@ async def http_conversations(request: Request) -> JSONResponse:
     user = _user_of(request)
     if not user:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
+    try:
+        limit = _qint(request, "limit", 50, lo=1)
+    except _ParamError as e:
+        return _fail(e)
     return JSONResponse(await asyncio.to_thread(
         service.conv_list,
         request.query_params.get("since", "24h"),
         request.query_params.get("until", ""),
         request.query_params.get("source", ""),
-        int(request.query_params.get("limit", "50")),
+        limit,
     ))
 
 
@@ -898,12 +939,14 @@ async def http_conversation_get(request: Request) -> JSONResponse:
             request.query_params.get("id", ""),
             request.query_params.get("since", ""),
             request.query_params.get("until", ""),
-            int(request.query_params.get("limit", "100")),
-            int(request.query_params.get("offset", "0")),
+            _qint(request, "limit", 100, lo=1),
+            _qint(request, "offset", 0, lo=0),
             request.query_params.get("compact", "").lower() in ("1", "true", "yes", "on"),
             request.query_params.get("keyword", ""),
-            int(request.query_params.get("max_chars", "20000")),
+            _qint(request, "max_chars", 20000, lo=1),
         ))
+    except _ParamError as e:
+        return _fail(e)  # 参数错误一律 400，不再混进 404
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=404)
 
@@ -1454,9 +1497,9 @@ async def http_sessions(request: Request) -> JSONResponse:
 
         state = str(request.query_params.get("state") or "")
         try:
-            limit = int(request.query_params.get("limit") or 50)
-        except (TypeError, ValueError):
-            limit = 50
+            limit = _qint(request, "limit", 50, lo=1)
+        except _ParamError as e:
+            return _fail(e)
         return JSONResponse(await asyncio.to_thread(_sessions.list_sessions, state, limit))
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
@@ -1629,9 +1672,9 @@ async def http_actions_log(request: Request) -> JSONResponse:
 
         aid = str(request.query_params.get("action") or "")
         try:
-            limit = int(request.query_params.get("limit") or 50)
-        except (TypeError, ValueError):
-            limit = 50
+            limit = _qint(request, "limit", 50, lo=1)
+        except _ParamError as e:
+            return _fail(e)
         return JSONResponse(await asyncio.to_thread(_actions.logs, aid, limit))
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
