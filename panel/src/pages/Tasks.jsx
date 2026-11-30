@@ -47,6 +47,41 @@ const parseJSON = (v) => {
   try { return JSON.parse(v); } catch { return null; }
 };
 
+// ── 每列的业务状态 tab（真实数据：ask=answered/deferred/cancelled，验收=pass/reject，col=done/attention/closed）──
+// 一条卡只落一个状态；默认第一项。列表接口不返回 ask.status，用 col + closed + 标记推断（新后端补 ask_status 后自动优先）。
+const STATES = {
+  idea:   [{ key: 'pending', label: '待拆' }, { key: 'answered', label: '已落地' }, { key: 'closed', label: '已关闭' }],
+  decide: [{ key: 'pending', label: '待决策' }, { key: 'deferred', label: '已挂起' },
+           { key: 'answered', label: '已完成' }, { key: 'cancelled', label: '已取消' }, { key: 'closed', label: '已关闭' }],
+  accept: [{ key: 'pending', label: '待验收' }, { key: 'pass', label: '已通过' },
+           { key: 'reject', label: '已打回' }, { key: 'closed', label: '已关闭' }],
+  ai:     [{ key: 'pending', label: '进行中' }, { key: 'deferred', label: '需要关注' },
+           { key: 'answered', label: '已完成' }, { key: 'closed', label: '已关闭' }],
+};
+function stateOf(r, section) {
+  if (r.closed) return 'closed';
+  const br = String(r.blocked_reason || '');
+  const ar = parseJSON(r.accept_result);
+  // 新后端若补了 ask_status / accept_verdict 就优先用真值
+  if (r.ask_status === 'cancelled') return 'cancelled';
+  if (r.ask_status === 'deferred' || r.gate === 'deferred') return 'deferred';
+  if (r.ask_status === 'answered') return 'answered';
+  if (r.accept_verdict || ar?.verdict) {
+    const v = r.accept_verdict || ar.verdict;
+    return v === 'pass' ? 'pass' : v === 'reject' ? 'reject' : 'pending';
+  }
+  if (section === 'accept') {
+    if (br.includes('【验收通过】')) return 'pass';
+    if (br.includes('【验收打回】')) return 'reject';
+    return 'pending';
+  }
+  if (r.col === 'done') return 'answered';
+  if (r.col === 'attention') return 'deferred';
+  return 'pending';
+}
+const stateLabel = (section, key) =>
+  (STATES[section] || STATES.ai).find((s) => s.key === key)?.label || key;
+
 const BANDS = [[30, '紧急'], [20, '高'], [15, '中'], [11, '卡点·阻塞'], [10, '低']];
 const bandOf = (p) => {
   const n = Number(p) || 0;
@@ -199,10 +234,10 @@ export default function Tasks() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // 每列独立页码 + 打开/已关闭状态（列 key 稳定：视图+栏位）
+  // 每列独立页码 + 业务状态（列 key 稳定：视图+栏位）
   const [pages, setPages] = useState({});
   const [statuses, setStatuses] = useState({});
-  const statusOf = (key) => statuses[key] || 'open';
+  const statusOf = (key, section) => statuses[key] || STATES[section][0].key;
   const setStatus = (key, val) => {
     setStatuses((v) => ({ ...v, [key]: val }));
     setPages((v) => ({ ...v, [key]: 1 })); // 切状态回第一页
@@ -444,30 +479,43 @@ export default function Tasks() {
     </div>
   );
 
-  // 状态切换小控件：打开 / 已关闭，各自带数量。
-  const statusSwitch = (key, openN, closedN) => (
-    <Segmented size="small" value={statusOf(key)} onChange={(v) => setStatus(key, v)}
-      options={[
-        { value: 'open', label: `打开 ${openN}` },
-        { value: 'closed', label: `已关闭 ${closedN}` },
-      ]} />
-  );
+  // 业务状态 tab：按该列真实状态列出，每个带数量；默认第一个（待决策/待拆/待验收/进行中）。
+  const statusSwitch = (key, section, list) => {
+    const cur = statusOf(key, section);
+    return (
+      <div style={{ display: 'flex', gap: 3, flexWrap: 'wrap', marginLeft: 'auto' }}>
+        {STATES[section].map((s) => {
+          const n = list.filter((r) => stateOf(r, section) === s.key).length;
+          const on = cur === s.key;
+          return (
+            <button key={s.key} type="button" onClick={() => setStatus(key, s.key)}
+              style={{
+                border: `1px solid ${on ? PRI : LINE}`, borderRadius: 12,
+                background: on ? PRI : 'transparent', color: on ? '#fff' : MUTED,
+                fontSize: 11, padding: '2px 9px', cursor: 'pointer', lineHeight: 1.6,
+              }}>
+              {s.label} {n}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
 
-  // 可拖放栏（AI 台三栏 + 我的台决策/验收之间）：默认只看打开，切「已关闭」看归档。
+  // 通用列：按业务状态过滤 + 排序 + 分页；非 pending 状态不接受拖放。
   const column = (col, list, section, title) => {
     const key = `${view}:${col}`;
-    const open = list.filter((r) => !r.closed);
-    const closed = list.filter((r) => !!r.closed);
-    const shown = statusOf(key) === 'closed' ? closed : open;
-    const info = pageInfo(`${key}:${statusOf(key)}`, shown);
-    const closedMode = statusOf(key) === 'closed';
+    const st = statusOf(key, section);
+    const shown = list.filter((r) => stateOf(r, section) === st);
+    const info = pageInfo(`${key}:${st}`, shown);
+    const frozen = st !== STATES[section][0].key;
     return (
       <div key={col}
-        onDragOver={(e) => { e.preventDefault(); if (!closedMode) setOver(col); }}
+        onDragOver={(e) => { e.preventDefault(); if (!frozen) setOver(col); }}
         onDragLeave={() => setOver((v) => (v === col ? '' : v))}
         onDrop={(e) => {
           e.preventDefault(); setOver('');
-          if (closedMode) return; // 已关闭列表不接受拖放
+          if (frozen) return;
           const r = drag; setDrag(null);
           if (r && r.col !== col) moveTo(r, col);
         }}
@@ -480,30 +528,31 @@ export default function Tasks() {
           <span style={{ width: 8, height: 8, borderRadius: 4, background: DOT[col], display: 'inline-block' }} />
           <span style={{ fontSize: 15, color: TEXT, fontWeight: 600 }}>{title || LABEL[col]}</span>
           <span style={metaStyle}>{info.total}{info.total > PAGE_SIZE ? ` · 第${info.page}/${info.pageCount}页` : ''}</span>
-          <span style={{ marginLeft: 'auto' }}>{statusSwitch(key, open.length, closed.length)}</span>
-          {col === 'review' && !closedMode ? (
+          {col === 'review' && !frozen ? (
             <Button size="small" onClick={() => setAcceptOpen(true)}>+ 加待验收</Button>
           ) : null}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+          {statusSwitch(key, section, list)}
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minHeight: 0 }}>
           {info.total === 0 ? (
             <div style={{ ...metaStyle, padding: '12px 2px' }}>
-              {closedMode ? '没有已关闭的卡' : col === 'done' && recentDone ? '近 7 天没有完成的卡；关掉「近 7 天」看全部' : '这一栏是空的'}
+              {st === 'closed' ? '没有已关闭的卡' : `${stateLabel(section, st)}：空`}
             </div>
           ) : info.slice.map((r) => card(r, section))}
         </div>
-        {pager(`${key}:${statusOf(key)}`, info, true)}
+        {pager(`${key}:${st}`, info, true)}
       </div>
     );
   };
 
-  // 思路列：不接拖放（plan 不是看板栏位），同样排序 + 分页 + 打开/已关闭切换。
+  // 思路列：不接拖放（plan 不是看板栏位），同样业务状态 tab + 排序 + 分页。
   const ideaColumn = () => {
     const key = `${view}:plan`;
-    const open = groups.me.idea.filter((r) => !r.closed);
-    const closed = groups.me.idea.filter((r) => !!r.closed);
-    const shown = statusOf(key) === 'closed' ? closed : open;
-    const info = pageInfo(`${key}:${statusOf(key)}`, shown);
+    const st = statusOf(key, 'idea');
+    const shown = groups.me.idea.filter((r) => stateOf(r, 'idea') === st);
+    const info = pageInfo(`${key}:${st}`, shown);
     return (
       <div style={{
         background: SOFT, border: `1px solid ${LINE}`, borderRadius: 8, padding: 10,
@@ -512,14 +561,16 @@ export default function Tasks() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
           <span style={{ width: 8, height: 8, borderRadius: 4, background: DOT.plan, display: 'inline-block' }} />
           <span style={metaStyle}>{info.total}{info.total > PAGE_SIZE ? ` · 第${info.page}/${info.pageCount}页` : ''}</span>
-          <span style={{ marginLeft: 'auto' }}>{statusSwitch(key, open.length, closed.length)}</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+          {statusSwitch(key, 'idea', groups.me.idea)}
         </div>
         {info.total === 0 ? (
           <div style={{ ...metaStyle, padding: '12px 2px' }}>
-            {statusOf(key) === 'closed' ? '没有已关闭的思路' : '还没记思路。用上面「快速记一条」写一句。'}
+            {st === 'pending' ? '还没记思路。用上面「快速记一条」写一句。' : `${stateLabel('idea', st)}：空`}
           </div>
         ) : info.slice.map((r) => card(r, 'idea'))}
-        {pager(`${key}:${statusOf(key)}`, info, true)}
+        {pager(`${key}:${st}`, info, true)}
       </div>
     );
   };
