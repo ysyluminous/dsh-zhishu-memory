@@ -3462,16 +3462,24 @@ def gate_fast(query: str, user_id: str, source: str = "gate", conversation_id: s
     lap = _lap("ingest", lap)
 
     proj: dict[str, Any] = {"matched": False, "project": "", "reads": []}
+    # 2026-11-30（P1）：降级必须显性化。以前每个 section 都是 `except: []`，
+    # 组件一失败就变成「没有相关记忆」，检索质量指标系统性偏低且无法归因。
+    degraded: list[dict[str, str]] = []
+
+    def _degrade(section: str, exc: Exception) -> None:
+        degraded.append({"section": section, "error": f"{type(exc).__name__}: {exc}"[:160]})
+
     try:
         proj = _projects.match(q)
-    except Exception:
-        pass
+    except Exception as exc:
+        _degrade("project", exc)
     _lap("project", lap)
 
     rules: list[dict[str, Any]] = []
     try:
         rules = _gate_rule_items(user_id, q, proj.get("project") or "")
-    except Exception:
+    except Exception as exc:
+        _degrade("rules", exc)
         rules = []
     lap = _lap("rules", lap)
 
@@ -3482,18 +3490,34 @@ def gate_fast(query: str, user_id: str, source: str = "gate", conversation_id: s
             issue = nav["issues"][0]
             try:
                 _issues.note_nav_hit(conversation_id, issue.get("issue_id") or "", q)
-            except Exception:
-                pass
-    except Exception:
+            except Exception as exc:
+                _degrade("issue.note_nav_hit", exc)
+    except Exception as exc:
+        _degrade("issue", exc)
         issue = None
     lap = _lap("issue", lap)
 
     docs: list[dict[str, Any]] = []
     try:
         docs = _fast_docs(user_id, q, k=max(3, min(limit, 5)))
-    except Exception:
+    except Exception as exc:
+        _degrade("docs", exc)
         docs = []
     lap = _lap("docs", lap)
+
+    # 索引状态快照（2026-11-30 要）：空召回到底是「真没料」还是「索引没建好/查询失败」，
+    # 必须随每轮结果一起回传，事后不用猜时序。
+    index_state: dict[str, Any] = {"ready": False, "docs": 0, "age_ms": None}
+    try:
+        cache = _fast_index(user_id)
+        index_state = {
+            "ready": bool(cache.get("rows")),
+            "docs": int(cache.get("count") or len(cache.get("rows") or [])),
+            "age_ms": int(max(0.0, time.monotonic() - float(cache.get("at") or 0.0)) * 1000),
+        }
+    except Exception as exc:
+        index_state = {"ready": False, "docs": 0, "age_ms": None,
+                       "error": f"{type(exc).__name__}: {exc}"[:120]}
 
     shown_rules = rules[:_FAST_RULE_MAX]
     lines: list[str] = [
@@ -3566,6 +3590,8 @@ def gate_fast(query: str, user_id: str, source: str = "gate", conversation_id: s
         "recall_mode": "fast_index", "fallback_used": False,
         "extract_hint": extract_hint, "stale_writeback": bool(stale),
         "results": docs, "context": context, "latency_ms": latency, "stage_ms": stages,
+        "degraded": degraded, "index": index_state,
+        "partial": bool(degraded),
         "protocol": "gate(fast) 只出索引 → 需要正文再 doc_get(path) → 收尾 remember + review(pass)",
         "project_reads": {k: proj.get(k) for k in ("matched", "project", "hits", "reads")},
     }

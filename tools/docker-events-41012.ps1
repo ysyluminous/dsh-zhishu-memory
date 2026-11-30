@@ -33,6 +33,8 @@ $log = Join-Path $repo 'logs\docker-events-41012.jsonl'
 $stateFile = Join-Path $repo 'logs\.container-state.json'
 $driftStateFile = Join-Path $repo 'logs\.code-drift-state.json'
 $driftTool = Join-Path $repo 'tools\check_code_drift.py'
+$lifecycle = Join-Path $repo 'logs\lifecycle-41012.jsonl'
+$restartsLog = Join-Path $repo 'logs\restarts.log'
 $python = $null
 $pyCmd = Get-Command python -ErrorAction SilentlyContinue
 if ($pyCmd) { $python = $pyCmd.Source }
@@ -41,6 +43,51 @@ $containers = @('zhishu-mem-app', 'zhishu-mem-pg', 'zhishu-mem-panel', 'zhishu-q
 function Append-Line($obj) {
     [IO.File]::AppendAllText($log, ((ConvertTo-Json -Compress -Depth 6 -InputObject $obj) + "`n"),
         [Text.UTF8Encoding]::new($false))
+}
+
+# ── 未登记重启检测（2026-11-30 定：用机制代替自觉）───────────────
+# 读 lifecycle-41012.jsonl 里每一行 start，去 logs/restarts.log 找同一时刻的登记；
+# 找不到就写一条 unregistered-restart，并在之后每个心跳里重复，直到有人补登记。
+# 为什么：11-26 19:27、11-27 三次、11-28 两次、11-29 十二次，两天零登记，人盯不住。
+function Get-RegisteredStamps {
+    $set = @{}
+    if (-not (Test-Path $restartsLog)) { return $set }
+    foreach ($line in [IO.File]::ReadAllLines($restartsLog, [Text.Encoding]::UTF8)) {
+        if ($line -match '^\s*(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})') {
+            $set[($matches[1] + ' ' + $matches[2])] = $true
+        }
+    }
+    return $set
+}
+
+function Get-UnregisteredStarts([int]$Tail = 80, [int]$ToleranceSeconds = 180) {
+    $out = @()
+    if (-not (Test-Path $lifecycle)) { return $out }
+    $registered = Get-RegisteredStamps
+    $lines = [IO.File]::ReadAllLines($lifecycle, [Text.Encoding]::UTF8)
+    $start = [Math]::Max(0, $lines.Count - $Tail)
+    for ($i = $start; $i -lt $lines.Count; $i++) {
+        $ln = $lines[$i]
+        if (-not $ln -or $ln -notmatch '"event":\s*"start"') { continue }
+        try { $rec = $ln | ConvertFrom-Json } catch { continue }
+        $at = [string]$rec.at
+        if (-not $at -or -not ($at -match '^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})')) { continue }
+        $stamp = $matches[1] + ' ' + $matches[2] + ':' + $matches[3] + ':' + $matches[4]
+        $dt = [datetime]::ParseExact($stamp, 'yyyy-MM-dd HH:mm:ss', $null)
+        $hit = $false
+        foreach ($k in $registered.Keys) {
+            $kd = [datetime]::ParseExact($k, 'yyyy-MM-dd HH:mm:ss', $null)
+            if ([Math]::Abs(($kd - $dt).TotalSeconds) -le $ToleranceSeconds) { $hit = $true; break }
+        }
+        if (-not $hit) {
+            $out += [ordered]@{
+                at = $at; code_sha = [string]$rec.code_sha; container = [string]$rec.container
+                image = [string]$rec.image; form = [string]$rec.form
+                minutes_since = [int][Math]::Round(((Get-Date) - $dt).TotalMinutes)
+            }
+        }
+    }
+    return $out
 }
 
 function Get-State($name) {
@@ -139,10 +186,22 @@ while ($true) {
     [IO.File]::WriteAllText($driftStateFile, (ConvertTo-Json -Compress -InputObject ([ordered]@{ status = $drift.status; diff = $diffKey })),
         [Text.UTF8Encoding]::new($false))
 
+    # 未登记重启：每轮都重扫最近的 start，直到 restarts.log 出现对应登记为止
+    $unreg = @(Get-UnregisteredStarts)
+    foreach ($u in $unreg) {
+        Append-Line ([ordered]@{
+            ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); event = 'unregistered-restart';
+            started_at = $u.at; code_sha = $u.code_sha; container = $u.container;
+            image = $u.image; form = $u.form; minutes_since = $u.minutes_since;
+            need = 'logs/restarts.log 补一行（时间对上即可，±3 分钟内算已登记）'
+        })
+    }
+
     Append-Line ([ordered]@{
         ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); event = 'collector-poll'; changes = $changed;
         code = $drift.status; container_sha = $drift.container_sha; git_sha = $drift.git_sha;
-        git_head = $drift.head; diff_files = @($drift.diff_files); code_error = $drift.error
+        git_head = $drift.head; diff_files = @($drift.diff_files); code_error = $drift.error;
+        unregistered_restarts = @($unreg).Count
     })
     $last = @{}
     foreach ($k in $now.Keys) { $last[$k] = $now[$k] }
