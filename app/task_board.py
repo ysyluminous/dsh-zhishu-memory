@@ -371,15 +371,26 @@ def move_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
 # ── HTTP 端点 ─────────────────────────────────────────────────────────────
 def tasks_list(request: Request) -> JSONResponse:
     p = request.query_params
+    # 查询参数一律是字符串，int() 前必须先兜住：`?limit=abc` 直接 int() 会抛 ValueError → 500。
+    # 与 move_card / tasks_events 同一口径：非法值回 400 并说清是哪个参数，不静默改成默认值。
+    try:
+        limit = int(p.get("limit") or 500)
+        offset = int(p.get("offset") or 0)
+        recent_done_days = int(p.get("recent_done_days") or 0)
+    except (TypeError, ValueError):
+        return JSONResponse(
+            {"ok": False, "error": "limit / offset / recent_done_days 必须是整数"},
+            status_code=400,
+        )
     data = list_cards(
         DEFAULT_USER,
         q=p.get("q", ""),
         col=p.get("col", ""),
         batch=p.get("batch", ""),
         kind=p.get("kind", ""),
-        limit=int(p.get("limit", 500) or 500),
-        offset=int(p.get("offset", 0) or 0),
-        recent_done_days=int(p.get("recent_done_days", 0) or 0),
+        limit=limit,
+        offset=offset,
+        recent_done_days=recent_done_days,
     )
     return JSONResponse({
         "ok": True,
