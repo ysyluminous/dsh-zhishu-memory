@@ -29,6 +29,7 @@ from .config import DB_LABEL, DEFAULT_USER, MEM_DSN, REQUIRE_KEY, SERVICE_ENV
 from .mcp_audit import audit_info, load_events
 from .service import _conn
 from . import compat
+from . import compat_rules
 from . import doc_version as _doc_version
 
 _HERE = Path(__file__).parent
@@ -550,6 +551,90 @@ async def compat_save(request: Request) -> JSONResponse:
     return JSONResponse(compat.save_prompt(str(body.get("text", ""))))
 
 
+# ── 通道端规则库（2026-11-30）：多规则增量管理 + 复盘 ──
+def compat_rules_list(_: Request) -> JSONResponse:
+    return JSONResponse(compat_rules.list_rules())
+
+
+async def compat_rule_create(request: Request) -> JSONResponse:
+    body = await request.json()
+    try:
+        return JSONResponse(compat_rules.create_rule(
+            str(body.get("title", "")), str(body.get("text", "")),
+            order=body.get("order"), enabled=bool(body.get("enabled", True)),
+            rule_id=str(body.get("id", ""))))
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+async def compat_rule_update(request: Request) -> JSONResponse:
+    body = await request.json()
+    rid = str(body.get("id", "")).strip()
+    if not rid:
+        return JSONResponse({"ok": False, "error": "缺少 id"}, status_code=400)
+    try:
+        return JSONResponse(compat_rules.update_rule(
+            rid, title=body.get("title"), text=body.get("text"),
+            order=body.get("order"), enabled=body.get("enabled")))
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+async def compat_rule_delete(request: Request) -> JSONResponse:
+    body = await request.json()
+    rid = str(body.get("id", "")).strip()
+    if not rid:
+        return JSONResponse({"ok": False, "error": "缺少 id"}, status_code=400)
+    try:
+        return JSONResponse(compat_rules.delete_rule(rid))
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+async def compat_apply_all(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    return JSONResponse(compat.apply_all(only_stale=bool(body.get("only_stale", True))))
+
+
+def compat_effect(request: Request) -> JSONResponse:
+    """复盘：规则落地状态（各工具块版本）+ 门控日志按来源的命中/成功统计。
+
+    回答两个问题：① 规则写到各工具了吗、是不是最新；② 这些工具来源的 gate
+    调用最近有没有真的发生、成功率和注入量如何。全部读现有数据，零 DDL。
+    """
+    scan = compat.scan()
+    days = max(1, min(90, int(request.query_params.get("days") or 7)))
+    try:
+        by_source = _rows(
+            f"""select source, count(*) as calls,
+                       sum(case when ok then 1 else 0 end) as ok_calls,
+                       round(avg(injected_chars)) as avg_chars,
+                       max({_TS.format(col='created_at')}) as last_at
+                from mem.gate_log
+                where created_at > now() - %s * interval '1 day'
+                group by source order by calls desc""", (days,))
+        totals = _one(
+            """select count(*) as calls,
+                      sum(case when ok then 1 else 0 end) as ok_calls,
+                      round(avg(injected_chars)) as avg_chars
+               from mem.gate_log where created_at > now() - %s * interval '1 day'""", (days,))
+    except Exception as exc:
+        by_source, totals = [], {"calls": 0, "ok_calls": 0, "avg_chars": 0}
+        db_error = str(exc)[:300]
+    else:
+        db_error = ""
+    return JSONResponse({"ok": True, "days": days,
+                         "tools": [{"id": r["id"], "name": r["name"], "status": r["status"],
+                                    "block_version": r.get("block_version"),
+                                    "auto": r.get("auto", False)} for r in scan["tools"]],
+                         "prompt_version": scan["version"],
+                         "by_source": by_source, "totals": totals or {},
+                         "db_error": db_error})
+
+
 def register_console(mcp) -> None:
     """把控制台挂到服务本体的同源路径上（不走 DSH、不另起端口）。"""
     global _SERVER
@@ -570,3 +655,9 @@ def register_console(mcp) -> None:
     mcp.custom_route("/console/api/compat/apply", methods=["POST"])(compat_apply)
     mcp.custom_route("/console/api/compat/prompt", methods=["GET"])(compat_prompt)
     mcp.custom_route("/console/api/compat/prompt", methods=["POST"])(compat_save)
+    mcp.custom_route("/console/api/compat/rules", methods=["GET"])(compat_rules_list)
+    mcp.custom_route("/console/api/compat/rules", methods=["POST"])(compat_rule_create)
+    mcp.custom_route("/console/api/compat/rules/update", methods=["POST"])(compat_rule_update)
+    mcp.custom_route("/console/api/compat/rules/delete", methods=["POST"])(compat_rule_delete)
+    mcp.custom_route("/console/api/compat/apply-all", methods=["POST"])(compat_apply_all)
+    mcp.custom_route("/console/api/compat/effect", methods=["GET"])(compat_effect)

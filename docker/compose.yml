@@ -98,6 +98,13 @@ services:
       - ${COMPAT_HOME:-C:/Users/<user>}/.gemini:/root/.gemini
       - ${COMPAT_HOME:-C:/Users/<user>}/.config/opencode:/root/.config/opencode
       - ${COMPAT_HOME:-C:/Users/<user>}/.windsurf:/root/.windsurf
+      # 2026-11-30 广适配：Qoder / Qoder CN 用户级规则、Cursor/Trae 全局规则、Copilot。
+      # 宿主目录不存在时 Docker 会建空目录，scan 会如实标注 parent_exists，不猜路径。
+      - ${COMPAT_HOME:-C:/Users/<user>}/.qoder:/root/.qoder
+      - ${COMPAT_HOME:-C:/Users/<user>}/.qoder-cn:/root/.qoder-cn
+      - ${COMPAT_HOME:-C:/Users/<user>}/.cursor:/root/.cursor
+      - ${COMPAT_HOME:-C:/Users/<user>}/.trae:/root/.trae
+      - ${COMPAT_HOME:-C:/Users/<user>}/.github:/root/.github
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys,json; r=urllib.request.urlopen('http://127.0.0.1:41012/health',timeout=4); sys.exit(0 if json.loads(r.read()).get('ok') else 1)"]
       interval: 15s
