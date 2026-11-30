@@ -87,3 +87,22 @@ Buffers 全 shared hit（不是 IO、不是解析）。
 
 出处：临时容器 `mem-gram-verify`（41096）；提交 `66b5161`；EXPLAIN 报告
 `docs/gram-limit-explain-2026-11-30.md`；`service.py:577`（OR 兜底）、`:270-318`（`_gram_terms`）。
+
+## 五、两条链一致性（2026-11-30，先量不动权重）
+
+同一批 query，`_fast_docs`（gate fast，`3*tw + dw`）vs `search_personal`（/search、全文 gate，
+`word_similarity + density`）：
+
+| 样本 | 两链都有结果 | top1 一致 | top3 重合 |
+|---|---|---|---|
+| 定锚 40 | 38 | **13.2%** | 17.5% |
+| 固定集 v1（15） | 15 | **80.0%** | 66.7% |
+| 定锚 长 query(≥150) | 30 | **10.0%** | 12.2% |
+| 定锚 短 query(<150) | 8 | 25.0% | 37.5% |
+
+**长 query 上两条链几乎完全不一致**（top1 只有 10%）——日常用户发长消息时，gate 注入的
+文档和 /search 返回的文档基本是两批。短 query 好一些（固定集 top1 80%）。
+
+这不是「谁错」，是 `3*tw + dw`（标题 3 倍、描述 1 倍）与 `word_similarity + density`
+两套打分**没有对齐**。在决定「统一还是明确分工」之前，先按这组数走；**不许在量出来之前动权重**。
+出处：`service.py:395-454`（`_personal_score_and_match`）、`:3472`（`3.0*tw + dw`）。
