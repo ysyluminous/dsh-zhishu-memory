@@ -503,7 +503,7 @@ export function apply(ctx, config = {}) {
     const live = readSettings(cfg)
     const limit = Math.max(1, Math.min(Number(live.limit) || 3, 10))
     const conversationId = sessionKey(agent)
-    const timeoutMs = Number(live.timeoutMs) || 4000
+    const timeoutMs = Number(live.timeoutMs) || 10_000  // 2026-11-30：4s 会常态 abort（设置缺值时），默认抬到 10s
     const startedAt = Date.now()
     const data = await postJson(`${cfg.baseUrl}/gate`, {
       source: 'dsh',

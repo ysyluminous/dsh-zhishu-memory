@@ -3291,6 +3291,35 @@ _FAST_CACHE: dict[str, Any] = {
     "stamp": None, "rows": [], "by_path": {}, "df": {}, "n": 0,
     "at": 0.0, "max_at": None, "count": 0,
 }
+# 降级比例（2026-11-30 定）：当天 partial=true 的占比超 5% 要告警，
+# 不能等审计发现「空召回异常」才回头查。计数在内存里按天滚动，进程重启即归零，
+# 所以要配合 /health 的 gate_partial_today 一起看，别把归零当成「今天没降级」。
+_PARTIAL_STAT: dict[str, Any] = {"day": "", "total": 0, "partial": 0}
+
+
+def _note_partial(partial: bool) -> None:
+    day = datetime.now().strftime("%Y-%m-%d")
+    if _PARTIAL_STAT["day"] != day:
+        _PARTIAL_STAT.update({"day": day, "total": 0, "partial": 0})
+    _PARTIAL_STAT["total"] += 1
+    if partial:
+        _PARTIAL_STAT["partial"] += 1
+
+
+def partial_stats(threshold_pct: float = 5.0, min_samples: int = 20) -> dict:
+    """当天 gate 的降级比例；样本不足 min_samples 时不判警，但把数回出去。"""
+    total = int(_PARTIAL_STAT["total"])
+    partial = int(_PARTIAL_STAT["partial"])
+    pct = round(100.0 * partial / total, 2) if total else None
+    return {
+        "day": _PARTIAL_STAT["day"] or datetime.now().strftime("%Y-%m-%d"),
+        "total": total,
+        "partial": partial,
+        "pct": pct,
+        "threshold_pct": threshold_pct,
+        "alert": bool(total >= min_samples and pct is not None and pct > threshold_pct),
+        "note": "内存计数，进程重启归零；样本<20 不判警",
+    }
 _FAST_TTL_SECONDS = 60.0
 _FAST_COVER_FLOOR = 0.18
 _FAST_RULE_MAX = 3
@@ -3518,6 +3547,8 @@ def gate_fast(query: str, user_id: str, source: str = "gate", conversation_id: s
     except Exception as exc:
         index_state = {"ready": False, "docs": 0, "age_ms": None,
                        "error": f"{type(exc).__name__}: {exc}"[:120]}
+
+    _note_partial(bool(degraded))  # 当天降级比例报警用（2026-11-30 定，阈值 5%）
 
     shown_rules = rules[:_FAST_RULE_MAX]
     lines: list[str] = [

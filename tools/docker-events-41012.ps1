@@ -197,11 +197,28 @@ while ($true) {
         })
     }
 
+    # 降级比例告警（2026-11-30 定）：当天 partial 占比超 5% 就写一条，别等审计回头发现
+    $partialInfo = $null
+    try {
+        $h = Invoke-RestMethod -Uri 'http://127.0.0.1:41012/health' -TimeoutSec 5
+        $partialInfo = $h.gate_partial_today
+        if ($partialInfo -and $partialInfo.alert) {
+            Append-Line ([ordered]@{
+                ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); event = 'partial-alert';
+                day = $partialInfo.day; total = $partialInfo.total; partial = $partialInfo.partial;
+                pct = $partialInfo.pct; threshold_pct = $partialInfo.threshold_pct;
+                need = '查 gate.degraded[] 里哪个 section 在失败（docs/rules/issue/project）'
+            })
+        }
+    } catch { }
+
     Append-Line ([ordered]@{
         ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz'); event = 'collector-poll'; changes = $changed;
         code = $drift.status; container_sha = $drift.container_sha; git_sha = $drift.git_sha;
         git_head = $drift.head; diff_files = @($drift.diff_files); code_error = $drift.error;
-        unregistered_restarts = @($unreg).Count
+        unregistered_restarts = @($unreg).Count;
+        gate_partial_pct = $(if ($partialInfo) { $partialInfo.pct } else { $null });
+        gate_partial_alert = $(if ($partialInfo) { [bool]$partialInfo.alert } else { $false })
     })
     $last = @{}
     foreach ($k in $now.Keys) { $last[$k] = $now[$k] }

@@ -328,6 +328,8 @@ async def health(_: Request) -> JSONResponse:
         "image": IMAGE_TAG,
         # 当天三类请求计数：no_key > 0 就是有人绕过了 key（2026-11-26 审计缺口②）。
         "auth_today": service.auth_counts(),
+        # 当天 gate 的降级比例（2026-11-30 定）：>5% 且样本 ≥20 时 alert=true。
+        "gate_partial_today": service.partial_stats(),
     })
 
 
