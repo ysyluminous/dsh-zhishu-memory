@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Drawer, Descriptions, Empty, Input, Modal,
+  Alert, Button, Descriptions, Empty, Input, Modal,
   Radio, Segmented, Select, Space, Switch, Tag, Typography, message,
 } from 'antd';
 import { useLoad, api } from '../api';
@@ -8,36 +8,36 @@ import { useLoad, api } from '../api';
 const { Text, Paragraph, Title } = Typography;
 const { TextArea } = Input;
 
-// 看板面配色全部走 Ant Design 主题变量（2026-11-29 全站明暗切换）：
-// 亮暗由 panel/src/theme.jsx 的 ConfigProvider(cssVar) 决定，这里不再自带一套深色常量，
-// 也不在页面里套 darkAlgorithm——否则切到亮色时这一页还是黑的。
+// 看板面配色全部走 Ant Design 主题变量（2026-11-29 全站明暗切换）。
 const BG = 'var(--ant-color-bg-layout)';
 const CARD = 'var(--ant-color-bg-container)';
 const SOFT = 'var(--ant-color-fill-quaternary)';
 const LINE = 'var(--ant-color-border)';
 const TEXT = 'var(--ant-color-text)';
 const MUTED = 'var(--ant-color-text-secondary)';
-// 四个状态色是分栏语义（绿=在跑、蓝=等你、黄=卡住、灰=完了），与亮暗主题无关，保留定色。
+const PRI = 'var(--ant-color-primary)';
+// 分栏语义色：绿=在跑、蓝=等人、黄=卡住、紫=待验收、灰=完了。
 const DOT = {
-  running: '#35C08A',
-  waiting: '#4E9BE8',
-  attention: '#E2A33C',
-  done: '#7E8794',
-  plan: '#7E8794',
+  running: '#35C08A', waiting: '#4E9BE8', attention: '#E2A33C',
+  review: '#9B7BE8', done: '#7E8794', plan: '#7E8794',
 };
-const COLS = ['running', 'waiting', 'attention', 'done'];
-const LABEL = { running: '运行中', waiting: '等你处理', attention: '需要关注', done: '完成' };
+const LABEL = {
+  running: '运行中', waiting: '等你处理', attention: '需要关注',
+  review: '待验收', done: '完成', plan: '计划',
+};
 const BATCH_LABEL = {
   A: 'A 暴露面', B: 'B 发布链路', C: 'C 注入面', D: 'D 入口层',
   E: 'E 数据层', F: 'F 记忆本体', board: '看板自身',
 };
-
 const metaStyle = { fontSize: 12, color: MUTED };
 
-// 请示卡详情（2026-11-29 用户定「放到看板等你处理，选 ABCD 或写批注，点确认就入库」）：
-// 五段式整段摊在一张卡里（描述 / 选项+优缺点 / 客观推荐），选完或批注完点「确认入库」，
-// 台账 mem.ask 落答复、卡片移「完成」并留痕，AI 侧用 ask_answers 接盘。
-// 看板优先级档位（用户 2026-11-29 口径：紧急30 / 高20 / 中15 / 卡点11 / 阻塞11 / 低10）
+// 后端把 jsonb 用 ::text 返回，可能是字符串也可能是对象，统一解析成对象。
+const parseJSON = (v) => {
+  if (!v) return null;
+  if (typeof v === 'object') return v;
+  try { return JSON.parse(v); } catch { return null; }
+};
+
 const BANDS = [[30, '紧急'], [20, '高'], [15, '中'], [11, '卡点·阻塞'], [10, '低']];
 const bandOf = (p) => {
   const n = Number(p) || 0;
@@ -50,6 +50,32 @@ const bandOf = (p) => {
   return '低';
 };
 
+// ── 分视图：一条卡只进一个台，由 gate + kind + col 派生（底稿第六节分栏铁律）──
+// 我的台＝人要动手的（思路/决策/验收）；AI 台＝AI 在跑的，人只看不动作。
+// 兼容：运行容器还是 M1 前代码（没有 gate/col=review），验收卡用 blocked_reason 标记兜底；
+// 新代码生效后 gate=accept / col=review 自动优先，两条路都合法。
+const VERIFY_TAG = '【待验收】';
+const isAccept = (r) => r.gate === 'accept' || r.col === 'review' || String(r.blocked_reason || '').includes(VERIFY_TAG);
+function viewOf(r) {
+  if (r.kind === 'plan') return 'me';                                  // 思路
+  if (isAccept(r)) return 'me';                                        // 验收
+  if (r.kind === 'ask' || r.gate === 'decide' || r.gate === 'approve' || r.col === 'waiting') return 'me'; // 决策
+  return 'ai';                                                          // 其余 gate=none 的工单
+}
+function meSection(r) {
+  if (r.kind === 'plan') return 'idea';
+  if (isAccept(r)) return 'accept';
+  return 'decide';
+}
+
+// 快速录入的三类落点，和 M1 写入侧铁律对齐（task 进 running/review 必须有验收标准）。
+const QUICK = {
+  idea: { label: '思路', help: '记想法，AI 下次接入时拆成方案', kind: 'plan', col: 'plan', gate: 'none', owner: 'owner' },
+  todo: { label: '待办', help: '录了就进 AI 台运行中，晚上 AI 接走', kind: 'task', col: 'running', gate: 'none', owner: 'ai', criteria: ['交付时写清结果和改动点'] },
+  decide: { label: '决策', help: '要你拍板的议题，AI 接盘时补五段式', kind: 'task', col: 'waiting', gate: 'decide', owner: 'owner' },
+};
+
+// 请示卡详情（保留既有五段式，不动存量）。
 function AskPanel({ ask, busy, onSubmit }) {
   const [key, setKey] = useState('');
   const [note, setNote] = useState('');
@@ -65,7 +91,7 @@ function AskPanel({ ask, busy, onSubmit }) {
 
   return (
     <Space direction="vertical" style={{ width: '100%' }} size={12}>
-      <div style={{ ...metaStyle, fontSize: 12 }}>
+      <div style={metaStyle}>
         {bandOf(ask.priority)}（{ask.priority}）
         {ask.due_at ? ` · ${ask.overdue ? '已过' : '截止'} ${ask.due_at}` : ''}
         {windowLine}
@@ -74,23 +100,17 @@ function AskPanel({ ask, busy, onSubmit }) {
         <div style={{ ...metaStyle, marginBottom: 4 }}>决策描述</div>
         <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13, marginBottom: 0 }}>{ask.body}</Paragraph>
       </div>
-
       <div>
-        <div style={{ ...metaStyle, marginBottom: 6 }}>
-          决策选项 · 优缺点{answered ? '' : '（点一行就选中）'}
-        </div>
+        <div style={{ ...metaStyle, marginBottom: 6 }}>决策选项 · 优缺点{answered ? '' : '（点一行就选中）'}</div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {opts.map((o) => {
             const on = key === o.key;
             return (
-              <div
-                key={o.key}
-                onClick={() => { if (!answered) setKey(o.key); }}
+              <div key={o.key} onClick={() => { if (!answered) setKey(o.key); }}
                 style={{
                   border: `1px solid ${on ? DOT.waiting : LINE}`, background: on ? SOFT : CARD,
                   borderRadius: 6, padding: '9px 11px', cursor: answered ? 'default' : 'pointer',
-                }}
-              >
+                }}>
                 <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
                   <Radio checked={on} disabled={answered} />
                   <div style={{ flex: 1 }}>
@@ -107,48 +127,30 @@ function AskPanel({ ask, busy, onSubmit }) {
           })}
         </div>
       </div>
-
       <div>
         <div style={{ ...metaStyle, marginBottom: 4 }}>客观推荐</div>
         <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13, marginBottom: 0 }}>{ask.recommend}</Paragraph>
       </div>
-
       {answered ? (
-        <Alert
-          type="success"
-          showIcon
+        <Alert type="success" showIcon
           message={`已入库：选 ${ask.answer_key || '—'}${ask.answer_note ? ` · 批注「${ask.answer_note}」` : ''}`}
-          description={`${ask.answered_by || ''} · ${ask.answered_at || ''} · AI 接盘后按这条执行`}
-        />
+          description={`${ask.answered_by || ''} · ${ask.answered_at || ''} · AI 接盘后按这条执行`} />
       ) : (
         <>
           {ask.overdue ? (
-            <Alert
-              type="warning"
-              showIcon
+            <Alert type="warning" showIcon
               message={`已过 ${ask.due_at} 没人拍板，AI 已转做不需决策的事`}
-              description="选完点「确认入库」随时能拍；挂起不会替你做任何动作。"
-            />
+              description="选完点「确认入库」随时能拍；挂起不会替你做任何动作。" />
           ) : (
             <div style={metaStyle}>截止 {ask.due_at}：到点没回，这条自动挂起进「需要关注」。</div>
           )}
-          <TextArea
-            placeholder="批注（可只写批注不选选项，也可选完再补一句）"
-            autoSize={{ minRows: 2, maxRows: 5 }}
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-          />
+          <TextArea placeholder="批注（可只写批注不选选项，也可选完再补一句）"
+            autoSize={{ minRows: 2, maxRows: 5 }} value={note} onChange={(e) => setNote(e.target.value)} />
           <Space size={8} wrap>
-            <Button
-              type="primary"
-              loading={busy}
-              onClick={() => onSubmit(key, note.trim())}
-            >
+            <Button type="primary" loading={busy} onClick={() => onSubmit(key, note.trim())}>
               确认入库{key ? `（选 ${key}）` : ''}
             </Button>
-            <Button loading={busy} onClick={() => onSubmit('', note.trim())} disabled={!note.trim()}>
-              只交批注
-            </Button>
+            <Button loading={busy} onClick={() => onSubmit('', note.trim())} disabled={!note.trim()}>只交批注</Button>
           </Space>
         </>
       )}
@@ -156,55 +158,76 @@ function AskPanel({ ask, busy, onSubmit }) {
   );
 }
 
-// 2026-11-29 用户定：决策请示从聊天窗口搬进看板「等你处理」——
-// 顶部五段式（标题/描述/选项+优缺点/推荐）+ 选 A/B/C/D + 批注 + 「确认入库」，
-// 优先级档位（卡点11/阻塞11/紧急30/高20/中15/低10）与工作时段（上午9:00-11:30、
-// 下午14:30-17:30、晚上19:00-22:00）由 app/work_window.py 统一口径，页面只展示。
 export default function Tasks() {
   const [recentDone, setRecentDone] = useState(true);
   const { data, error, loading, reload } = useLoad(
-    () => api.tasks({ recent_done_days: recentDone ? 7 : 0 }),
-    [recentDone],
+    () => api.tasks({ recent_done_days: recentDone ? 7 : 0 }), [recentDone],
   );
   const [q, setQ] = useState('');
   const [batch, setBatch] = useState('');
-  const [kind, setKind] = useState('all');
   const [drag, setDrag] = useState(null);
   const [over, setOver] = useState('');
   const [detail, setDetail] = useState(null);
   const [events, setEvents] = useState([]);
   const [ask, setAsk] = useState(null);
-  const [planOpen, setPlanOpen] = useState(false);
-  const [planForm, setPlanForm] = useState({ title: '', detail: '', wo: '', batch: '' });
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState(0);
+
+  // 两视图：记住上次选择，键盘 1/2 切换（原型第六节）
+  const [view, setView] = useState(() => {
+    try { return localStorage.getItem('zhishu.board.view') === 'ai' ? 'ai' : 'me'; } catch { return 'me'; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('zhishu.board.view', view); } catch { /* 隐私模式忽略 */ }
+  }, [view]);
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+      if (e.key === '1') setView('me');
+      if (e.key === '2') setView('ai');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // 顶部快速录入
+  const [quick, setQuick] = useState('idea');
+  const [quickTitle, setQuickTitle] = useState('');
+  const [acceptOpen, setAcceptOpen] = useState(false);
+  const [acceptForm, setAcceptForm] = useState({ title: '', criteria: '' });
+  const [rejectOpen, setRejectOpen] = useState(false);
+  const [rejectNote, setRejectNote] = useState('');
+  const [rejectCard, setRejectCard] = useState(null);
 
   const rows = useMemo(() => {
     const all = data?.rows || [];
     const needle = q.trim().toLowerCase();
     return all.filter((r) => {
       if (batch && r.batch !== batch) return false;
-      if (kind === 'plan' && r.kind !== 'plan') return false;
-      if (kind === 'task' && r.kind !== 'task') return false;
-      if (kind === 'ask' && r.kind !== 'ask') return false;
       if (!needle) return true;
-      return [r.title, r.detail, r.wo, r.blocked_reason]
+      return [r.title, r.detail, r.wo, r.blocked_reason, r.accept_result]
         .join(' ').toLowerCase().includes(needle);
     });
-  }, [data, q, batch, kind]);
+  }, [data, q, batch]);
 
-  const byCol = useMemo(() => {
-    const map = { running: [], waiting: [], attention: [], done: [] };
-    (rows || []).forEach((r) => { if (map[r.col]) map[r.col].push(r); });
-    return map;
+  const groups = useMemo(() => {
+    const g = {
+      me: { idea: [], decide: [], accept: [] },
+      ai: { running: [], attention: [], done: [] },
+    };
+    (rows || []).forEach((r) => {
+      if (viewOf(r) === 'me') g.me[meSection(r)].push(r);
+      else if (g.ai[r.col]) g.ai[r.col].push(r);
+    });
+    return g;
   }, [rows]);
-  const plans = useMemo(() => (rows || []).filter((r) => r.col === 'plan'), [rows]);
+  const counts = data?.counts || {};
 
-  // 写操作认登录会话（2026-11-29 用户定：登录了就代表有权限，页面不再要审核令牌）。
-  const moveTo = async (card, col) => {
+  // ── 写操作 ──────────────────────────────────────────────────────────────
+  const moveTo = async (card, col, extra) => {
     setBusyId(card.id);
     try {
-      await api.taskMove({ id: card.id, col, actor: 'page' });
+      await api.taskMove({ id: card.id, col, actor: 'page', ...(extra || {}) });
       message.success(`「${card.title.slice(0, 20)}」→ ${LABEL[col] || col}`);
       setDetail(null);
       reload();
@@ -229,14 +252,49 @@ export default function Tasks() {
     }
   };
 
-  const createPlan = async () => {
-    if (!planForm.title.trim()) { message.warning('标题不能为空'); return; }
+  // 顶部一键录入：思路 / 待办 / 决策
+  const quickAdd = async () => {
+    const title = quickTitle.trim();
+    if (!title) { message.warning('先写一句话'); return; }
+    const cfg = QUICK[quick];
     setSaving(true);
     try {
-      await api.taskCreate({ ...planForm, kind: 'plan', col: 'plan', owner: 'owner', actor: 'page' });
-      message.success('计划已上看板');
-      setPlanOpen(false);
-      setPlanForm({ title: '', detail: '', wo: '', batch: '' });
+      const payload = {
+        title, kind: cfg.kind, col: cfg.col, gate: cfg.gate, owner: cfg.owner,
+        source: 'page-quick', actor: 'page',
+      };
+      if (cfg.criteria) payload.accept_criteria = cfg.criteria;
+      await api.taskCreate(payload);
+      message.success(cfg.help);
+      setQuickTitle('');
+      // 录思路留在我的台；录待办/决策切到对应视图 immediate 可见
+      if (quick === 'todo') setView('ai');
+      if (quick === 'idea' || quick === 'decide') setView('me');
+      reload();
+    } catch (e) {
+      message.error(`录入失败：${e.message || e}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // 验收：加一条待验收卡（gate=accept，带标准）
+  const createAccept = async () => {
+    const title = acceptForm.title.trim();
+    if (!title) { message.warning('写清要验收什么'); return; }
+    const criteria = acceptForm.criteria.split('\n').map((s) => s.trim()).filter(Boolean);
+    setSaving(true);
+    try {
+      await api.taskCreate({
+        // col=waiting + 【待验收】标记：旧后端也能建；gate/accept_criteria 给新后端用。
+        title, kind: 'task', col: 'waiting', gate: 'accept', owner: 'owner',
+        blocked_reason: VERIFY_TAG + (criteria.length ? criteria.join('；') : '按需求逐项确认'),
+        accept_criteria: criteria.length ? criteria : ['按需求逐项确认'],
+        source: 'page', actor: 'page',
+      });
+      message.success('已进「待验收」');
+      setAcceptOpen(false);
+      setAcceptForm({ title: '', criteria: '' });
       reload();
     } catch (e) {
       message.error(`新建失败：${e.message || e}`);
@@ -245,10 +303,32 @@ export default function Tasks() {
     }
   };
 
+  // 验收通过 / 打回：走 move + accept_result（新后端）+ blocked_reason 标记（旧后端可见）
+  const acceptPass = (card) => moveTo(card, 'done', {
+    note: '验收通过', accept_result: { verdict: 'pass', note: '' },
+    blocked_reason: '【验收通过】',
+  });
+  const acceptRejectOpen = (card) => { setRejectCard(card); setRejectNote(''); setRejectOpen(true); };
+  const acceptReject = async () => {
+    if (!rejectNote.trim()) { message.warning('打回必须写一句原因'); return; }
+    setBusyId(rejectCard.id);
+    try {
+      await api.taskMove({
+        id: rejectCard.id, col: 'attention', actor: 'page',
+        note: '验收打回', accept_result: { verdict: 'reject', note: rejectNote.trim() },
+        blocked_reason: `【验收打回】${rejectNote.trim()}`,
+      });
+      message.success('已打回「需要关注」，AI 会按原因返工');
+      setRejectOpen(false); setRejectCard(null); setDetail(null); reload();
+    } catch (e) {
+      message.error(`打回失败：${e.message || e}`);
+    } finally {
+      setBusyId(0);
+    }
+  };
+
   const openDetail = async (card) => {
-    setDetail(card);
-    setEvents([]);
-    setAsk(null);
+    setDetail(card); setEvents([]); setAsk(null);
     try {
       const r = await api.taskEvents(card.id);
       setEvents(r.rows || []);
@@ -269,12 +349,8 @@ export default function Tasks() {
     setBusyId(detail.id);
     try {
       const r = await api.askReply({ ask_key: ask.ask_key, answer_key: answerKey, answer_note: note });
-      message.success(
-        `已入库：${r.row?.answer_key ? `选 ${r.row.answer_key}` : '只交批注'} · 卡片移入「完成」 · AI 下一轮接盘`,
-      );
-      setDetail(null);
-      setAsk(null);
-      reload();
+      message.success(`已入库：${r.row?.answer_key ? `选 ${r.row.answer_key}` : '只交批注'} · 卡片移入「完成」 · AI 下一轮接盘`);
+      setDetail(null); setAsk(null); reload();
     } catch (e) {
       message.error(`入库失败：${e.message || e}`);
     } finally {
@@ -284,23 +360,17 @@ export default function Tasks() {
 
   if (error) return <Empty description={String(error.message || error)} />;
 
-  const counts = data?.counts || {};
-
-  const card = (r) => (
-    <div
-      key={r.card_key}
-      draggable
-      onDragStart={() => setDrag(r)}
-      onDragEnd={() => { setDrag(null); setOver(''); }}
+  // 卡片渲染：按所在栏展示徽标；验收段额外给通过/打回按钮。
+  const card = (r, section) => (
+    <div key={r.card_key} draggable
+      onDragStart={() => setDrag(r)} onDragEnd={() => { setDrag(null); setOver(''); }}
       onClick={() => openDetail(r)}
       style={{
         background: CARD, border: `1px solid ${LINE}`, borderLeft: `3px solid ${DOT[r.col] || DOT.done}`,
         borderRadius: 6, padding: '9px 11px', cursor: 'grab', opacity: r.closed ? 0.45 : 1,
-      }}
-    >
+      }}>
       <div style={{ fontSize: 13, color: TEXT, lineHeight: 1.45, fontWeight: 600 }}>
-        {r.wo ? <span style={{ color: MUTED, fontWeight: 400 }}>{r.wo} · </span> : null}
-        {r.title}
+        {r.wo ? <span style={{ color: MUTED, fontWeight: 400 }}>{r.wo} · </span> : null}{r.title}
       </div>
       {r.detail ? (
         <div style={{ fontSize: 12, color: MUTED, marginTop: 5, lineHeight: 1.4 }}>
@@ -308,201 +378,214 @@ export default function Tasks() {
         </div>
       ) : null}
       {r.blocked_reason ? (
-        <div style={{ fontSize: 12, color: DOT.attention, marginTop: 5, lineHeight: 1.4 }}>
-          卡点：{r.blocked_reason}
+        <div style={{ fontSize: 12, color: DOT.attention, marginTop: 5, lineHeight: 1.4 }}>卡点：{r.blocked_reason}</div>
+      ) : null}
+      {parseJSON(r.accept_result) ? (
+        <div style={{ fontSize: 12, marginTop: 5, color: parseJSON(r.accept_result).verdict === 'pass' ? DOT.running : DOT.attention }}>
+          验收{parseJSON(r.accept_result).verdict === 'pass' ? '通过' : '打回'}{parseJSON(r.accept_result).note ? `：${parseJSON(r.accept_result).note}` : ''}
         </div>
       ) : null}
       <div style={{ ...metaStyle, marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         {r.batch ? <span>{BATCH_LABEL[r.batch] || r.batch}</span> : null}
-        {r.kind === 'plan' ? <span style={{ color: TEXT }}>计划</span> : null}
+        {r.kind === 'plan' ? <span style={{ color: TEXT }}>思路</span> : null}
         {r.kind === 'ask' ? <span style={{ color: DOT.waiting }}>请示</span> : null}
-        {r.owner === 'owner' ? <span style={{ color: DOT.waiting }}>等你拍</span> : null}
+        {r.gate && r.gate !== 'none' ? <span style={{ color: DOT.review }}>{{ decide: '待拍板', approve: '待授权', accept: '待验收', info: '知会' }[r.gate] || r.gate}</span> : null}
+        {r.owner === 'owner' ? <span style={{ color: DOT.waiting }}>归你</span> : null}
         {r.col === 'done' && r.done_at ? <span>{r.done_at} 完成</span> : null}
         {r.closed ? <span style={{ color: DOT.done }}>已关闭</span> : null}
       </div>
+      {section === 'accept' && !r.closed ? (
+        <Space size={6} style={{ marginTop: 8 }} onClick={(e) => e.stopPropagation()}>
+          <Button size="small" type="primary" loading={busyId === r.id} onClick={() => acceptPass(r)}>通过</Button>
+          <Button size="small" danger loading={busyId === r.id} onClick={() => acceptRejectOpen(r)}>打回</Button>
+        </Space>
+      ) : null}
     </div>
   );
 
-  const column = (col) => (
-    <div
-      key={col}
+  // 可拖放栏（AI 台三栏 + 我的台决策/验收之间）
+  const column = (col, list, section) => (
+    <div key={col}
       onDragOver={(e) => { e.preventDefault(); setOver(col); }}
       onDragLeave={() => setOver((v) => (v === col ? '' : v))}
       onDrop={(e) => {
-        e.preventDefault();
-        setOver('');
-        const r = drag;
-        setDrag(null);
+        e.preventDefault(); setOver('');
+        const r = drag; setDrag(null);
         if (r && r.col !== col) moveTo(r, col);
       }}
       style={{
         background: SOFT, border: `1px solid ${over === col ? DOT[col] : LINE}`,
-        borderRadius: 8, padding: 10, minHeight: 220, display: 'flex', flexDirection: 'column', gap: 8,
-      }}
-    >
+        borderRadius: 8, padding: 10, minHeight: 200, display: 'flex', flexDirection: 'column', gap: 8,
+      }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
         <span style={{ width: 8, height: 8, borderRadius: 4, background: DOT[col], display: 'inline-block' }} />
         <span style={{ fontSize: 15, color: TEXT, fontWeight: 600 }}>{LABEL[col]}</span>
-        <span style={metaStyle}>{counts[col] || 0}</span>
+        <span style={metaStyle}>{list.length}</span>
       </div>
-      {(byCol[col] || []).length === 0 ? (
+      {list.length === 0 ? (
         <div style={{ ...metaStyle, padding: '12px 2px' }}>
           {col === 'done' && recentDone ? '近 7 天没有完成的卡；关掉「近 7 天」看全部' : '这一栏是空的'}
         </div>
-      ) : (byCol[col] || []).map(card)}
+      ) : list.map((r) => card(r, section))}
     </div>
   );
+
+  const sectionTitle = (text, note, extra) => (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, margin: '2px 0 8px' }}>
+      <Title level={5} style={{ margin: 0, fontSize: 16 }}>{text}</Title>
+      <span style={metaStyle}>{note}</span>
+      {extra ? <span style={{ marginLeft: 'auto' }}>{extra}</span> : null}
+    </div>
+  );
+
+  const aiAttentionCards = groups.ai.attention;
 
   return (
     <div style={{ background: BG, borderRadius: 8, padding: 16, minHeight: '100%' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
         <Title level={4} style={{ margin: 0, fontSize: 22 }}>任务看板</Title>
-        <span style={metaStyle}>
-          {data?.db || 'mem'} · 共 {data?.total ?? '—'} 张 · 等你处理 {counts.waiting || 0} · 需要关注 {counts.attention || 0}
-        </span>
+        <Segmented
+          value={view} onChange={setView}
+          options={[
+            { value: 'me', label: `我的台 ${groups.me.idea.length + groups.me.decide.length + groups.me.accept.length}` },
+            { value: 'ai', label: `AI 台 ${groups.ai.running.length + groups.ai.attention.length + groups.ai.done.length}` },
+          ]}
+        />
+        <span style={metaStyle}>{data?.db || 'mem'} · 共 {data?.total ?? '—'} 张 · 快捷键 1 我的台 / 2 AI 台</span>
         <Space style={{ marginLeft: 'auto' }} size={8}>
-          <Input.Search
-            allowClear
-            placeholder="搜标题 / 工单号 / 卡点"
-            style={{ width: 210 }}
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-          />
-          <Select
-            style={{ width: 130 }}
-            value={batch}
-            onChange={setBatch}
-            options={[
-              { value: '', label: '全部批次' },
-              ...Object.entries(BATCH_LABEL).map(([value, label]) => ({ value, label })),
-            ]}
-          />
-          <Segmented
-            value={kind}
-            onChange={setKind}
-            options={[{ value: 'all', label: '全部' }, { value: 'task', label: '工单' }, { value: 'plan', label: '计划' }, { value: 'ask', label: '请示' }]}
-          />
+          <Input.Search allowClear placeholder="搜标题 / 工单 / 卡点" style={{ width: 190 }}
+            value={q} onChange={(e) => setQ(e.target.value)} />
+          <Select style={{ width: 120 }} value={batch} onChange={setBatch}
+            options={[{ value: '', label: '全部批次' }, ...Object.entries(BATCH_LABEL).map(([value, label]) => ({ value, label }))]} />
           <span style={metaStyle}>完成栏近 7 天</span>
           <Switch size="small" checked={recentDone} onChange={setRecentDone} />
           <Button size="small" onClick={reload} loading={loading}>刷新</Button>
-          <Button size="small" type="primary" onClick={() => setPlanOpen(true)}>+ 计划</Button>
         </Space>
       </div>
 
-      {plans.length > 0 && (
-        <div
-          onDragOver={(e) => { e.preventDefault(); setOver('plan'); }}
-          onDragLeave={() => setOver('')}
-          onDrop={(e) => {
-            e.preventDefault();
-            setOver('');
-            const r = drag;
-            setDrag(null);
-            if (r && r.col !== 'plan') moveTo(r, 'plan');
-          }}
-          style={{
-            marginTop: 12, border: `1px dashed ${over === 'plan' ? DOT.plan : LINE}`,
-            borderRadius: 8, padding: 10, background: SOFT,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 8 }}>
-            <span style={{ fontSize: 15, color: TEXT, fontWeight: 600 }}>计划</span>
-            <span style={metaStyle}>你随时加的想法 · {plans.length} 张 · 拖到栏里就变成任务</span>
+      {/* 我的台：醒目快速录入条 */}
+      {view === 'me' && (
+        <div style={{
+          marginTop: 14, padding: 14, border: `1px solid ${PRI}`, borderRadius: 10,
+          background: CARD, boxShadow: '0 2px 12px rgba(0,0,0,.06)',
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
+            <Text strong style={{ fontSize: 15 }}>快速记一条</Text>
+            <Segmented size="small" value={quick} onChange={setQuick}
+              options={Object.entries(QUICK).map(([value, c]) => ({ value, label: c.label }))} />
+            <span style={metaStyle}>{QUICK[quick].help}</span>
           </div>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>{plans.map(card)}</div>
+          <Space.Compact style={{ width: '100%' }}>
+            <Input size="large" value={quickTitle} onChange={(e) => setQuickTitle(e.target.value)}
+              onPressEnter={quickAdd}
+              placeholder={quick === 'idea' ? '例：把 6 批授权并成一次拍板' : quick === 'todo' ? '例：查清 502 上游并给修复方案（晚上 AI 做）' : '例：外部还要不要访问这三站？'} />
+            <Button size="large" type="primary" loading={saving} onClick={quickAdd}>上看板</Button>
+          </Space.Compact>
+          <div style={{ ...metaStyle, marginTop: 8 }}>
+            录完立刻上看板，不写库以外的任何东西；AI 下次接入看板时接走执行（当前没有后台守护进程自动跑）。
+          </div>
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12, marginTop: 12 }}>
-        {COLS.map(column)}
-      </div>
+      {/* 我的台：思路 / 决策 / 验收 */}
+      {view === 'me' && (
+        <div style={{ marginTop: 16, display: 'grid', gap: 18 }}>
+          <section>
+            {sectionTitle('思路', `${groups.me.idea.length} 条 · 你的想法与方向，AI 拆成方案`, null)}
+            {groups.me.idea.length === 0 ? (
+              <div style={{ ...metaStyle, padding: 12, border: `1px dashed ${LINE}`, borderRadius: 8 }}>还没记思路。用上面「快速记一条」写一句。</div>
+            ) : (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>{groups.me.idea.map((r) => card(r, 'idea'))}</div>
+            )}
+          </section>
+          <section>
+            {sectionTitle('决策', `${groups.me.decide.length} 条 · 等你拍板 / 授权`, null)}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
+              {column('waiting', groups.me.decide, 'decide')}
+            </div>
+          </section>
+          <section>
+            {sectionTitle('验收', `${groups.me.accept.length} 条 · AI 交付、你点通过或打回`,
+              <Button size="small" onClick={() => setAcceptOpen(true)}>+ 加待验收</Button>)}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
+              {column('review', groups.me.accept, 'accept')}
+            </div>
+          </section>
+          {aiAttentionCards.length > 0 && (
+            <Alert type="info" showIcon style={{ marginTop: 2 }}
+              message={`需要关注 ${aiAttentionCards.length} 条 · 最老 ${Math.max(...aiAttentionCards.map((r) => r.age_h || 0)).toFixed(1)}h`}
+              description="超时挂起的卡在这里汇总（详情在 AI 台）。" />
+          )}
+        </div>
+      )}
 
-      <div style={{ ...metaStyle, marginTop: 10 }}>
-        拖动卡片即写回 mem.task_board；每次写都落 mem.task_event（谁动的、从哪栏到哪栏）。写操作认登录会话，没登录时写入会被拒。
-      </div>
+      {/* AI 台：运行中 / 需要关注 / 已完成（人只看不动作） */}
+      {view === 'ai' && (
+        <div style={{ marginTop: 16 }}>
+          {sectionTitle('AI 正在做什么 / 做完了什么', `运行中 ${groups.ai.running.length} · 需要关注 ${groups.ai.attention.length} · 已完成 ${groups.ai.done.length}`, null)}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
+            {column('running', groups.ai.running, 'ai')}
+            {column('attention', groups.ai.attention, 'ai')}
+            {column('done', groups.ai.done, 'ai')}
+          </div>
+          <div style={{ ...metaStyle, marginTop: 10 }}>
+            这一栏的卡归 AI 推进，你在这里只看不拍板。拖动只改栏位，每次写都留痕到 mem.task_event。
+          </div>
+        </div>
+      )}
 
-      <Modal
-        title="新计划（记你的想法，不是工单）"
-        open={planOpen}
-        onCancel={() => setPlanOpen(false)}
-        onOk={createPlan}
-        okText="上看板"
-        confirmLoading={saving}
-      >
+      {/* 新待验收 */}
+      <Modal title="加一条待验收" open={acceptOpen} onCancel={() => setAcceptOpen(false)}
+        onOk={createAccept} okText="上加待验收" confirmLoading={saving}>
         <Space direction="vertical" style={{ width: '100%' }} size={10}>
-          <Input
-            placeholder="一句话标题"
-            value={planForm.title}
-            onChange={(e) => setPlanForm({ ...planForm, title: e.target.value })}
-          />
-          <TextArea
-            placeholder="展开说：想达成什么、卡在哪"
-            autoSize={{ minRows: 3, maxRows: 6 }}
-            value={planForm.detail}
-            onChange={(e) => setPlanForm({ ...planForm, detail: e.target.value })}
-          />
-          <Space size={8} wrap>
-            <Input
-              style={{ width: 110 }}
-              placeholder="WO-A1"
-              value={planForm.wo}
-              onChange={(e) => setPlanForm({ ...planForm, wo: e.target.value })}
-            />
-            <Select
-              style={{ width: 140 }}
-              value={planForm.batch}
-              onChange={(v) => setPlanForm({ ...planForm, batch: v })}
-              options={[{ value: '', label: '不挂批次' }, ...Object.entries(BATCH_LABEL).map(([value, label]) => ({ value, label }))]}
-            />
-          </Space>
+          <Input placeholder="要验收什么（一句话）" value={acceptForm.title}
+            onChange={(e) => setAcceptForm({ ...acceptForm, title: e.target.value })} />
+          <TextArea placeholder={'验收标准，一行一条：\n服务 200、无报错\n改动写进结果说明'}
+            autoSize={{ minRows: 3, maxRows: 6 }} value={acceptForm.criteria}
+            onChange={(e) => setAcceptForm({ ...acceptForm, criteria: e.target.value })} />
         </Space>
       </Modal>
 
-      <Drawer
-        width={720}
-        open={!!detail}
-        onClose={() => setDetail(null)}
-        destroyOnClose
-        title={detail ? `${detail.wo || detail.batch || '卡片'}｜${detail.title}` : ''}
-      >
+      {/* 验收打回原因 */}
+      <Modal title="打回：写清哪里不合格" open={rejectOpen} onCancel={() => setRejectOpen(false)}
+        onOk={acceptReject} okText="打回" okButtonProps={{ danger: true }} confirmLoading={busyId > 0}>
+        <TextArea placeholder="例：接口返回 500，改动点也没写" autoSize={{ minRows: 3, maxRows: 6 }}
+          value={rejectNote} onChange={(e) => setRejectNote(e.target.value)} />
+      </Modal>
+
+      {/* 详情 + 留痕 */}
+      <Drawer width={720} open={!!detail} onClose={() => setDetail(null)} destroyOnClose
+        title={detail ? `${detail.wo || detail.batch || '卡片'}｜${detail.title}` : ''}>
         {detail && (
           <Space direction="vertical" style={{ width: '100%' }} size={12}>
-            <Descriptions
-              size="small"
-              column={2}
-              items={[
-                { key: 'col', label: '当前栏', children: <Tag color={DOT[detail.col]}>{LABEL[detail.col] || detail.col}</Tag> },
-                { key: 'kind', label: '类型', children: detail.kind === 'plan' ? '计划' : (detail.kind === 'ask' ? '决策请示' : '工单卡') },
-                { key: 'batch', label: '批次', children: BATCH_LABEL[detail.batch] || '—' },
-                { key: 'owner', label: '谁能推进', children: detail.owner === 'owner' ? '用户' : 'AI' },
-                { key: 'src', label: '出处', children: <Text code style={{ fontSize: 12 }}>{detail.source || '—'}</Text> },
-                { key: 'anchor', label: '锚点', children: <Text code style={{ fontSize: 12 }}>{detail.anchor || '—'}</Text> },
-              ]}
-            />
-            {detail.kind === 'ask' ? (
-              ask ? (
-                <AskPanel ask={ask} busy={busyId === detail.id} onSubmit={submitAsk} />
-              ) : (
-                <div style={metaStyle}>请示正文加载中…（读不到就点「刷新」重试）</div>
-              )
-            ) : (
-              <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13, marginBottom: 0 }}>
-                {detail.detail || '（无展开说明）'}
-              </Paragraph>
-            )}
-            {detail.blocked_reason ? (
-              <Alert type="warning" showIcon message="卡点" description={detail.blocked_reason} />
+            <Descriptions size="small" column={2} items={[
+              { key: 'col', label: '当前栏', children: <Tag color={DOT[detail.col]}>{LABEL[detail.col] || detail.col}</Tag> },
+              { key: 'kind', label: '类型', children: detail.kind === 'plan' ? '思路' : (detail.kind === 'ask' ? '决策请示' : '工单卡') },
+              { key: 'gate', label: '等人动作', children: ({ none: '没人等', decide: '拍板', approve: '授权', accept: '验收', info: '知会' }[detail.gate]) || detail.gate || 'none' },
+              { key: 'owner', label: '归谁推进', children: detail.owner === 'owner' ? '用户' : 'AI' },
+              { key: 'anchor', label: '锚点', children: <Text code style={{ fontSize: 12 }}>{detail.anchor || '—'}</Text> },
+            ]} />
+            {detail.accept_criteria && detail.accept_criteria.length > 0 ? (
+              <div>
+                <div style={{ ...metaStyle, marginBottom: 4 }}>验收标准</div>
+                {detail.accept_criteria.map((c, i) => <div key={i} style={{ fontSize: 13, color: TEXT }}>· {c}</div>)}
+              </div>
             ) : null}
+            {detail.kind === 'ask' ? (
+              ask ? <AskPanel ask={ask} busy={busyId === detail.id} onSubmit={submitAsk} />
+                : <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{detail.detail || '请示正文加载中…'}</Paragraph>
+            ) : (
+              <Paragraph style={{ whiteSpace: 'pre-wrap', fontSize: 13, marginBottom: 0 }}>{detail.detail || '（无展开说明）'}</Paragraph>
+            )}
+            {detail.blocked_reason ? <Alert type="warning" showIcon message="卡点" description={detail.blocked_reason} /> : null}
             <Space size={6} wrap>
-              {COLS.filter((c) => c !== detail.col).map((c) => (
-                <Button key={c} size="small" loading={busyId === detail.id} onClick={() => moveTo(detail, c)}>
-                  移到{LABEL[c]}
-                </Button>
+              {['running', 'waiting', 'attention', 'review', 'done'].filter((c) => c !== detail.col).map((c) => (
+                <Button key={c} size="small" loading={busyId === detail.id} onClick={() => moveTo(detail, c)}>移到{LABEL[c]}</Button>
               ))}
               <Button size="small" danger loading={busyId === detail.id} onClick={() => closeCard(detail)}>关闭</Button>
             </Space>
             <div>
-              <div style={{ ...metaStyle, marginBottom: 6 }}>操作留痕（mem.task_event，最近 {events.length} 条）</div>
+              <div style={{ ...metaStyle, marginBottom: 6 }}>操作留痕（最近 {events.length} 条）</div>
               {events.length === 0 ? <div style={metaStyle}>还没有留痕记录</div> : null}
               {events.map((e) => (
                 <div key={e.id} style={{ fontSize: 12, color: MUTED, lineHeight: 1.7 }}>
