@@ -245,7 +245,8 @@ def report(path: Path) -> None:
     for conv in convs:
         cid = PREFIX + conv["id"]
         for m in (conv.get("messages") or []):
-            key = (cid, int(m.get("index")))
+            idx = m.get("index")
+            key = (cid, int(idx) if idx is not None else -1)  # None 时别让 int(None) 抛 TypeError
             if key not in db:
                 missing += 1
                 continue
