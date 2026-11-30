@@ -253,6 +253,7 @@ export default function Tasks() {
   // 顶部快速录入
   const [quick, setQuick] = useState('idea');
   const [quickTitle, setQuickTitle] = useState('');
+  const [quickContent, setQuickContent] = useState('');
   const [acceptOpen, setAcceptOpen] = useState(false);
   const [acceptForm, setAcceptForm] = useState({ title: '', criteria: '' });
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -315,18 +316,20 @@ export default function Tasks() {
   // 顶部一键录入：思路 / 待办 / 决策
   const quickAdd = async () => {
     const title = quickTitle.trim();
-    if (!title) { message.warning('先写一句话'); return; }
+    const content = quickContent.trim();
+    if (!title) { message.warning('先写一句话标题'); return; }
     const cfg = QUICK[quick];
     setSaving(true);
     try {
       const payload = {
-        title, kind: cfg.kind, col: cfg.col, gate: cfg.gate, owner: cfg.owner,
+        title, detail: content, kind: cfg.kind, col: cfg.col, gate: cfg.gate, owner: cfg.owner,
         source: 'page-quick', actor: 'page',
       };
       if (cfg.criteria) payload.accept_criteria = cfg.criteria;
       await api.taskCreate(payload);
       message.success(cfg.help);
       setQuickTitle('');
+      setQuickContent('');
       // 录思路留在我的台；录待办/决策切到对应视图 immediate 可见
       if (quick === 'todo') setView('ai');
       if (quick === 'idea' || quick === 'decide') setView('me');
@@ -408,9 +411,23 @@ export default function Tasks() {
     if (!answerKey && !note) { message.warning('选一个选项，或写下批注'); return; }
     setBusyId(detail.id);
     try {
-      const r = await api.askReply({ ask_key: ask.ask_key, answer_key: answerKey, answer_note: note });
-      message.success(`已入库：${r.row?.answer_key ? `选 ${r.row.answer_key}` : '只交批注'} · 卡片移入「完成」 · AI 下一轮接盘`);
-      setDetail(null); setAsk(null); reload();
+      if (answerKey) {
+        const r = await api.askReply({ ask_key: ask.ask_key, answer_key: answerKey, answer_note: note });
+        message.success(`已入库：选 ${r.row?.answer_key || answerKey} · 卡片移入「完成」 · AI 下一轮接盘`);
+        setDetail(null); setAsk(null); reload();
+      } else {
+        // 只交批注（2026-12-01 修复死按钮）：不拍板、请示保持待决策。
+        // 优先走 asks/reply（后端升级后批注进 mem.ask 批注区）；
+        // 老后端硬拒空 answer_key（「answer_key 必填」），此时退回卡片留痕，同样入库可查。
+        try {
+          await api.askReply({ ask_key: ask.ask_key, answer_key: '', answer_note: note });
+          message.success('批注已入库（请示批注区）· 请示保持待决策');
+        } catch {
+          await api.taskMove({ id: detail.id, col: detail.col || 'waiting', order_idx: detail.order_idx || 0, note });
+          message.success('批注已入库（卡片操作留痕）· 请示保持待决策');
+        }
+        setDetail(null); setAsk(null); reload();
+      }
     } catch (e) {
       message.error(`入库失败：${e.message || e}`);
     } finally {
@@ -626,14 +643,22 @@ export default function Tasks() {
               options={Object.entries(QUICK).map(([value, c]) => ({ value, label: c.label }))} />
             <span style={metaStyle}>{QUICK[quick].help}</span>
           </div>
-          <Space.Compact style={{ width: '100%' }}>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
             <Input size="large" value={quickTitle} onChange={(e) => setQuickTitle(e.target.value)}
-              onPressEnter={quickAdd}
-              placeholder={quick === 'idea' ? '例：把 6 批授权并成一次拍板' : quick === 'todo' ? '例：查清 502 上游并给修复方案（晚上 AI 做）' : '例：外部还要不要访问这三站？'} />
+              onPressEnter={quickAdd} maxLength={200}
+              placeholder={quick === 'idea' ? '一句话标题：例：把 6 批授权并成一次拍板' : quick === 'todo' ? '一句话标题：例：查清 502 上游并给修复方案' : '一句话标题：例：外部还要不要访问这三站？'} />
             <Button size="large" type="primary" loading={saving} onClick={quickAdd}>上看板</Button>
-          </Space.Compact>
+          </div>
+          <Input.TextArea
+            value={quickContent}
+            onChange={(e) => setQuickContent(e.target.value)}
+            maxLength={4000}
+            autoSize={{ minRows: 2, maxRows: 6 }}
+            placeholder="可选：详细内容写这里（背景、来龙去脉、验收口径、AI 要做什么）。标题只写一句；长文本不要塞进标题。"
+            style={{ marginTop: 10 }}
+          />
           <div style={{ ...metaStyle, marginTop: 8 }}>
-            录完立刻上看板，不写库以外的任何东西；AI 下次接入看板时接走执行（当前没有后台守护进程自动跑）。
+            标题最多 200 字，内容最多 4000 字；录完立刻上看板，不写库以外的任何东西；AI 下次接入看板时接走执行（当前没有后台守护进程自动跑）。
           </div>
         </div>
       )}
@@ -733,6 +758,7 @@ export default function Tasks() {
                   {e.created_at} · {e.action}
                   {e.from_col || e.to_col ? ` · ${LABEL[e.from_col] || e.from_col || '—'} → ${LABEL[e.to_col] || e.to_col || '—'}` : ''}
                   {e.actor ? ` · ${e.actor}` : ''}
+                  {e.note ? ` · 批注「${e.note}」` : ''}
                   {e.ok ? null : <span style={{ color: DOT.attention }}> · 被拒：{e.error}</span>}
                 </div>
               ))}

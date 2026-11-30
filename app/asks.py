@@ -260,14 +260,40 @@ def answer_ask(user: str, ident: str, answer_key: str, note: str, actor: str) ->
     if ask["status"] not in ("pending", "deferred", "expired"):
         return {"ok": False, "error": f"这条已是 {ask['status']}，不重复拍板"}
     keys = [str(o.get("key")) for o in _opts_of(ask)]
-    answer_key = (answer_key or "").strip().upper()[:1]
-    if not answer_key:
-        return {"ok": False, "error": f"answer_key 必填（{'/'.join(keys)}）"}
-    if answer_key not in keys:
-        return {"ok": False, "error": f"answer_key 只允许 {'/'.join(keys)}"}
     note = (note or "").strip()
     if len(note) > _NOTE_MAX:
         return {"ok": False, "error": f"批注超过 {_NOTE_MAX} 字"}
+    answer_key = (answer_key or "").strip().upper()[:1]
+    if not answer_key:
+        # 只交批注（2026-12-01 用户报「只交批注提示 answer_key 必填」的死按钮）：
+        # 不拍板、不改状态，批注追加进 result.notes，请示保持 pending，卡片留在原栏。
+        # AI 拉详情（asks_detail 返回 result）和 mem.ask 直读都看得到。
+        if not note:
+            return {"ok": False, "error": f"answer_key 必填（{'/'.join(keys)}），或写一句批注"}
+        _exec(
+            """update mem.ask set
+                 result = jsonb_set(result, '{notes}',
+                   coalesce(result->'notes', '[]'::jsonb) || jsonb_build_array(
+                     jsonb_build_object('note', %s::text, 'actor', %s::text,
+                       'at', to_char(now() at time zone 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS')))),
+                 updated_at = now()
+               where id = %s and user_id = %s""",
+            (note, actor, ask["id"], user),
+        )
+        audit(user_id=user, card_id=ask.get("card_id"), card_key=ask["ask_key"], action="note",
+              from_col="waiting", to_col="waiting", actor=actor, note=note[:400],
+              payload={"ask_key": ask["ask_key"], "ask_id": ask["id"], "note_only": True,
+                       "title": (ask.get("title") or "")[:200]})
+        row = _one(
+            f"""select id, ask_key, title, recommend, status, answer_key, answer_note, answered_by,
+                       {_TS.format(col='answered_at')} as answered_at, result, card_id
+                from mem.ask where id = %s""",
+            (ask["id"],),
+        )
+        log.info("请示只交批注 %s by %s（未拍板）", ask["ask_key"], actor)
+        return {"ok": True, "note_only": True, "row": row}
+    if answer_key not in keys:
+        return {"ok": False, "error": f"answer_key 只允许 {'/'.join(keys)}"}
 
     _exec(
         """update mem.ask set
