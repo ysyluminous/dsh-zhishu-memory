@@ -399,6 +399,26 @@ def move_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
     bad = gate_error(cur["kind"], cur.get("gate") or "none", cur.get("owner") or "ai", to_col, ac)
     if bad:
         return {"ok": False, "error": bad}
+    # 验收结论（2026-11-30）：gate='accept' 的卡点「通过 / 打回」时写 accept_result。
+    # verdict 只允许 pass/reject，打回必填一句原因；时间用库时区，和其余列口径一致。
+    ar = b.get("accept_result")
+    accept_sql = ""
+    accept_params: list[Any] = []
+    verdict_note = ""
+    if isinstance(ar, dict) and ar:
+        verdict = str(ar.get("verdict") or "").strip()
+        if verdict not in ("pass", "reject"):
+            return {"ok": False, "error": "验收结论只允许 pass / reject"}
+        note = str(ar.get("note") or "")[:400]
+        if verdict == "reject" and not note:
+            return {"ok": False, "error": "打回必须写一句原因"}
+        accept_sql = (
+            ", accept_result = jsonb_build_object("
+            "'verdict', %s, 'note', %s, 'by', %s, "
+            "'at', to_char(now() at time zone 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS'))"
+        )
+        accept_params = [verdict, note, actor]
+        verdict_note = f" · 验收 {verdict}{('：' + note) if note else ''}"
     closed = b.get("closed")
     closed = bool(cur["closed"]) if closed is None else bool(closed)
     blocked = b.get("blocked_reason")
@@ -419,18 +439,19 @@ def move_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
                order_idx = %s,
                updated_by = %s,
                updated_at = now()
+               {accept_sql}
          where user_id = %s and id = %s
         returning {_SELECT_COLS}
         """,
-        (to_col, closed, (blocked or ""), fields["order_idx"], actor, user, card_id),
+        (to_col, closed, (blocked or ""), fields["order_idx"], actor, *accept_params, user, card_id),
     )
     if not row:
         return {"ok": False, "error": "更新失败"}
     audit(
         user_id=user, card_id=card_id, card_key=cur["card_key"], action="close" if closed else "move",
         from_col=cur["col"], to_col=to_col, actor=actor,
-        note=str(b.get("note") or "")[:400],
-        payload={"title": cur["title"][:120]},
+        note=(str(b.get("note") or "")[:400] + verdict_note)[:400],
+        payload={"title": cur["title"][:120], "verdict": (ar or {}).get("verdict") if isinstance(ar, dict) else None},
     )
     return {"ok": True, "row": row, "from_col": cur["col"], "to_col": to_col}
 
