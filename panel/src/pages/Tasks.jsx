@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Descriptions, Drawer, Empty, Input, Modal,
+  Alert, Button, Descriptions, Drawer, Empty, Input, Modal, Pagination,
   Radio, Segmented, Select, Space, Switch, Tag, Typography, message,
 } from 'antd';
 import { useLoad, api } from '../api';
@@ -30,6 +30,15 @@ const BATCH_LABEL = {
   E: 'E 数据层', F: 'F 记忆本体', board: '看板自身',
 };
 const metaStyle = { fontSize: 12, color: MUTED };
+
+// 一屏三列 + 每列最多 8 条：排序后分页，超出的翻页看，不再往下拖一大屏。
+const PAGE_SIZE = 8;
+const SORTS = {
+  updated: { label: '最近更新', cmp: (a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')) },
+  created: { label: '最新录入', cmp: (a, b) => Number(b.id || 0) - Number(a.id || 0) },
+  title: { label: '按标题', cmp: (a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'zh-CN') },
+};
+const sorted = (list, by) => [...(list || [])].sort((a, b) => (SORTS[by] || SORTS.updated).cmp(a, b));
 
 // 后端把 jsonb 用 ::text 返回，可能是字符串也可能是对象，统一解析成对象。
 const parseJSON = (v) => {
@@ -189,6 +198,16 @@ export default function Tasks() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+
+  // 每列独立页码 + 全局排序（列 key 稳定：视图+栏位）
+  const [pages, setPages] = useState({});
+  const [sortBy, setSortBy] = useState(() => {
+    try { return localStorage.getItem('zhishu.board.sort') || 'updated'; } catch { return 'updated'; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('zhishu.board.sort', sortBy); } catch { /* 忽略 */ }
+    setPages({}); // 换排序回到第一页，避免停在第 N 页看到空列
+  }, [sortBy]);
 
   // 顶部快速录入
   const [quick, setQuick] = useState('idea');
@@ -403,32 +422,82 @@ export default function Tasks() {
     </div>
   );
 
-  // 可拖放栏（AI 台三栏 + 我的台决策/验收之间）
-  const column = (col, list, section) => (
-    <div key={col}
-      onDragOver={(e) => { e.preventDefault(); setOver(col); }}
-      onDragLeave={() => setOver((v) => (v === col ? '' : v))}
-      onDrop={(e) => {
-        e.preventDefault(); setOver('');
-        const r = drag; setDrag(null);
-        if (r && r.col !== col) moveTo(r, col);
-      }}
-      style={{
-        background: SOFT, border: `1px solid ${over === col ? DOT[col] : LINE}`,
-        borderRadius: 8, padding: 10, minHeight: 200, display: 'flex', flexDirection: 'column', gap: 8,
-      }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-        <span style={{ width: 8, height: 8, borderRadius: 4, background: DOT[col], display: 'inline-block' }} />
-        <span style={{ fontSize: 15, color: TEXT, fontWeight: 600 }}>{LABEL[col]}</span>
-        <span style={metaStyle}>{list.length}</span>
-      </div>
-      {list.length === 0 ? (
-        <div style={{ ...metaStyle, padding: '12px 2px' }}>
-          {col === 'done' && recentDone ? '近 7 天没有完成的卡；关掉「近 7 天」看全部' : '这一栏是空的'}
-        </div>
-      ) : list.map((r) => card(r, section))}
+  // 每列排序 + 分页：一屏只放 8 条，超出翻页。
+  const pageInfo = (key, list) => {
+    const ordered = sorted(list, sortBy);
+    const total = ordered.length;
+    const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    const page = Math.min(pages[key] || 1, pageCount);
+    return { ordered, total, pageCount, page, slice: ordered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE) };
+  };
+  const pager = (key, info, compact) => info.total <= PAGE_SIZE ? null : (
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: 8 }}>
+      <Pagination size="small" simple current={info.page} total={info.total} pageSize={PAGE_SIZE}
+        onChange={(p) => setPages((v) => ({ ...v, [key]: p }))} />
+      {!compact ? <span style={metaStyle}>{info.page}/{info.pageCount} 页</span> : null}
     </div>
   );
+
+  // 可拖放栏（AI 台三栏 + 我的台决策/验收之间）
+  const column = (col, list, section, title) => {
+    const key = `${view}:${col}`;
+    const info = pageInfo(key, list);
+    return (
+      <div key={col}
+        onDragOver={(e) => { e.preventDefault(); setOver(col); }}
+        onDragLeave={() => setOver((v) => (v === col ? '' : v))}
+        onDrop={(e) => {
+          e.preventDefault(); setOver('');
+          const r = drag; setDrag(null);
+          if (r && r.col !== col) moveTo(r, col);
+        }}
+        style={{
+          background: SOFT, border: `1px solid ${over === col ? DOT[col] : LINE}`,
+          borderRadius: 8, padding: 10, display: 'flex', flexDirection: 'column', gap: 8,
+          minHeight: 220, minWidth: 0,
+        }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+          <span style={{ width: 8, height: 8, borderRadius: 4, background: DOT[col], display: 'inline-block' }} />
+          <span style={{ fontSize: 15, color: TEXT, fontWeight: 600 }}>{title || LABEL[col]}</span>
+          <span style={metaStyle}>{info.total}{info.total > PAGE_SIZE ? ` · 第${info.page}/${info.pageCount}页` : ''}</span>
+          {col === 'review' ? (
+            <span style={{ marginLeft: 'auto' }}>
+              <Button size="small" onClick={() => setAcceptOpen(true)}>+ 加待验收</Button>
+            </span>
+          ) : null}
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minHeight: 0 }}>
+          {info.total === 0 ? (
+            <div style={{ ...metaStyle, padding: '12px 2px' }}>
+              {col === 'done' && recentDone ? '近 7 天没有完成的卡；关掉「近 7 天」看全部' : '这一栏是空的'}
+            </div>
+          ) : info.slice.map((r) => card(r, section))}
+        </div>
+        {pager(key, info, true)}
+      </div>
+    );
+  };
+
+  // 思路列：不接拖放（plan 不是看板栏位），但同样排序 + 每页 8 条。
+  const ideaColumn = () => {
+    const key = `${view}:plan`;
+    const info = pageInfo(key, groups.me.idea);
+    return (
+      <div style={{
+        background: SOFT, border: `1px solid ${LINE}`, borderRadius: 8, padding: 10,
+        display: 'flex', flexDirection: 'column', gap: 8, minHeight: 220, minWidth: 0,
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+          <span style={{ width: 8, height: 8, borderRadius: 4, background: DOT.plan, display: 'inline-block' }} />
+          <span style={metaStyle}>{info.total}{info.total > PAGE_SIZE ? ` · 第${info.page}/${info.pageCount}页` : ''}</span>
+        </div>
+        {info.total === 0 ? (
+          <div style={{ ...metaStyle, padding: '12px 2px' }}>还没记思路。用上面「快速记一条」写一句。</div>
+        ) : info.slice.map((r) => card(r, 'idea'))}
+        {pager(key, info, true)}
+      </div>
+    );
+  };
 
   const sectionTitle = (text, note, extra) => (
     <div style={{ display: 'flex', alignItems: 'center', gap: 10, margin: '2px 0 8px' }}>
@@ -457,6 +526,9 @@ export default function Tasks() {
             value={q} onChange={(e) => setQ(e.target.value)} />
           <Select style={{ width: 120 }} value={batch} onChange={setBatch}
             options={[{ value: '', label: '全部批次' }, ...Object.entries(BATCH_LABEL).map(([value, label]) => ({ value, label }))]} />
+          <Select style={{ width: 112 }} value={sortBy} onChange={setSortBy}
+            options={Object.entries(SORTS).map(([value, s]) => ({ value, label: s.label }))} />
+          <span style={metaStyle}>每页 {PAGE_SIZE} 条</span>
           <span style={metaStyle}>完成栏近 7 天</span>
           <Switch size="small" checked={recentDone} onChange={setRecentDone} />
           <Button size="small" onClick={reload} loading={loading}>刷新</Button>
@@ -487,43 +559,33 @@ export default function Tasks() {
         </div>
       )}
 
-      {/* 我的台：思路 / 决策 / 验收 */}
+      {/* 我的台：一屏三列 思路 / 决策 / 验收，每列最多 8 条 */}
       {view === 'me' && (
-        <div style={{ marginTop: 16, display: 'grid', gap: 18 }}>
-          <section>
-            {sectionTitle('思路', `${groups.me.idea.length} 条 · 你的想法与方向，AI 拆成方案`, null)}
-            {groups.me.idea.length === 0 ? (
-              <div style={{ ...metaStyle, padding: 12, border: `1px dashed ${LINE}`, borderRadius: 8 }}>还没记思路。用上面「快速记一条」写一句。</div>
-            ) : (
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>{groups.me.idea.map((r) => card(r, 'idea'))}</div>
-            )}
-          </section>
-          <section>
-            {sectionTitle('决策', `${groups.me.decide.length} 条 · 等你拍板 / 授权`, null)}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
-              {column('waiting', groups.me.decide, 'decide')}
-            </div>
-          </section>
-          <section>
-            {sectionTitle('验收', `${groups.me.accept.length} 条 · AI 交付、你点通过或打回`,
-              <Button size="small" onClick={() => setAcceptOpen(true)}>+ 加待验收</Button>)}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
-              {column('review', groups.me.accept, 'accept')}
-            </div>
-          </section>
+        <>
           {aiAttentionCards.length > 0 && (
-            <Alert type="info" showIcon style={{ marginTop: 2 }}
+            <Alert type="info" showIcon style={{ marginTop: 12 }}
               message={`需要关注 ${aiAttentionCards.length} 条 · 最老 ${Math.max(...aiAttentionCards.map((r) => r.age_h || 0)).toFixed(1)}h`}
               description="超时挂起的卡在这里汇总（详情在 AI 台）。" />
           )}
-        </div>
+          <div style={{
+            marginTop: 12, display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+            gap: 12, alignItems: 'start',
+          }}>
+            <section>
+              <div style={{ marginBottom: 8 }}>{sectionTitle('思路', `${groups.me.idea.length} 条 · 你的想法与方向，AI 拆成方案`, null)}</div>
+              {ideaColumn()}
+            </section>
+            {column('waiting', groups.me.decide, 'decide', '决策 · 等你拍板')}
+            {column('review', groups.me.accept, 'accept', '验收 · 通过或打回')}
+          </div>
+        </>
       )}
 
       {/* AI 台：运行中 / 需要关注 / 已完成（人只看不动作） */}
       {view === 'ai' && (
         <div style={{ marginTop: 16 }}>
           {sectionTitle('AI 正在做什么 / 做完了什么', `运行中 ${groups.ai.running.length} · 需要关注 ${groups.ai.attention.length} · 已完成 ${groups.ai.done.length}`, null)}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 12 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 12, alignItems: 'start' }}>
             {column('running', groups.ai.running, 'ai')}
             {column('attention', groups.ai.attention, 'ai')}
             {column('done', groups.ai.done, 'ai')}
