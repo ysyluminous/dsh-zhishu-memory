@@ -30,6 +30,7 @@ from . import visibility as _visibility
 from . import doc_version as _doc_version
 from .config import DATA_DIR, DEFAULT_USER, MEM_DSN, REQUIRE_KEY, ZHISHU_DSN
 from . import jsonl as _jsonl
+from . import query_clean as _query_clean
 
 
 def _conn(dsn: str):
@@ -684,6 +685,10 @@ def _search_rule_results(user_id: str, query: str,
 
 def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", include_pending: bool = False,
            include_conversations: bool = True, include_history: bool = False) -> dict[str, Any]:
+    # 2026-11-30：与 gate 同一套查询清洗（只洗查询，不洗正文；剥前剥后留证）。
+    _strip_info = _query_clean.strip(query or "")
+    _query_clean.log_strip(_strip_info, "search", "", None)
+    query = _strip_info["clean"]
     scope = (scope or "auto").lower()
     limit = max(1, min(limit, 50))
     if scope == "personal":
@@ -3028,9 +3033,16 @@ def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = 
     2026-11-27：mode="fast" 走 L1 索引快车道（只出 规则/事项/文档 的标题+描述+路径，
     不扫正文，目标 <1s）；默认空串仍走原来的全文召回，老客户端行为不变。
     """
+    # 2026-11-30（定）：检索前剥掉会话前缀（[Message from …] 这类）。
+    # 只洗查询、不洗写回正文；白名单规则见 app/query_clean.py；剥前剥后进 logs/gate-strip.jsonl。
+    _strip_info = _query_clean.strip(query or "")
+    _query_clean.log_strip(_strip_info, source, conversation_id, turn)
+    query = _strip_info["clean"]
     if (mode or "").strip().lower() in ("fast", "l1", "index"):
-        return gate_fast(query, user_id, source, conversation_id, role, limit,
-                         include_pending, log_sink)
+        _fast = gate_fast(query, user_id, source, conversation_id, role, limit,
+                          include_pending, log_sink)
+        _fast["query_strip"] = _query_clean.summary(_strip_info)
+        return _fast
     t0 = time.monotonic()
     stages: dict[str, int] = {}
 
@@ -3268,6 +3280,7 @@ def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = 
                 "recall_mode": recall_mode, "fallback_used": fallback,
                 "extract_hint": extract_hint, "stale_writeback": bool(stale),
                 "results": merged, "context": context,
+                "query_strip": _query_clean.summary(_strip_info),
                 "project_reads": {k: proj.get(k) for k in ("matched", "project", "hits", "reads")}}
     except Exception as e:
         latency = _gate_elapsed_ms(t0)
