@@ -105,12 +105,65 @@ def container_facts() -> dict:
     return facts
 
 
-def one_round() -> dict:
+def last_poll() -> dict | None:
+    """读上一轮 collector-poll，用来对比 digest / StartedAt。"""
+    try:
+        lines = EVENTS.read_text(encoding="utf-8").strip().splitlines()
+        for line in reversed(lines):
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if row.get("event") == "collector-poll":
+                return row
+    except Exception:
+        pass
+    return None
+
+
+def disk_free_gb(drive: str = "D") -> float | None:
+    """D 盘剩余（GB）。2026-12-01 要每 30 分钟一个点，采集器每 5 分钟记一次更密。"""
+    try:
+        import shutil
+
+        total, used, free = shutil.disk_usage(f"{drive}:\\")
+        return round(free / (1024 ** 3), 2)
+    except Exception:
+        return None
+
+
+def one_round() -> list[dict]:
     d = check_drift()
     h = health()
     gp = h.get("gate_partial_today") or {}
     cf = container_facts()
-    return {
+    prev = last_poll()
+
+    events: list[dict] = []
+    # 2026-12-01 定：同 tag 被覆盖 → 写 tag-overwritten（带前后 digest），不追人只留证
+    if prev and prev.get("manifest_digest") and cf["manifest_digest"]:
+        if prev["manifest_digest"] != cf["manifest_digest"] and prev.get("config_image") == cf["config_image"]:
+            events.append({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+                "event": "tag-overwritten",
+                "tag": cf["config_image"],
+                "prev_digest": prev["manifest_digest"],
+                "new_digest": cf["manifest_digest"],
+                "prev_image_id": prev.get("image_id", ""),
+                "new_image_id": cf["image_id"],
+            })
+    # 容器被 recreate：StartedAt 变了
+    if prev and prev.get("started_at") and cf["started_at"] and prev["started_at"] != cf["started_at"]:
+        events.append({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+            "event": "container-recreated",
+            "prev_started_at": prev["started_at"],
+            "new_started_at": cf["started_at"],
+            "image_id": cf["image_id"],
+            "manifest_digest": cf["manifest_digest"],
+        })
+
+    events.append({
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
         "event": "collector-poll",
         "changes": len(d.get("diff_files") or []),
@@ -119,6 +172,7 @@ def one_round() -> dict:
         "git_sha": d.get("git_sha", ""),
         "git_head": d.get("head", ""),
         "diff_files": d.get("diff_files") or [],
+        "eol_only_files": d.get("eol_only_files") or [],
         "code_error": d.get("error", ""),
         "unregistered_restarts": unregistered_restarts(),
         "gate_partial_pct": gp.get("pct"),
@@ -127,16 +181,20 @@ def one_round() -> dict:
         "started_at": cf["started_at"],
         "image_id": cf["image_id"],
         "manifest_digest": cf["manifest_digest"],
-    }
+        "config_image": cf["config_image"],
+        "disk_free_gb": disk_free_gb("D"),
+    })
+    return events
 
 
 def main() -> int:
     once = "--once" in sys.argv
     while True:
-        row = one_round()
+        rows = one_round()
         with EVENTS.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        print(json.dumps(row, ensure_ascii=False), flush=True)
+            for row in rows:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(json.dumps(rows[-1], ensure_ascii=False), flush=True)
         if once:
             return 0
         time.sleep(INTERVAL)
