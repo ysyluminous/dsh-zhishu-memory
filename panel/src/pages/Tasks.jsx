@@ -8,6 +8,14 @@ import { useLoad, api } from '../api';
 const { Text, Paragraph, Title } = Typography;
 const { TextArea } = Input;
 
+// 验收标准兜底：旧数据/后端可能给字符串、对象或 null，统一成数组再渲染，
+// 否则直接 .map 会白屏（2026-12-01 #tasks 决策面板报错修复）。
+function asList(v) {
+  if (Array.isArray(v)) return v.filter((x) => x != null && String(x).trim() !== '');
+  if (v == null || v === '') return [];
+  return [String(v)];
+}
+
 // 看板面配色全部走 Ant Design 主题变量（2026-11-29 全站明暗切换）。
 const BG = 'var(--ant-color-bg-layout)';
 const CARD = 'var(--ant-color-bg-container)';
@@ -731,10 +739,10 @@ export default function Tasks() {
               { key: 'owner', label: '归谁推进', children: detail.owner === 'owner' ? '用户' : 'AI' },
               { key: 'anchor', label: '锚点', children: <Text code style={{ fontSize: 12 }}>{detail.anchor || '—'}</Text> },
             ]} />
-            {detail.accept_criteria && detail.accept_criteria.length > 0 ? (
+            {asList(detail.accept_criteria).length > 0 ? (
               <div>
                 <div style={{ ...metaStyle, marginBottom: 4 }}>验收标准</div>
-                {detail.accept_criteria.map((c, i) => <div key={i} style={{ fontSize: 13, color: TEXT }}>· {c}</div>)}
+                {asList(detail.accept_criteria).map((c, i) => <div key={i} style={{ fontSize: 13, color: TEXT }}>· {c}</div>)}
               </div>
             ) : null}
             {detail.kind === 'ask' ? (

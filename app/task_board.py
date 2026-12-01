@@ -145,7 +145,7 @@ _SELECT_COLS = """
   id, user_id, card_key, kind, title, detail, batch, wo, source, anchor,
   col, blocked_reason, owner, order_idx, closed,
   gate, ask_key,
-  coalesce(accept_criteria, '[]'::jsonb)::text as accept_criteria,
+  coalesce(accept_criteria, '[]'::jsonb) as accept_criteria,
   accept_result::text as accept_result,
   to_char(done_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as done_at,
   to_char(created_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as created_at,
