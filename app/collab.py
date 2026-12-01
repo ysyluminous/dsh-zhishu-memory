@@ -380,20 +380,37 @@ def _pick_ai(capability: str = "", exclude: set[str] | None = None,
     return cands[0]
 
 
+def _parse_dt(s: Any) -> datetime | None:
+    s = str(s or "").strip()
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 def task_create(title: str, kind: str = "task", capability: str = "",
-                requirement: str = "", parent_card: str = "",
-                user_id: str | None = None) -> dict[str, Any]:
+requirement: str = "", parent_card: str = "", brief: Any = None,
+deadline: Any = None, want_ai: str = "", want_model: str = "",
+user_id: str | None = None) -> dict[str, Any]:
+    """brief=交底包 {background,constraints[],do[],dont[],acceptance[],acceptance_check,handoff_hint,review_by}；
+    deadline=ISO 时间串。让承接 AI 0 上下文也能开工、知道怎么验收、超时找谁。"""
     uid = user_id or DEFAULT_USER
     t = (title or "").strip()
     if not t:
         raise ValueError("title 不能为空")
     tid = "t-" + datetime.now().strftime("%Y%m%d") + "-" + secrets.token_hex(3)
     _exec(
-        """insert into mem.collab_task (id, user_id, title, kind, capability, requirement, parent_card, state)
-           values (%s,%s,%s,%s,%s,%s,%s,'pending')""",
-        (tid, uid, t[:200], kind or "task", capability or "", requirement or "", parent_card or ""))
+        """insert into mem.collab_task
+             (id, user_id, title, kind, capability, requirement, parent_card, state, brief, deadline,
+              want_ai, want_model)
+           values (%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s,%s,%s)""",
+        (tid, uid, t[:200], kind or "task", capability or "", requirement or "", parent_card or "",
+         json.dumps(brief if isinstance(brief, dict) else {}, ensure_ascii=False), _parse_dt(deadline),
+         str(want_ai or "")[:60], str(want_model or "")[:200]))
     _event("note", to_ai="", task_id=tid, payload={"title": t, "kind": kind or "task"}, user_id=uid)
-    log.info("collab task created %s kind=%s", tid, kind)
+    log.info("collab task created %s kind=%s brief=%s deadline=%s", tid, kind, bool(brief), deadline)
     return {"ok": True, "id": tid}
 
 
@@ -423,14 +440,26 @@ def events_list(limit: int = 80, task_id: str = "",
     return {"ok": True, "events": rows}
 
 
-def dispatch(task_id: str, capability: str | None = None,
+def dispatch(task_id: str, capability: str | None = None, ai_id: str | None = None,
              user_id: str | None = None) -> dict[str, Any]:
+    """派单：显式 ai_id > 任务 want_ai（指定通道） > 按能力/顺序自动选。"""
     uid = user_id or DEFAULT_USER
     t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
     if not t:
         raise ValueError(f"任务 {task_id} 不存在")
     cap = t["capability"] if capability is None else capability
-    ai = _pick_ai(cap, exclude={t["ai_id"]} if t["ai_id"] else set(), user_id=uid)
+    chosen = str((ai_id or "")).strip() or str(t.get("want_ai") or "").strip()
+    if chosen:
+        row = _one("select * from mem.ai_roster where user_id=%s and id=%s", (uid, chosen))
+        if not row:
+            raise ValueError(f"指定的 AI 不存在: {chosen}")
+        if not row["enabled"]:
+            raise ValueError(f"指定的 AI 已停用: {chosen}")
+        if row["health_status"] == "down":
+            raise ValueError(f"指定的 AI 健康=down，换一个或先救援: {chosen}")
+        ai = row
+    else:
+        ai = _pick_ai(cap, exclude={t["ai_id"]} if t["ai_id"] else set(), user_id=uid)
     nxt = int(t["attempt"]) + 1
     if not ai:
         _exec("update mem.collab_task set state='escalated', fail_code='no_ai', "
@@ -442,7 +471,8 @@ def dispatch(task_id: str, capability: str | None = None,
             fail_code='', fail_msg='', heartbeat_at=null, updated_at=now()
             where user_id=%s and id=%s""", (ai["id"], nxt, uid, task_id))
     _event("dispatch", from_ai="dispatcher", to_ai=ai["id"], task_id=task_id,
-           payload={"capability": cap, "attempt": nxt}, user_id=uid)
+           payload={"capability": cap, "attempt": nxt, "want_model": str(t.get("want_model") or ""),
+                     "forced": bool(chosen)}, user_id=uid)
     log.info("dispatch %s -> %s (attempt=%d)", task_id, ai["id"], nxt)
     return {"ok": True, "id": task_id, "ai_id": ai["id"], "name": ai["name"], "attempt": nxt}
 
@@ -709,7 +739,9 @@ def register_collab(mcp) -> None:  # noqa: ANN001
             return JSONResponse(task_create(
                 title=str(body.get("title", "")), kind=str(body.get("kind", "task")),
                 capability=str(body.get("capability", "")), requirement=str(body.get("requirement", "")),
-                parent_card=str(body.get("parent_card", "")), user_id=_uid(request)))
+                parent_card=str(body.get("parent_card", "")), brief=body.get("brief"),
+                deadline=body.get("deadline"), want_ai=str(body.get("want_ai", "")),
+                want_model=str(body.get("want_model", "")), user_id=_uid(request)))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
@@ -717,7 +749,8 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         body = await request.json()
         try:
             return JSONResponse(dispatch(str(body.get("id", "")), body.get("capability"),
-                                        _uid(request)))
+                                        ai_id=str(body.get("ai_id") or "") or None,
+                                        user_id=_uid(request)))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
@@ -766,7 +799,12 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         return JSONResponse(events_list(limit=lim, task_id=tid, user_id=_uid(request)))
 
     async def collab_probe_report(request: Request) -> JSONResponse:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": "body 必须是 JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "body 必须是 JSON 对象"}, status_code=400)
         return JSONResponse(probe_report(body.get("rows") or [], _uid(request)))
 
     mcp.custom_route("/console/api/collab/tasks", methods=["GET"])(collab_tasks)

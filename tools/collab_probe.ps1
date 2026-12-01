@@ -1,4 +1,4 @@
-# 多 AI 协作 · 宿主健康探针 + 授权后自动救援（2026-12-01 用户定）
+﻿# 多 AI 协作 · 宿主健康探针 + 授权后自动救援（2026-12-01 用户定）
 #
 # 为什么必须在宿主跑：app 容器不是 host 网络，容器里的 127.0.0.1 摸不到宿主的
 # Strata(:18500) / Paseo daemon(:6767)。所以探针在宿主执行，结果经 x-review-token 上报面板。
@@ -50,7 +50,7 @@ function Get-HttpJson($url, $timeoutSec = 6) {
 }
 
 function Test-ProcessAlive($name) {
-    try { return [bool](Get-Process -Name $name -ErrorAction Stopfully) } catch { return $false }
+    try { return [bool](Get-Process -Name $name -ErrorAction SilentlyContinue) } catch { return $false }
 }
 
 # ── 1) 采集 ─────────────────────────────────────────────────────────────────
@@ -66,13 +66,14 @@ $paseo = Test-TcpPort '127.0.0.1' 6767
 $traeOk = Test-ProcessAlive 'Trae CN'
 $wbOk = Test-ProcessAlive 'WorkBuddy'
 $ocOk = Test-ProcessAlive 'opencode-cli'
+$cpOk = Test-ProcessAlive 'catpaw-cli'
 
 $rows = @(
     [ordered]@{ ai_id = 'paseo-pi'; ok = ($strataOk -and $paseo.ok); note = "$strataNote; Paseo $($paseo.note)" },
     [ordered]@{ ai_id = 'trae-cn';  ok = $traeOk; note = if ($traeOk) { '进程存活' } else { '进程不在' } },
     [ordered]@{ ai_id = 'workbuddy'; ok = $wbOk;  note = if ($wbOk)  { '进程存活' } else { '进程不在' } },
     [ordered]@{ ai_id = 'opencode'; ok = $ocOk;  note = if ($ocOk)  { '进程存活' } else { '进程不在' } },
-    [ordered]@{ ai_id = 'catpaw';  ok = $true;   note = '探针宿主在线（妙手侧触发）' }
+    [ordered]@{ ai_id = 'catpaw';  ok = $cpOk;   note = if ($cpOk)   { 'catpaw-cli 进程存活' } else { '进程不在' } }
 )
 
 $payload = @{ rows = $rows } | ConvertTo-Json -Depth 6
@@ -85,8 +86,9 @@ if (-not $token) { Write-Output '未读到 MEM_REVIEW_TOKEN（docker/.env），�
 $headers = @{ 'x-review-token' = $token; 'Content-Type' = 'application/json' }
 
 function Post-Collab($path, $bodyObj) {
+    if ($bodyObj -is [string]) { $raw = $bodyObj } else { $raw = ($bodyObj | ConvertTo-Json -Depth 6) }
     return Invoke-RestMethod -Method Post -Uri ($ApiBase + $path) -Headers $headers `
-        -Body (($bodyObj | ConvertTo-Json -Depth 6)) -TimeoutSec 30 -UseBasicParsing
+        -Body $raw -TimeoutSec 30 -UseBasicParsing
 }
 
 # ── 2) 上报（状态翻转时服务端会写 SOS/恢复事件并弹通知）──────────────────────
