@@ -221,6 +221,41 @@ def get_skill(skill_id: str, user_id: str | None = None,
     return out
 
 
+# 中文口语 → 书面语归一表（双向生效：query 和库里文本都替换成规范词）。
+# 为什么必须有一层：实测「同一个毛病老是犯怎么固化」召不到 mcode/taste-to-checks，
+# 不是打分错了，是**词根本不是同一个**——库里写「同一个问题反复纠正」，用户说「毛病」；
+# 库里写「变成 test/lint/hook」，用户说「固化」。中文里这类口语/书面语落差极大，
+# 靠 IDF 和权重调不出来，只能在词面层先对齐。
+# 只收真正同义、且换成规范词后不会误伤的词；一对多歧义的（如「搞」）不收。
+_SYNONYMS: dict[str, str] = {
+    # 反复 / 重复
+    "老是": "反复", "总是": "反复", "一直": "反复", "老是犯": "反复",
+    # 问题类（注意「bug」在 query 里常见，统一成「问题」会让英文 bug 查询丢失专指性，
+    # 所以只把中文口语归到「问题」，不动 bug 本身）
+    "毛病": "问题", "报错": "问题", "出错": "问题",
+    # 固化 / 自动化
+    "固化": "自动化", "沉淀": "自动化", "变成规则": "自动化", "成规则": "自动化",
+    # 审查类口语
+    "看看": "审查", "看下": "审查", "过一遍": "审查", "审一下": "审查",
+    "把把关": "审查", "挑错": "审查", "查错": "审查",
+    # 拆分
+    "拆": "拆分", "切分": "拆分",
+    # 上下文
+    "撑爆": "超出", "吃满": "超出", "塞满": "超出", "爆了": "超出",
+    "太长": "过长",
+}
+
+
+def _apply_synonyms(text: str) -> str:
+    """把文本里的口语词替换成规范词（长词优先，避免「老是犯」被「老是」抢先）。"""
+    if not text:
+        return text
+    for src in sorted(_SYNONYMS, key=len, reverse=True):
+        if src in text:
+            text = text.replace(src, _SYNONYMS[src])
+    return text
+
+
 def _cjk_tokens(q: str, limit: int = 30) -> list[str]:
     """把中文 query 切成 bigram（双字）+ 英文单词，供无分词器的召回打分。
 
@@ -238,11 +273,14 @@ def _cjk_tokens(q: str, limit: int = 30) -> list[str]:
     这个库里的 skill 名恰好大量含「上下文」「文件」「会话」，切单字等于自残。
     """
     tokens: list[str] = []
-    # 英文/数字词
-    for w in re.findall(r"[A-Za-z][A-Za-z0-9+#.]{1,19}", q or ""):
+    # 先做口语→书面语归一，否则「毛病/固化」这些词根本无法与库内文本对上。
+    norm = _apply_synonyms(q or "")
+
+    # 英文/数字词（归一后取，避免「bug」被替换前的形态变化影响）
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9+#.]{1,19}", norm):
         tokens.append(w.lower())
 
-    text = q or ""
+    text = norm
     for sw in _STOP_PHRASES:
         text = text.replace(sw, "\u0000")  # 切成段边界
 
@@ -354,12 +392,15 @@ def recall(query: str, category: str = "", limit: int = 3,
             tags_txt = " ".join(str(t) for t in tags)
         else:
             tags_txt = str(tags or "")
-        return {
+        h = {
             "title": (r.get("title") or "").lower(),
             "tags": tags_txt.lower(),
             "when_to_use": (r.get("when_to_use") or "").lower(),
             "description": (r.get("description") or "").lower(),
         }
+        # 库内文本也过一遍同义词归一，和 query 侧对齐。不做这步就只有单向替换，
+        # 「毛病」能对上「问题」但「问题」对不上「毛病」，命中面反而更窄。
+        return {k: _apply_synonyms(v) for k, v in h.items()}
 
     hays = {r["id"]: _hay(r) for r in rows}
     n = len(rows) or 1

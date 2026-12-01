@@ -14,13 +14,16 @@ from __future__ import annotations
 import fnmatch
 import json
 import logging
+import os
 import re
+import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from starlette.requests import Request
 
 from .config import DEFAULT_USER, MEM_DSN
-from .console import _count, _rows
+from .console import _count, _one, _rows
 from .task_board import _exec
 
 log = logging.getLogger("dsh-zhishu-memory.collab")
@@ -316,6 +319,9 @@ def overview(user_id: str | None = None) -> dict[str, Any]:
         """select count(*) as n from mem.sys_message
            where user_id=%s and active=true and acked=false
              and (expires_at is null or expires_at>now())""", (uid,))
+    trows = _rows("select state, count(*) as n from mem.collab_task where user_id=%s group by state", (uid,))
+    tmap = {c["state"]: int(c["n"]) for c in trows}
+    recent_events = events_list(limit=8, user_id=uid)["events"]
     rules = rules_list(uid)
     return {
         "ok": True,
@@ -328,9 +334,252 @@ def overview(user_id: str | None = None) -> dict[str, Any]:
             "plan": cmap.get("plan", 0),
             "review": cmap.get("review", 0),
         },
+        "collab_tasks": {k: tmap.get(k, 0) for k in
+                          ("pending", "dispatched", "claimed", "running",
+                           "done", "failed", "reassigned", "escalated")},
+        "recent_events": recent_events,
         "unread_messages": int(unread or 0),
         "rules_counts": rules.get("counts", {"allow": 0, "deny": 0}),
     }
+
+
+# ── 协作任务 / 事件流 / 自动派单 / 超时改派 / 探针上报（第二批） ──────────────
+
+HEARTBEAT_TIMEOUT_MIN = max(1, int(os.getenv("COLLAB_HEARTBEAT_TIMEOUT_MIN") or "20"))
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _event(type_: str, from_ai: str = "", to_ai: str = "", task_id: str = "",
+           payload: Any = None, user_id: str | None = None) -> None:
+    _exec(
+        """insert into mem.collab_event (user_id, type, from_ai, to_ai, task_id, payload)
+           values (%s,%s,%s,%s,%s,%s::jsonb)""",
+        (user_id or DEFAULT_USER, type_, from_ai or "", to_ai or "", task_id or "",
+         json.dumps(payload if payload is not None else {}, ensure_ascii=False)),
+    )
+
+
+def _pick_ai(capability: str = "", exclude: set[str] | None = None,
+             user_id: str | None = None) -> dict[str, Any] | None:
+    """自动主控选人：启用且非 down，能力匹配优先，再按 preferred_order 升序。"""
+    uid = user_id or DEFAULT_USER
+    skip = exclude or set()
+    cands = [r for r in _rows(
+        """select * from mem.ai_roster where user_id=%s and enabled and health_status<>'down'
+           order by preferred_order asc, id asc""", (uid,))
+        if r["id"] not in skip]
+    if not cands:
+        return None
+    if capability:
+        want = [c for c in cands if capability in (c.get("capabilities") or [])]
+        if want:
+            return want[0]
+    return cands[0]
+
+
+def task_create(title: str, kind: str = "task", capability: str = "",
+                requirement: str = "", parent_card: str = "",
+                user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    t = (title or "").strip()
+    if not t:
+        raise ValueError("title 不能为空")
+    tid = "t-" + datetime.now().strftime("%Y%m%d") + "-" + secrets.token_hex(3)
+    _exec(
+        """insert into mem.collab_task (id, user_id, title, kind, capability, requirement, parent_card, state)
+           values (%s,%s,%s,%s,%s,%s,%s,'pending')""",
+        (tid, uid, t[:200], kind or "task", capability or "", requirement or "", parent_card or ""))
+    _event("note", to_ai="", task_id=tid, payload={"title": t, "kind": kind or "task"}, user_id=uid)
+    log.info("collab task created %s kind=%s", tid, kind)
+    return {"ok": True, "id": tid}
+
+
+def task_list(state: str = "", limit: int = 100,
+              user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    lim = max(1, min(int(limit), 500))
+    if state:
+        rows = _rows("select * from mem.collab_task where user_id=%s and state=%s "
+                     "order by updated_at desc limit %s", (uid, state, lim))
+    else:
+        rows = _rows("select * from mem.collab_task where user_id=%s "
+                     "order by updated_at desc limit %s", (uid, lim))
+    return {"ok": True, "tasks": rows}
+
+
+def events_list(limit: int = 80, task_id: str = "",
+                user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    lim = max(1, min(int(limit), 300))
+    if task_id:
+        rows = _rows("select * from mem.collab_event where user_id=%s and task_id=%s "
+                     "order by ts desc limit %s", (uid, task_id, lim))
+    else:
+        rows = _rows("select * from mem.collab_event where user_id=%s "
+                     "order by ts desc limit %s", (uid, lim))
+    return {"ok": True, "events": rows}
+
+
+def dispatch(task_id: str, capability: str | None = None,
+             user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
+    if not t:
+        raise ValueError(f"任务 {task_id} 不存在")
+    cap = t["capability"] if capability is None else capability
+    ai = _pick_ai(cap, exclude={t["ai_id"]} if t["ai_id"] else set(), user_id=uid)
+    nxt = int(t["attempt"]) + 1
+    if not ai:
+        _exec("update mem.collab_task set state='escalated', fail_code='no_ai', "
+              "fail_msg='无可用 AI', updated_at=now() where user_id=%s and id=%s", (uid, task_id))
+        _event("escalate", from_ai="dispatcher", task_id=task_id,
+               payload={"reason": "无可用 AI"}, user_id=uid)
+        return {"ok": False, "error": "无可用 AI，已升级"}
+    _exec("""update mem.collab_task set state='dispatched', ai_id=%s, attempt=%s,
+            fail_code='', fail_msg='', heartbeat_at=null, updated_at=now()
+            where user_id=%s and id=%s""", (ai["id"], nxt, uid, task_id))
+    _event("dispatch", from_ai="dispatcher", to_ai=ai["id"], task_id=task_id,
+           payload={"capability": cap, "attempt": nxt}, user_id=uid)
+    log.info("dispatch %s -> %s (attempt=%d)", task_id, ai["id"], nxt)
+    return {"ok": True, "id": task_id, "ai_id": ai["id"], "name": ai["name"], "attempt": nxt}
+
+
+def claim(task_id: str, ai_id: str, user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
+    if not t:
+        raise ValueError(f"任务 {task_id} 不存在")
+    aid = (ai_id or "").strip()
+    if not aid:
+        raise ValueError("ai_id 不能为空")
+    _exec("""update mem.collab_task set state='claimed', ai_id=%s, claimed_at=now(),
+            heartbeat_at=now(), updated_at=now() where user_id=%s and id=%s""", (aid, uid, task_id))
+    _event("claim", from_ai=aid, task_id=task_id, user_id=uid)
+    return {"ok": True, "id": task_id, "ai_id": aid}
+
+
+def heartbeat(task_id: str, ai_id: str = "", note: str = "",
+              user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
+    if not t:
+        raise ValueError(f"任务 {task_id} 不存在")
+    _exec("""update mem.collab_task set state='running', heartbeat_at=now(), updated_at=now()
+            where user_id=%s and id=%s""", (uid, task_id))
+    _event("heartbeat", from_ai=ai_id or t["ai_id"], task_id=task_id,
+           payload={"note": note[:200]}, user_id=uid)
+    return {"ok": True, "id": task_id}
+
+
+def _fail_task(t: dict[str, Any], code: str, msg: str,
+               user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    nxt = int(t["attempt"]) + 1
+    cap = t.get("capability") or ""
+    old_ai = t.get("ai_id") or ""
+    if nxt <= max(2, int(t.get("max_attempt") or 2)):
+        ai = _pick_ai(cap, exclude={old_ai}, user_id=uid)
+        if ai:
+            _exec("""update mem.collab_task set state='dispatched', ai_id=%s, attempt=%s,
+                    fail_code=%s, fail_msg=%s, heartbeat_at=null, updated_at=now()
+                    where user_id=%s and id=%s""", (ai["id"], nxt, code, (msg or "")[:300], uid, t["id"]))
+            _event("reassign", from_ai=old_ai, to_ai=ai["id"], task_id=t["id"],
+                   payload={"reason": code, "msg": (msg or "")[:300], "attempt": nxt}, user_id=uid)
+            return {"ok": True, "state": "dispatched", "ai_id": ai["id"], "attempt": nxt}
+        _exec("update mem.collab_task set state='escalated', updated_at=now() "
+              "where user_id=%s and id=%s", (uid, t["id"]))
+        _event("escalate", from_ai=old_ai, task_id=t["id"],
+               payload={"reason": "无可用 AI 接手"}, user_id=uid)
+        message_create(f"协作任务需人工接手：{t['title']}", f"{code}: {msg}",
+                       level="warn", source="dispatcher", modal=True, user_id=uid)
+        return {"ok": False, "state": "escalated"}
+    _exec("update mem.collab_task set state='escalated', fail_code=%s, fail_msg=%s, "
+          "updated_at=now() where user_id=%s and id=%s", (code, (msg or "")[:300], uid, t["id"]))
+    _event("escalate", from_ai=old_ai, task_id=t["id"],
+           payload={"reason": code, "msg": (msg or "")[:300], "attempt": nxt}, user_id=uid)
+    message_create(f"协作任务多次失败，转人工：{t['title']}",
+                   f"{code}: {msg}（已尝试 {nxt} 次）", level="critical",
+                   source="dispatcher", modal=True, user_id=uid)
+    return {"ok": False, "state": "escalated"}
+
+
+def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
+           ai_id: str = "", user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
+    if not t:
+        raise ValueError(f"任务 {task_id} 不存在")
+    if ok:
+        _exec("""update mem.collab_task set state='done', finished_at=now(), anchor=%s,
+                fail_code='', fail_msg='', updated_at=now() where user_id=%s and id=%s""",
+              ((anchor or "")[:300], uid, task_id))
+        _event("note", from_ai=ai_id or t["ai_id"], task_id=task_id,
+               payload={"done": True, "anchor": (anchor or "")[:300]}, user_id=uid)
+        return {"ok": True, "state": "done"}
+    return _fail_task(t, "handoff", msg or "执行方报错", uid)
+
+
+def handoff(task_id: str, reason: str, from_ai: str = "",
+            user_id: str | None = None) -> dict[str, Any]:
+    uid = user_id or DEFAULT_USER
+    t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
+    if not t:
+        raise ValueError(f"任务 {task_id} 不存在")
+    _event("handoff", from_ai=from_ai or t["ai_id"], task_id=task_id,
+           payload={"reason": (reason or "")[:300]}, user_id=uid)
+    return _fail_task(t, "handoff", reason, uid)
+
+
+def timeout_sweep(user_id: str | None = None) -> dict[str, Any]:
+    """把心跳超时的 running/claimed 任务判超时并按规则改派或升级。"""
+    uid = user_id or DEFAULT_USER
+    cutoff = _utcnow() - timedelta(minutes=HEARTBEAT_TIMEOUT_MIN)
+    rows = _rows(
+        """select * from mem.collab_task where user_id=%s and (
+             (state='running' and heartbeat_at is not null and heartbeat_at < %s)
+             or (state='claimed' and claimed_at is not null and claimed_at < %s))""",
+        (uid, cutoff, cutoff))
+    n = 0
+    for t in rows:
+        _event("timeout", from_ai=t["ai_id"], task_id=t["id"],
+               payload={"heartbeat_at": str(t.get("heartbeat_at")),
+                        "threshold_min": HEARTBEAT_TIMEOUT_MIN}, user_id=uid)
+        _fail_task(t, "timeout", f"心跳超时 > {HEARTBEAT_TIMEOUT_MIN} 分钟", uid)
+        n += 1
+    if n:
+        log.warning("collab timeout_sweep: %d task(s) timed out", n)
+    return {"ok": True, "timed_out": n}
+
+
+def probe_report(rows: Any, user_id: str | None = None) -> dict[str, Any]:
+    """宿主探针上报健康：[{ai_id, ok, note}]。状态翻转时写 SOS/恢复事件并通知。"""
+    uid = user_id or DEFAULT_USER
+    items = rows if isinstance(rows, list) else []
+    changed = []
+    for r in items:
+        ai = str((r or {}).get("ai_id") or "").strip()
+        if not ai:
+            continue
+        ok = bool((r or {}).get("ok"))
+        note = str((r or {}).get("note") or "")[:300]
+        cur = _one("select health_status from mem.ai_roster where user_id=%s and id=%s", (uid, ai))
+        if not cur:
+            continue
+        new = "ok" if ok else "down"
+        _exec("""update mem.ai_roster set health_status=%s, health_note=%s, last_health_at=now(),
+                updated_at=now() where user_id=%s and id=%s""", (new, note, uid, ai))
+        if cur["health_status"] != new:
+            changed.append({"ai_id": ai, "from": cur["health_status"], "to": new})
+            if ok:
+                _event("rescue_done", from_ai="probe", to_ai=ai, payload={"note": note}, user_id=uid)
+            else:
+                _event("sos", from_ai="probe", to_ai=ai, payload={"note": note}, user_id=uid)
+                message_create(f"AI 健康检查未通过：{ai}", note or "宿主探针上报 down",
+                               level="warn", source="probe", modal=True, user_id=uid)
+    return {"ok": True, "updated": len(items), "changed": changed}
 
 
 # ── 路由注册 ─────────────────────────────────────────────────────────────────
@@ -444,3 +693,89 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/collab/messages", methods=["GET"])(collab_messages)
     mcp.custom_route("/console/api/collab/messages/create", methods=["POST"])(collab_message_create)
     mcp.custom_route("/console/api/collab/messages/read", methods=["POST"])(collab_message_read)
+
+    # ── 第二批：协作任务 / 事件 / 派单 / 探针上报 ──
+    def collab_tasks(request: Request) -> JSONResponse:
+        st = request.query_params.get("state", "")
+        try:
+            lim = int(request.query_params.get("limit", "100"))
+        except ValueError:
+            lim = 100
+        return JSONResponse(task_list(state=st, limit=lim, user_id=_uid(request)))
+
+    async def collab_task_create(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            return JSONResponse(task_create(
+                title=str(body.get("title", "")), kind=str(body.get("kind", "task")),
+                capability=str(body.get("capability", "")), requirement=str(body.get("requirement", "")),
+                parent_card=str(body.get("parent_card", "")), user_id=_uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def collab_dispatch(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            return JSONResponse(dispatch(str(body.get("id", "")), body.get("capability"),
+                                        _uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def collab_claim(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            return JSONResponse(claim(str(body.get("id", "")), str(body.get("ai_id", "")),
+                                       _uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def collab_heartbeat(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            return JSONResponse(heartbeat(str(body.get("id", "")), str(body.get("ai_id", "")),
+                                           str(body.get("note", "")), _uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def collab_finish(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            return JSONResponse(finish(str(body.get("id", "")), bool(body.get("ok", True)),
+                                       str(body.get("anchor", "")), str(body.get("msg", "")),
+                                       str(body.get("ai_id", "")), _uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def collab_handoff(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            return JSONResponse(handoff(str(body.get("id", "")), str(body.get("reason", "")),
+                                        str(body.get("from_ai", "")), _uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def collab_sweep(request: Request) -> JSONResponse:
+        return JSONResponse(timeout_sweep(_uid(request)))
+
+    def collab_events(request: Request) -> JSONResponse:
+        tid = request.query_params.get("task_id", "")
+        try:
+            lim = int(request.query_params.get("limit", "80"))
+        except ValueError:
+            lim = 80
+        return JSONResponse(events_list(limit=lim, task_id=tid, user_id=_uid(request)))
+
+    async def collab_probe_report(request: Request) -> JSONResponse:
+        body = await request.json()
+        return JSONResponse(probe_report(body.get("rows") or [], _uid(request)))
+
+    mcp.custom_route("/console/api/collab/tasks", methods=["GET"])(collab_tasks)
+    mcp.custom_route("/console/api/collab/task/create", methods=["POST"])(collab_task_create)
+    mcp.custom_route("/console/api/collab/task/dispatch", methods=["POST"])(collab_dispatch)
+    mcp.custom_route("/console/api/collab/task/claim", methods=["POST"])(collab_claim)
+    mcp.custom_route("/console/api/collab/task/heartbeat", methods=["POST"])(collab_heartbeat)
+    mcp.custom_route("/console/api/collab/task/finish", methods=["POST"])(collab_finish)
+    mcp.custom_route("/console/api/collab/task/handoff", methods=["POST"])(collab_handoff)
+    mcp.custom_route("/console/api/collab/sweep", methods=["POST"])(collab_sweep)
+    mcp.custom_route("/console/api/collab/events", methods=["GET"])(collab_events)
+    mcp.custom_route("/console/api/collab/probe/report", methods=["POST"])(collab_probe_report)
