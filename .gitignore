@@ -25,6 +25,12 @@ restart-*.log
 *.db-wal
 *.db-shm
 
+# 验证/审计临时产物（2026-12-01 定）：统一落 D:\temp\ai\<项目>\，不进仓库、不污染工作树
+tmp/
+.tmp-*/
+.workbuddy/
+.pi-*/
+
 # 本地备份/快照（历史里有教训：备份目录混进过仓库）
 backup-*/
 backup-*
