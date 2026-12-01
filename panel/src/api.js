@@ -95,6 +95,48 @@ export const api = {
   authStatus: () => getJSON('/console/api/auth-status'),
   login: (user, password) => postJSON('/console/api/login', { user, password }),
   logout: () => postJSON('/console/api/logout', {}),
+  // 多 AI 协作指挥台（2026-12-01）：画像/优先级 + 黑白名单 + 系统通知，全部在线维护。
+  collabOverview: () => getJSON('/console/api/collab/overview'),
+  collabRoster: () => getJSON('/console/api/collab/roster'),
+  collabRosterSave: (payload) => postJSON('/console/api/collab/roster/save', payload),
+  collabRosterDelete: (payload) => postJSON('/console/api/collab/roster/delete', payload),
+  collabRosterReorder: (payload) => postJSON('/console/api/collab/roster/reorder', payload),
+  collabRules: () => getJSON('/console/api/collab/rules'),
+  collabRuleSave: (payload) => postJSON('/console/api/collab/rules/save', payload),
+  collabRuleDelete: (payload) => postJSON('/console/api/collab/rules/delete', payload),
+  collabRuleCheck: ({ ai = '', scope = 'action', target = '' } = {}) =>
+    getJSON(`/console/api/collab/rules/check${qs({ ai, scope, target })}`),
+  collabMessages: ({ unread, modal, limit = 50 } = {}) =>
+    getJSON(`/console/api/collab/messages${qs({ unread: unread ? 1 : '', modal: modal ? 1 : '', limit })}`),
+  collabMessageCreate: (payload) => postJSON('/console/api/collab/messages/create', payload),
+  collabMessageRead: (payload) => postJSON('/console/api/collab/messages/read', payload),
+  // 第二批：协作任务 / 事件流 / 派单 / 探针上报（脚本走 x-review-token）
+  collabTasks: ({ state = '', limit = 100 } = {}) =>
+    getJSON(`/console/api/collab/tasks${qs({ state, limit })}`),
+  collabEvents: ({ task_id = '', limit = 80 } = {}) =>
+    getJSON(`/console/api/collab/events${qs({ task_id, limit })}`),
+  collabTaskCreate: (payload) => postJSON('/console/api/collab/task/create', payload),
+  collabDispatch: (payload) => postJSON('/console/api/collab/task/dispatch', payload),
+  collabClaim: (payload) => postJSON('/console/api/collab/task/claim', payload),
+  collabHeartbeat: (payload) => postJSON('/console/api/collab/task/heartbeat', payload),
+  collabFinish: (payload) => postJSON('/console/api/collab/task/finish', payload),
+  collabHandoff: (payload) => postJSON('/console/api/collab/task/handoff', payload),
+  collabSweep: () => postJSON('/console/api/collab/sweep', {}),
+  collabProbeReport: (payload) => postJSON('/console/api/collab/probe/report', payload),
+  // 组织体系：供应商 / 模型 / 岗位 / 任职切换（2026-12-01 用户拍板全部执行）
+  orgVendors: () => getJSON('/console/api/org/vendors'),
+  orgVendorSave: (p) => postJSON('/console/api/org/vendor/save', p),
+  orgVendorDelete: (p) => postJSON('/console/api/org/vendor/delete', p),
+  orgVendorSync: (p) => postJSON('/console/api/org/vendor/sync', p),
+  orgModels: ({ vendor_id = '' } = {}) => getJSON(`/console/api/org/models${qs({ vendor_id })}`),
+  orgModelSave: (p) => postJSON('/console/api/org/model/save', p),
+  orgModelDelete: (p) => postJSON('/console/api/org/model/delete', p),
+  orgPosts: () => getJSON('/console/api/org/posts'),
+  orgPostSave: (p) => postJSON('/console/api/org/post/save', p),
+  orgPostDelete: (p) => postJSON('/console/api/org/post/delete', p),
+  orgHolders: ({ post_id = '', limit = 50 } = {}) =>
+    getJSON(`/console/api/org/holders${qs({ post_id, limit })}`),
+  orgHolderSwitch: (p) => postJSON('/console/api/org/holder/switch', p),
 };
 
 // 加载 / 错误 / 重试三态一处管好，避免每个页面重复写 useEffect。
