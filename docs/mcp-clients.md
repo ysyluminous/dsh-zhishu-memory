@@ -32,13 +32,15 @@ WorkBuddy 5.x 支持 `"type": "streamableHttp"` 的远程 MCP，所以**不需�
 
 ## 2. 开了鉴权之后：带 key
 
-服务端设 `MEM_REQUIRE_KEY=1` 后，必须带 `x-api-key`。先生成一把只给 WorkBuddy 用的 key：
+服务端设 `MEM_REQUIRE_KEY=1` 后，必须带 `x-api-key`。先生成一把只给 WorkBuddy 用的 key
+（**用 `issue_key.py`，值不回显**；下面的 `make_key.py` 会把明文打到屏幕，2026-11-26 因此泄过一次，已弃用）：
 
 ```bash
-python tools/make_key.py --user owner --name WorkBuddy
+python tools/issue_key.py --user owner --name WorkBuddy --out .secrets/keys/workbuddy.key
+# 明文在 .secrets/keys/workbuddy.key，自己打开拿去配；屏幕上只出现指纹
 ```
 
-命令只打印一次明文 key，存进 WorkBuddy 配置：
+明文只写进 `.secrets/keys/`（不进屏幕、不进会话），打开该文件拿值配进 WorkBuddy：
 
 ```json
 {
