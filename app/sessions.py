@@ -58,6 +58,53 @@ _ORDER["summarized"] = _ORDER["classified"]   # 兼容首版已落盘的状态�
 # 自动归类允许推进到的最高状态：reviewed 之后必须人工/审核流程确认。
 _AUTO_CEILING = "classified"
 
+# 旧会话状态机（文件）↔ 新通用台账 item_state（DB）的映射。
+# 2026-11-30：item_state 上线后，会话状态以 DB 为准（可查、可 SQL 过滤、不丢）。
+# 旧链 unclassified→classified→reviewed→merged 语义上是「素材处理生命周期」，
+# 映射到新链 new→extracted→queued→done→merged：
+#   unclassified（没沉淀） → new（待处理）
+#   classified（挂了事项/结论已沉淀）→ extracted（已总结）
+#   reviewed（审核通过）   → queued（已入队待办）
+#   merged（并入主线）     → merged
+# 文件写保留作为零 DDL 回退，DB 才是权威源。
+_LEGACY_TO_ITEM = {
+    "unclassified": "new",
+    "summarized":   "extracted",
+    "classified":   "extracted",
+    "reviewed":     "queued",
+    "merged":       "merged",
+}
+
+
+def _write_item_state(conv_id: str, legacy_state: str, reason: str, by: str) -> None:
+    """把会话状态写入 mem.item_state（DB 权威源）。
+
+    失败只告警不抛错：文件层仍是回退，DB 不可用时不该阻断状态机。
+    """
+    import psycopg
+
+    from .config import MEM_DSN
+
+    new_state = _LEGACY_TO_ITEM.get(legacy_state)
+    if not new_state:
+        return
+    try:
+        with psycopg.connect(MEM_DSN, connect_timeout=5,
+                             options="-c statement_timeout=8000") as conn:
+            conn.execute(
+                """insert into mem.item_state
+                     (subject_type, subject_id, state, reason, changed_by)
+                   values ('conv', %s, %s, %s, %s)
+                   on conflict (subject_type, subject_id) do update
+                     set state = excluded.state,
+                         reason = excluded.reason,
+                         changed_by = excluded.changed_by,
+                         changed_at = now()""",
+                (conv_id, new_state, (reason or "")[:200], by or "auto"),
+            )
+    except Exception as exc:  # noqa: BLE001 —— DB 不可用不能阻断状态机
+        print(f"[sessions] item_state 写入失败（回退文件层）: {exc}", flush=True)
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -109,6 +156,8 @@ def set_state(conv_id: str, state: str, reason: str = "", by: str = "auto") -> d
     rec = {"ts": _now(), "conv_id": conv_id, "state": state,
            "from": current, "reason": (reason or "")[:200], "by": by}
     _append(rec)
+    # 2026-11-30：DB 为权威源（item_state.conv），文件层保留作回退。
+    _write_item_state(conv_id, state, reason, by)
     return {"ok": True, **rec}
 
 

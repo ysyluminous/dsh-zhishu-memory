@@ -18,9 +18,24 @@ from typing import Any
 
 TZ = timezone(timedelta(hours=8))
 
-LLM_BASE = os.getenv("LLM_BASE_URL", "").rstrip("/")
-LLM_MODEL = os.getenv("LLM_MODEL", "")
-LLM_KEY = os.getenv("LLM_API_KEY", "")
+def _resolve_llm_env() -> tuple[str, str, str]:
+    """统一从 llm_config 取端点配置。
+
+    2026-12-01：原来三处各自 os.getenv("LLM_BASE_URL")，改一处漏两处；
+    现在统一收口到 llm_config.get_endpoint()（环境变量 → registry.json → 本地 Strata），
+    这里保留模块级变量只是为了让既有调用点（_post_json / 测试 monkeypatch）不用改。
+    """
+    try:
+        from . import llm_config
+    except ImportError:  # 脚本方式直接跑
+        import llm_config  # type: ignore
+    ep = llm_config.get_endpoint() or llm_config.local_strata_endpoint()
+    if ep is None:
+        return "", "", ""
+    return ep.base, ep.model, ep.key
+
+
+LLM_BASE, LLM_MODEL, LLM_KEY = _resolve_llm_env()
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "8"))
 
 KINDS = {

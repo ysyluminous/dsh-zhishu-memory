@@ -99,6 +99,8 @@ def tools() -> list[dict[str, Any]]:
     wb_fallback = home / ".workbuddy" / "MEMORY.md"
     wb_path = wb_personal if wb_personal.parent.exists() else wb_fallback
     return [
+        {"id": "pi", "name": "Pi", "path": home / ".pi" / "agent" / "AGENTS.md",
+         "auto": False, "note": "Pi 用户级 AGENTS.md，每次启动自动加载"},
         {"id": "dsh", "name": "DSH（插件）", "path": "", "auto": True,
          "note": "插件走 pre-step 钩子自动注入，不需要写文件"},
         {"id": "workbuddy", "name": "WorkBuddy", "path": wb_path,

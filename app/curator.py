@@ -60,8 +60,21 @@ _SYSTEM = (
 
 
 def available() -> bool:
-    """有端点才能用；没配就整体跳过，不降级。"""
-    return bool(os.getenv("LLM_BASE_URL") and os.getenv("LLM_MODEL"))
+    """有端点才能用；没配就整体跳过，不降级。
+
+    2026-12-01：判断从「环境变量有没有」改成「llm_config 能不能取到端点」，
+    这样面板写进 registry.json 或复用本地 Strata 也能算「已配置」。
+    """
+    return _endpoint() is not None
+
+
+def _endpoint():
+    """统一取端点（环境变量 / registry.json / 本地 Strata 三档依次尝试）。"""
+    try:
+        from . import llm_config
+    except ImportError:  # 脚本方式直接跑 curator.py
+        import llm_config  # type: ignore
+    return llm_config.get_endpoint() or llm_config.local_strata_endpoint()
 
 
 def _hash(text: str) -> str:
@@ -148,8 +161,11 @@ def propose_placements(candidates: list[dict[str, Any]],
             f"## 现有事项树节点\n{listing}\n\n## 待归类内容（{len(todo)} 条）\n{payload_in}"
         )
         started = time.monotonic()
-        base = os.getenv("LLM_BASE_URL", "").rstrip("/")
-        model = os.getenv("LLM_MODEL", "")
+        ep = _endpoint()
+        if ep is None:
+            return {"ok": False, "reason": "LLM 未配置", "placements": placements, "ms": 0}
+        base = ep.base
+        model = ep.model
         body = {
             "model": model,
             "messages": [

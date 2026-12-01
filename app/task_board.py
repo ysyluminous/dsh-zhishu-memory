@@ -100,6 +100,47 @@ def _exec(sql: str, params: tuple[Any, ...] = ()) -> int:
     return n
 
 
+# 看板栏位 → item_state 通用台账状态（第 ④ 步接入，2026-11-30）。
+# 看板 col 是业务取值，不进 item_state 主表；这里只把「卡片当前处于什么阶段」
+# 翻译成台账状态，产出用 output 指回 task_board.id，不复制正文。
+# board_card 的状态集沿用 conv 链：new→extracted(已挂结论)→queued(待你处理)→done。
+_BOARD_COL_TO_STATE = {
+    "plan":     "new",
+    "running":  "queued",
+    "waiting":  "queued",
+    "attention":"queued",
+    "review":   "queued",
+    "done":     "done",
+}
+
+
+def _sync_item_state(subject_type: str, subject_id: str, state: str,
+                     output_id: str = "", reason: str = "", by: str = "board") -> None:
+    """把看板/队列的状态推进同步进 mem.item_state（失败只告警，不阻断主流程）。
+
+    这是「重复抽取拦截」的最后一环：看板卡与队列条目一旦创建/移动，台账里就
+    留下对应行，抽取前反查 item_state 即可知道这条素材有没有被处理过。
+    """
+    try:
+        _exec(
+            """insert into mem.item_state
+                 (subject_type, subject_id, state, output_type, output_id, reason, changed_by)
+               values (%s,%s,%s,%s,%s,%s,%s)
+               on conflict (subject_type, subject_id) do update
+                 set state = excluded.state,
+                     output_type = coalesce(excluded.output_type, mem.item_state.output_type),
+                     output_id = coalesce(nullif(excluded.output_id,''), mem.item_state.output_id),
+                     reason = case when excluded.reason = '' then mem.item_state.reason
+                                   else excluded.reason end,
+                     changed_by = excluded.changed_by,
+                     changed_at = now()""",
+            (subject_type, subject_id, state, "task_board" if output_id else "none",
+             output_id, reason[:200], by),
+        )
+    except Exception as exc:  # noqa: BLE001 —— 台账同步失败不能阻断看板写入
+        print(f"[task_board] item_state 同步失败（忽略）: {exc}", flush=True)
+
+
 _SELECT_COLS = """
   id, user_id, card_key, kind, title, detail, batch, wo, source, anchor,
   col, blocked_reason, owner, order_idx, closed,
@@ -365,6 +406,11 @@ def create_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
     )
     if not row:
         return {"ok": False, "error": "写入失败"}
+    # 第 ④ 步接入：卡片落库即在台账登记一行（board_card），抽取前可反查去重。
+    _sync_item_state(
+        "board_card", str(row["id"]), _BOARD_COL_TO_STATE.get(col, "new"),
+        output_id=str(row["id"]), reason=f"card:{key}", by=actor,
+    )
     audit(
         user_id=user, card_id=row["id"], card_key=key, action="plan" if fields["kind"] == "plan" else "create",
         from_col="", to_col=col, actor=actor, note="页面新建卡片",
@@ -447,6 +493,11 @@ def move_card(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
     )
     if not row:
         return {"ok": False, "error": "更新失败"}
+    # 第 ④ 步接入：拖卡改栏时同步台账状态（done 栏 → done，其余活跃栏 → queued）。
+    _sync_item_state(
+        "board_card", str(row["id"]), _BOARD_COL_TO_STATE.get(to_col, "queued"),
+        output_id=str(row["id"]), reason=f"move:{cur['col']}→{to_col}", by=actor,
+    )
     audit(
         user_id=user, card_id=card_id, card_key=cur["card_key"], action="close" if closed else "move",
         from_col=cur["col"], to_col=to_col, actor=actor,

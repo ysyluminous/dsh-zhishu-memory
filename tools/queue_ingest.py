@@ -20,6 +20,32 @@ def qid() -> str:
     return uuid.uuid4().hex[:20]
 
 
+def _mark_item_state(cur, subject_type: str, subject_id: str, output_id: str,
+                     state: str, reason: str) -> None:
+    """入队后在 mem.item_state 登记一行，回填 output_id 指向 queue_item。
+
+    这是「重复抽取拦截」的最后一环：素材一旦入队，台账即记 state=queued 且
+    指向队列条目；抽取前反查 item_state 命中即跳过，不再重抽。
+    失败不阻断入队（与主流程解耦，只告警）。
+    """
+    try:
+        cur.execute(
+            """insert into mem.item_state
+                 (subject_type, subject_id, state, output_type, output_id, reason, changed_by)
+               values (%s,%s,%s,'queue_item',%s,%s,'queue-ingest')
+               on conflict (subject_type, subject_id) do update
+                 set state = excluded.state,
+                     output_type = 'queue_item',
+                     output_id = excluded.output_id,
+                     reason = excluded.reason,
+                     changed_by = 'queue-ingest',
+                     changed_at = now()""",
+            (subject_type, subject_id, state, output_id, reason[:200]),
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[queue_ingest] item_state 登记失败（忽略）: {exc}", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=7)
@@ -54,14 +80,20 @@ def main() -> None:
                        on conflict (user_id,source_type,source_id) do update
                          set title=excluded.title, summary=excluded.summary,
                              score=excluded.score, updated_at=now(),
-                             status=case when mem.queue_item.status='pending' then excluded.status else mem.queue_item.status end""",
+                             status=case when mem.queue_item.status='pending' then excluded.status else mem.queue_item.status end
+                       returning id""",
                     (qid(), args.user, cid, f"{source}: {title or ''}", text[:400], status,
                      score, ["conversation", source], psycopg.types.json.Jsonb({
                          "message_count": count, "source": source,
                          "updated_at": updated.isoformat() if updated else None,
                      })),
                 )
+                qrow = cur.fetchone()
                 inserted += cur.rowcount
+                # 只有真正入队（pending）才登记台账，skipped 不动 conv 状态。
+                if status == "pending" and qrow:
+                    _mark_item_state(cur, "conv", str(cid), qrow[0], "queued",
+                                     f"ingest: conversation")
 
             # CMS articles/resources
             if args.cms_limit > 0:
@@ -82,13 +114,18 @@ def main() -> None:
                            values (%s,%s,%s,%s,%s,%s,'pending',3,50,%s,%s)
                            on conflict (user_id,source_type,source_id) do update
                              set title=excluded.title, summary=excluded.summary,
-                                 score=excluded.score, updated_at=now()""",
+                                 score=excluded.score, updated_at=now()
+                           returning id""",
                         (qid(), args.user, source, sid, title or "",
                          (body or "")[:400], [source], psycopg.types.json.Jsonb({
                              "updated_at": updated.isoformat() if updated else None,
                          })),
                     )
+                    qrow = cur.fetchone()
                     inserted += cur.rowcount
+                    if qrow:
+                        _mark_item_state(cur, "doc", str(sid), qrow[0], "queued",
+                                         f"ingest: {source}")
         mem.commit()
         with mem.cursor() as cur:
             cur.execute("select count(*) from mem.queue_item where user_id=%s", (args.user,))

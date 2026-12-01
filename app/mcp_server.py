@@ -402,12 +402,28 @@ from .keys_console import register_keys_console  # noqa: E402
 
 register_keys_console(mcp)
 
+# Skill 库（/console/api/skills* + MCP skill_* 工具）：2026-12-01 用户定
+# 「AI 时代 skill 是核心资产，值得单独建表，长期维护、按需加载、命中可复盘」。
+# 分两层：list/recall 只出元数据（不占上下文），get 才取正文（按需加载）。
+from .skills import register_skills  # noqa: E402
+from .skills_mcp import register_skills_tools  # noqa: E402
+
+register_skills(mcp)
+register_skills_tools(mcp, _need_user)
+
 # 决策请示台账（/console/api/asks*）：2026-11-29 用户定「请示进看板『等你处理』，
 # 选 A/B/C/D 或写批注，点确认即入库；AI 在聊天窗口外也要接到答复」。
 from .asks import register_asks, register_asks_tools  # noqa: E402
 
 register_asks(mcp)
 register_asks_tools(mcp, _need_user)
+
+# 多 AI 协作指挥台（/console/api/collab*）：2026-12-01 用户定
+# 「AI 画像与派单优先级 + 动作黑白名单 + 系统通知全部住库、面板在线维护」。
+# 不设固定主控：派单按 roster.preferred_order + 能力匹配；动手前查 /collab/rules/check。
+from .collab import register_collab  # noqa: E402
+
+register_collab(mcp)
 
 
 @mcp.custom_route("/search", methods=["GET"])

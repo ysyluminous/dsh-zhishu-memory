@@ -30,6 +30,7 @@ from .mcp_audit import audit_info, load_events
 from .service import _conn
 from . import compat
 from . import compat_rules
+from . import compat_coverage as coverage_mod
 from . import doc_version as _doc_version
 
 _HERE = Path(__file__).parent
@@ -557,7 +558,10 @@ def compat_rules_list(_: Request) -> JSONResponse:
 
 
 async def compat_rule_create(request: Request) -> JSONResponse:
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "body 必须是 JSON"}, status_code=400)
     try:
         return JSONResponse(compat_rules.create_rule(
             str(body.get("title", "")), str(body.get("text", "")),
@@ -597,6 +601,50 @@ async def compat_apply_all(request: Request) -> JSONResponse:
     except Exception:
         body = {}
     return JSONResponse(compat.apply_all(only_stale=bool(body.get("only_stale", True))))
+
+
+# ── 智能体规则覆盖（2026-11-30 拍板 B 方案）：逐条规则核对每家覆盖了多少 ──
+def compat_coverage(request: Request) -> JSONResponse:
+    """GET：覆盖矩阵（含缺哪几条）。只读，不写任何工具文件。"""
+    return JSONResponse(coverage_mod.coverage())
+
+
+def compat_coverage_summary(request: Request) -> JSONResponse:
+    """GET：精简摘要 + 报警配置与上次检测结果（供命令行巡检与面板列表）。"""
+    return JSONResponse(coverage_mod.summary_for_console())
+
+
+async def compat_coverage_sync(request: Request) -> JSONResponse:
+    """POST 一键增量：对未覆盖全的智能体按规则库重写块，写完复查。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    ids = body.get("ids")
+    if ids is not None and not isinstance(ids, list):
+        return JSONResponse({"ok": False, "error": "ids 只允许数组"}, status_code=400)
+    return JSONResponse(coverage_mod.sync([str(i) for i in (ids or [])] or None))
+
+
+def compat_coverage_watch(request: Request) -> JSONResponse:
+    """GET：定时检测与自动覆盖的配置。"""
+    return JSONResponse(coverage_mod.watch_get())
+
+
+async def compat_coverage_watch_set(request: Request) -> JSONResponse:
+    """POST：设定时检测间隔 / 自动覆盖 / 连发几次报警。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    return JSONResponse(coverage_mod.watch_set(
+        body.get("enabled"), body.get("interval_minutes"),
+        body.get("auto_apply"), body.get("alert_threshold")))
+
+
+async def compat_coverage_check(request: Request) -> JSONResponse:
+    """POST：跑一次检测（给外部计划任务调用），按配置自动覆盖并按连发次数报警。"""
+    return JSONResponse(coverage_mod.check())
 
 
 def compat_effect(request: Request) -> JSONResponse:
@@ -661,3 +709,9 @@ def register_console(mcp) -> None:
     mcp.custom_route("/console/api/compat/rules/delete", methods=["POST"])(compat_rule_delete)
     mcp.custom_route("/console/api/compat/apply-all", methods=["POST"])(compat_apply_all)
     mcp.custom_route("/console/api/compat/effect", methods=["GET"])(compat_effect)
+    mcp.custom_route("/console/api/compat/coverage", methods=["GET"])(compat_coverage)
+    mcp.custom_route("/console/api/compat/coverage/summary", methods=["GET"])(compat_coverage_summary)
+    mcp.custom_route("/console/api/compat/coverage/sync", methods=["POST"])(compat_coverage_sync)
+    mcp.custom_route("/console/api/compat/coverage/watch", methods=["GET"])(compat_coverage_watch)
+    mcp.custom_route("/console/api/compat/coverage/watch", methods=["POST"])(compat_coverage_watch_set)
+    mcp.custom_route("/console/api/compat/coverage/check", methods=["POST"])(compat_coverage_check)
