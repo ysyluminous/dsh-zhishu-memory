@@ -79,19 +79,33 @@ def strip(query: str, max_strips: int = MAX_STRIPS) -> dict:
 
 def log_strip(info: dict, source: str = "", conversation_id: str = "",
               turn: int | None = None, extra: dict | None = None) -> None:
-    """把剥前剥后写进 logs/gate-strip.jsonl。只记「确实剥过」的调用，避免刷屏。"""
-    if not info.get("changed") and not info.get("empty_after_strip"):
+    """把剥前剥后写进 logs/gate-strip.jsonl。
+
+    记录口径（2026-12-01 定，两次修订）：
+    - 剥过的（changed）要记；
+    - 剥空回退原文的（empty_after_strip）要记；
+    - **只要 raw 以 '[' 开头、但没有任何规则命中（applied=[]），也必须记**，
+      标 `reason="no_rule_matched"`。否则「该剥没剥」的请求静默漏过，
+      「①类空召回必须为 0」这条红线就没有判据——白名单没覆盖的新前缀形态会一直藏在这里。
+    其余普通 query 不记，避免刷屏。
+    """
+    raw = info.get("raw") or ""
+    applied = info.get("applied") or []
+    looks_prefixed = raw.startswith("[")
+    if not info.get("changed") and not info.get("empty_after_strip") and not looks_prefixed:
         return
     rec = {
         "at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "source": (source or "")[:64],
         "conversation_id": (conversation_id or "")[:80],
         "turn": turn,
-        "applied": info.get("applied") or [],
+        "applied": applied,
+        # 2026-12-01：'[' 开头但没命中任何白名单规则 = 可能的新前缀形态，必须可见
+        "reason": "no_rule_matched" if (looks_prefixed and not applied) else "",
         "empty_after_strip": bool(info.get("empty_after_strip")),
-        "raw_len": len(info.get("raw") or ""),
+        "raw_len": len(raw),
         "clean_len": len(info.get("clean") or ""),
-        "query_raw": (info.get("raw") or "")[:500],
+        "query_raw": raw[:500],
         "query_clean": (info.get("clean") or "")[:500],
     }
     if extra:
