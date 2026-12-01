@@ -898,9 +898,30 @@ _HELP_GUIDE: dict[str, Any] = {
         "feedback": {
             "when": "记录这条记忆是否有用；可选 0-5 分项评分。",
         },
+        "collab_task_list": {
+            "when": "开工前看派给我的协作任务；state 过滤 pending/dispatched/claimed/running/done/escalated，留空=全部。",
+            "example": 'collab_task_list(state="pending", limit=20)',
+            "notes": "只读；user_id 由 x-api-key 解析，不带 ai_id。",
+        },
+        "collab_task_claim": {
+            "when": "开工前立刻认领任务：state=claimed、ai_id=我，并写 claim 事件。",
+            "example": 'collab_task_claim(task_id="t-20261201-xxx", ai_id="paseo-pi")',
+            "notes": "写操作；任务不存在/ai_id 空会报错（error 字段，不抛异常）。",
+        },
+        "collab_task_heartbeat": {
+            "when": "每完成一个阶段性动作续心跳，防超时改派；note 写进度（≤200 字）。",
+            "example": 'collab_task_heartbeat(task_id="t-...", ai_id="paseo-pi", note="已读完交底")',
+            "notes": "写操作；心跳超时由 timeout_sweep 处理。",
+        },
+        "collab_task_finish": {
+            "when": "收口：ok=true 置 done 并记 anchor（产物出处）；ok=false 走失败改派/升级。",
+            "example": 'collab_task_finish(task_id="t-...", ok=True, anchor="app/mcp_server.py:470", msg="...")',
+            "notes": "写操作；失败路径复用 collab._fail_task，不新造状态机。",
+        },
     },
     "order": ["规则层（gate 无条件注入）", "search → conversation_hits",
-              "conv_search (定位)", "conv_get (compact → 局部)"],
+              "conv_search (定位)", "conv_get (compact → 局部)",
+              "协作任务（collab_task_list → claim → heartbeat → finish）"],
 }
 
 
@@ -916,6 +937,7 @@ def help_text(topic: str = "") -> dict[str, Any]:
         "review": ["pending", "doc_history", "feedback", "review"],
         "rule": ["remember", "rule_set", "rule_list", "review"],
         "rules": ["remember", "rule_set", "rule_list", "review"],
+        "collab": ["collab_task_list", "collab_task_claim", "collab_task_heartbeat", "collab_task_finish"],
     }
     names = aliases.get(key)
     if not names:
@@ -943,7 +965,7 @@ def capabilities() -> dict[str, Any]:
             "rules": "remember(kind=rule|redline, priority, pin, project) → auto-review → gate injects unprompted",
         },
         "identity": "x-api-key；未开 REQUIRE_KEY 时落到 MEM_DEFAULT_USER",
-        "help": "help(topic='search'|'conversation'|'write'|'review'|'rule')",
+        "help": "help(topic='search'|'conversation'|'write'|'review'|'rule'|'collab')",
     }
 
 # ---------------- 写入幂等键（2026-11-18 定） ----------------

@@ -425,9 +425,89 @@ from .collab import register_collab  # noqa: E402
 from .org_supply import register_org_supply  # noqa: E402
 
 register_collab(mcp)
+
+
 # 组织体系（/console/api/org*）：2026-12-01 用户拍板「全部执行」
 # 供应商/模型供应链 + 岗位与任职切换；api_key 入库但全链路掩码。
 register_org_supply(mcp)
+
+
+# 协作任务 MCP 工具（t-20261201-3722ba，2026-12-01 用户定）：
+# 让任意接了本 MCP 的 AI 一步看到待办任务、认领、续心跳、收口，不用手写 curl。
+# 复用 collab.py 现有 task_list/claim/heartbeat/finish，不新造状态机、不复制状态逻辑。
+# 边界：只暴露「列/认领/心跳/收口」四类；任务创建/删除仍走 console API，不在这里开写面。
+# 鉴权口径：user_id 由 x-api-key 解析（_need_user）；ai_id 由调用方自报（执行 AI 自己的
+# id，如 paseo-pi），与 REST /console/api/collab/task/* 的 body 同名字段一致。
+from .collab import claim, finish, heartbeat, task_list  # noqa: E402
+
+
+@mcp.tool
+def collab_task_list(state: str = "", limit: int = 100) -> dict[str, Any]:
+    """列出当前用户的协作任务（只读）。
+
+    用途：开工前先看有没有派给我的活；state 可传 pending/dispatched/claimed/
+    running/done/escalated 过滤，留空=全部；limit 1~500，按 updated_at 倒序。
+    返回 {"ok": true, "tasks": [...]}，每行含 id/title/state/ai_id/deadline 等。
+    边界：只读，不改任何状态；创建/删除任务不走这里（走 console API）。
+    鉴权：user_id 由 x-api-key 解析；本工具不带 ai_id。
+    """
+    try:
+        user = _need_user()
+        return task_list(state=state, limit=limit, user_id=user["id"])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_claim(task_id: str, ai_id: str) -> dict[str, Any]:
+    """认领协作任务（写操作）。
+
+    用途：开工前立刻认领，把自己设为执行方：state=claimed、ai_id=我、
+    claimed_at/heartbeat_at=now，并写 claim 事件进事件流。任务不存在或
+    ai_id 为空时报错（ValueError → error 字段，不抛异常）。
+    边界：只认领，不创建/删除任务；重复认领会覆盖 ai_id（以最后一次为准）。
+    鉴权：user_id 由 x-api-key 解析；ai_id 由调用方自报（执行 AI 的 id，如 paseo-pi）。
+    """
+    try:
+        user = _need_user()
+        return claim(task_id, ai_id, user_id=user["id"])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_heartbeat(task_id: str, ai_id: str = "", note: str = "") -> dict[str, Any]:
+    """给正在执行的任务续心跳（写操作）。
+
+    用途：每完成一个阶段性动作调一次：state 置 running、heartbeat_at=now，
+    防超时改派；note 写清做到哪了（≤200 字，进事件流）。任务不存在时报错。
+    边界：只续命，不改任务内容、不创建/删除任务；心跳超时（默认 20 分钟）
+    由 timeout_sweep 处理，不在这里判。
+    鉴权：user_id 由 x-api-key 解析；ai_id 自报（缺省回落任务上记录的 ai_id）。
+    """
+    try:
+        user = _need_user()
+        return heartbeat(task_id, ai_id, note, user_id=user["id"])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
+                       ai_id: str = "") -> dict[str, Any]:
+    """收口协作任务（写操作，ok=true 置 done / ok=false 走失败改派）。
+
+    用途：干完活必须调：ok=true 时 state=done、finished_at=now、anchor 记产物
+    出处（文件:行号，≤300 字）；ok=false 时按 handoff 走失败改派/升级
+    （attempt+1，超限转人工并弹窗）。
+    边界：只收口，不创建/删除任务；失败路径复用 collab._fail_task，不新造状态机。
+    鉴权：user_id 由 x-api-key 解析；ai_id 自报（缺省回落任务记录的 ai_id）。
+    """
+    try:
+        user = _need_user()
+        return finish(task_id, ok=ok, anchor=anchor, msg=msg, ai_id=ai_id, user_id=user["id"])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 @mcp.custom_route("/search", methods=["GET"])

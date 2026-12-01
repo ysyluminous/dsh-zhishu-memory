@@ -37,6 +37,17 @@
 
 `idea_*`（7）/ `todo_*`（3）/ `ledger_*`（3）/ `growth_*`（5）：是个人工作流，不是检索底座；目前没有 MCP 调用证据，但也不占检索路径。**先留**，下一轮用审计日志确认 7 天内 0 调用再考虑移到 REST/工作台。
 
+## 保留（多 AI 协作任务，2026-12-01 补）
+
+| 工具 | 理由 |
+|---|---|
+| `collab_task_list` | 接单 AI 开工前拉任务列表（只读，state/limit 过滤）；复用 collab.py task_list，不新造状态机 |
+| `collab_task_claim` | 认领任务（写）：开工第一件事；ai_id 自报，与 REST claim 同字段；不暴露创建/删除 |
+| `collab_task_heartbeat` | 续心跳（写）：防超时改派；note 进事件流；失败上报走 finish 不走这里 |
+| `collab_task_finish` | 收口（写）：ok=true 置 done 留 anchor；ok=false 按 attempt 改派/升级转人工 |
+
+归属：协作指挥台（`/console/api/collab/*`）的 MCP 镜像面，只覆盖 list/claim/heartbeat/finish 四件套；创建/删除/派单/sweep 仍走 console API，不上 MCP 工具面。鉴权：user_id 走 API key（与 search/remember 同源），ai_id 调用方自报。help topic=`collab` 可按组查这四个。
+
 ## 已从 MCP 下架（2026-11-19）
 
 `queue_add` / `queue_list` / `queue_update` / `queue_stats` / `prompt_list` / `prompt_get` / `prompt_upsert`：
