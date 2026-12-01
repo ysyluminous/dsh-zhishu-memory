@@ -422,8 +422,12 @@ register_asks_tools(mcp, _need_user)
 # 「AI 画像与派单优先级 + 动作黑白名单 + 系统通知全部住库、面板在线维护」。
 # 不设固定主控：派单按 roster.preferred_order + 能力匹配；动手前查 /collab/rules/check。
 from .collab import register_collab  # noqa: E402
+from .org_supply import register_org_supply  # noqa: E402
 
 register_collab(mcp)
+# 组织体系（/console/api/org*）：2026-12-01 用户拍板「全部执行」
+# 供应商/模型供应链 + 岗位与任职切换；api_key 入库但全链路掩码。
+register_org_supply(mcp)
 
 
 @mcp.custom_route("/search", methods=["GET"])

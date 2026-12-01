@@ -228,11 +228,8 @@ def get_skill(skill_id: str, user_id: str | None = None,
 # 靠 IDF 和权重调不出来，只能在词面层先对齐。
 # 只收真正同义、且换成规范词后不会误伤的词；一对多歧义的（如「搞」）不收。
 _SYNONYMS: dict[str, str] = {
-    # 反复 / 重复
-    "老是": "反复", "总是": "反复", "一直": "反复", "老是犯": "反复",
-    # 问题类（注意「bug」在 query 里常见，统一成「问题」会让英文 bug 查询丢失专指性，
-    # 所以只把中文口语归到「问题」，不动 bug 本身）
-    "毛病": "问题", "报错": "问题", "出错": "问题",
+    # 问题类（「bug」「报错」保留原词不归一：它们在库里也是专指，归一会丢精度）
+    "毛病": "问题", "出错": "问题",
     # 固化 / 自动化
     "固化": "自动化", "沉淀": "自动化", "变成规则": "自动化", "成规则": "自动化",
     # 审查类口语
@@ -244,6 +241,10 @@ _SYNONYMS: dict[str, str] = {
     "撑爆": "超出", "吃满": "超出", "塞满": "超出", "爆了": "超出",
     "太长": "过长",
 }
+# 注意：**不要**把「老是 / 总是 / 一直」映射成「反复」。第一版这么干过，结果
+# `上下文太长老是忘约束` 里的「老是」被换成「反复」，反而命中了
+# `mcode/lifting-loops`（描述里写「反复当人工环节」），把 `mcode/long-session-check`
+# 挤下去。口语频度副词在中文里指向的是"持续"，不是"重复纠正"这个特定动作。
 
 
 def _apply_synonyms(text: str) -> str:
@@ -254,6 +255,26 @@ def _apply_synonyms(text: str) -> str:
         if src in text:
             text = text.replace(src, _SYNONYMS[src])
     return text
+
+
+# 领域复合词保护表：这些词不能被 bigram 拆开。
+# 为什么需要：`上下文` 会被切成 `上下` + `下文`，两个都是弱信号碎片；
+# 实测 `上下文太长老是忘约束` 里 `上下`/`下文` 同时命中 `mcode/tool-budget-audit`
+# 和 `mcode/lifting-loops`（都提到 context），把真正该排第一的
+# `mcode/long-session-check`（专讲长会话遗忘）压到第三。整词保留后信号才干净。
+_LEXICON: tuple[str, ...] = tuple(sorted({
+    "上下文", "上下文预算", "会话", "压缩", "长会话", "记忆",
+    "需求", "上线", "回滚", "验收", "优先级", "排期",
+    "审查", "代码审查", "合并", "分支", "拆分", "大改动",
+    "描述", "变更说明", "提交信息",
+    "网站", "离线", "镜像", "照片", "音乐", "备份", "归档", "压缩包",
+    "排版", "公众号", "短视频", "文案",
+    "工具", "子代理", "轨迹", "证据",
+    # 「自动化」必须整体保护：它被同义词表产出后若再切 bigram，会拆出「自动」，
+    # 而「自动优化」「自动排版」都含「自动」——实测把 darwin-skill / gzh-design
+    # 拉进了「同一个毛病老是犯怎么固化」的候选里，与问题毫无关系。
+    "自动化", "自动优化", "自动排版",
+}, key=len, reverse=True))
 
 
 def _cjk_tokens(q: str, limit: int = 30) -> list[str]:
@@ -283,6 +304,13 @@ def _cjk_tokens(q: str, limit: int = 30) -> list[str]:
     text = norm
     for sw in _STOP_PHRASES:
         text = text.replace(sw, "\u0000")  # 切成段边界
+
+    # 领域复合词先整体摘出来（上下文/代码审查/长会话…），剩下的残段才切 bigram。
+    # 摘出来是为了防止「上下文」→「上下」+「下文」这种弱碎片污染打分。
+    for word in _LEXICON:
+        while word in text:
+            tokens.append(word)
+            text = text.replace(word, "\u0000", 1)
 
     for seg in re.findall(r"[\u4e00-\u9fa5]+", text):
         if len(seg) == 1:
@@ -431,6 +459,16 @@ def recall(query: str, category: str = "", limit: int = 3,
     scored.sort(key=lambda x: (-x[0], not x[1].get("pinned"),
                                -int(x[1].get("priority") or 0),
                                -int(x[1].get("hit_count") or 0)))
+
+    # 相对阈值：只留「至少达到第一名 25% 分」的候选。
+    # 为什么要这一步：单字命中（哪怕权重只有 0.25）总能凑出一点点分，于是
+    # `同一个毛病老是犯怎么固化` 的第三名会是 `gzh-design`（只因含「个」字一路撞上），
+    # 榜单尾巴全是这种噪声。加了阈值后模型看到的候选才真是"都像"的那几条。
+    # 用 0.25 是实测取的值：再高会切掉本该出现的第二名/第三名（如「拆 PR」场景）。
+    if scored:
+        floor = scored[0][0] * 0.25
+        scored = [x for x in scored if x[0] >= floor]
+
     cands = []
     for sc, r in scored[:max(1, min(int(limit), 20))]:
         item = _row_out(r)

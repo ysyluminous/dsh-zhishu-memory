@@ -14,6 +14,7 @@
 | 2026-11-16 | `2026-11-16-activity-log-end-nullable.sql` | zhishu · growth | 计划块允许没有 `end_at`；实做缺 end 由触发器拒 |
 | 2026-11-16 | `2026-11-16-growth-bill.sql` | zhishu · growth | 账单表 `growth.bill`（老站 pim_bill 迁入） |
 | 2026-11-16 | `2026-11-16-ai-call-media.sql` | zhishu · ai | `ai.call` 媒体扩列 9 列（图/视频记账）——**已于 2026-11-16 由用户批红、智枢后端执行**；配套 [回填方案](../../docs/org/tech/ai-call-media-backfill.md) |
+| 2026-12-01 | `2026-12-01-skill.sql` | mem | `mem.skill`（skill 元数据注册表：分类/标签/适合与不适合场景/优先级）+ `mem.skill_hit`（命中审计，供复盘哪些 skill 从没被用）。正文存 `mem.doc(kind='skill')` 复用版本历史。**已于 2026-12-01 由用户批红、本机执行** |
 
 ## ⚠ `growth.activity_log` 的 id 空洞：不是数据缺失，勿清理、勿重排
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Layout, Menu, Tag, Space, Typography, Alert, Spin, Segmented } from 'antd';
+import { Layout, Menu, Tag, Space, Typography, Alert, Spin, Segmented, Modal, Button } from 'antd';
 import {
   DashboardOutlined,
   MessageOutlined,
@@ -10,6 +10,10 @@ import {
   LinkOutlined,
   ProjectOutlined,
   AppstoreOutlined,
+  RobotOutlined,
+  TeamOutlined,
+  BankOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
 import { useLoad, api } from './api';
 import Overview from './pages/Overview';
@@ -20,6 +24,10 @@ import Gate from './pages/Gate';
 import Mcp from './pages/Mcp';
 import Ctx from './pages/Ctx';
 import Compat from './pages/Compat';
+import Agents from './pages/Agents';
+import Collab from './pages/Collab';
+import Org from './pages/Org';
+import SkillLibrary from './pages/SkillLibrary';
 import Presets from './pages/Presets';
 import Login from './pages/Login';
 import { useTheme } from './theme';
@@ -37,6 +45,10 @@ const PAGES = [
   { key: 'gate', icon: <SafetyOutlined />, label: '门控', el: <Gate /> },
   { key: 'mcp', icon: <ApiOutlined />, label: 'MCP 服务', el: <Mcp /> },
   { key: 'compat', icon: <LinkOutlined />, label: '兼容 AI', el: <Compat /> },
+  { key: 'agents', icon: <RobotOutlined />, label: '智能体覆盖', el: <Agents /> },
+  { key: 'collab', icon: <TeamOutlined />, label: '协作指挥台', el: <Collab /> },
+  { key: 'org', icon: <BankOutlined />, label: '组织与模型', el: <Org /> },
+  { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
 ];
 
 const PAGE_KEYS = PAGES.map((p) => p.key);
@@ -76,6 +88,23 @@ export default function App() {
 
   const signedIn = Boolean(auth.data && (auth.data.signed_in || auth.data.by_token));
   const authReady = auth.data && signedIn;
+
+  // 系统通知（2026-12-01 用户定）：登录后拉「未读且 modal」的消息，打开面板即弹模态框。
+  const [notice, setNotice] = useState([]);
+  useEffect(() => {
+    if (!signedIn) return undefined;
+    let alive = true;
+    api.collabMessages({ unread: 1, modal: 1, limit: 5 })
+      .then((r) => { if (alive && r && (r.messages || []).length) setNotice(r.messages); })
+      .catch(() => { /* 拉不到不打扰登录 */ });
+    return () => { alive = false; };
+  }, [signedIn]);
+
+  const ackNotices = async () => {
+    try { await api.collabMessageRead({ all: true }); } catch { /* 已读失败不影响关闭 */ }
+    setNotice([]);
+    reload();
+  };
 
   if (auth.loading) {
     return (
@@ -144,6 +173,17 @@ export default function App() {
           {data ? <div data-env={data.env}>{current.el}</div> : current.el}
         </Content>
       </Layout>
+
+      <Modal open={notice.length > 0} title="系统通知" onCancel={ackNotices}
+        footer={<Button onClick={ackNotices}>知道了</Button>}>
+        <Space direction="vertical" style={{ width: '100%' }} size={10}>
+          {notice.map((m) => (
+            <Alert key={m.id}
+              type={m.level === 'critical' ? 'error' : m.level === 'warn' ? 'warning' : 'info'}
+              showIcon message={m.title} description={m.body || undefined} />
+          ))}
+        </Space>
+      </Modal>
     </Layout>
   );
 }
