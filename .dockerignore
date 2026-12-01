@@ -1,0 +1,28 @@
+# 构建上下文瘦身（2026-12-01）：避免把本地依赖/数据/日志传给 Docker daemon。
+# 背景：panel 构建曾卡在 panel/node_modules/.bin 下一个 0 字节残缺 shim 文件。
+# 影响面：只影响「哪些文件进入 docker build 上下文」，不改变仓库内容、不删文件。
+
+# 依赖与构建产物（Dockerfile 里用 npm ci/pip install 现装）
+**/node_modules
+panel/dist
+**/dist
+
+# Python 缓存
+**/__pycache__
+**/*.pyc
+
+# 数据、日志、审计（挂载卷走宿主导出，不进镜像）
+data/
+logs/
+**/*.log
+**/.pytest_cache
+
+# 临时/备份/归档目录
+.tmp-*/
+.workbuddy/
+.archive/
+_app-backup-*/
+*.tmp
+
+# 版本库
+.git
