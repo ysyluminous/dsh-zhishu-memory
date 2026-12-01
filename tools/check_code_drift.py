@@ -101,6 +101,54 @@ def head_fingerprint(repo: str, rev: str = "HEAD") -> tuple[str, dict[str, str],
     return digest.hexdigest()[:16], norm_files, raw_files
 
 
+def worktree_fingerprint(repo: str, rel_paths: list[str]) -> dict[str, str]:
+    """工作树里这些文件的归一 sha256（不存在的跳过）。2026-12-01：drift 要带方向。"""
+    import pathlib
+
+    out: dict[str, str] = {}
+    root = pathlib.Path(repo)
+    for rel in rel_paths:
+        p = root / rel
+        try:
+            if p.is_file():
+                out[rel] = _sha(_norm_eol(p.read_bytes()))
+        except OSError:
+            pass
+    return out
+
+
+def classify(container: str | None, git: str | None, worktree: str | None) -> str:
+    """三方比对给方向（2026-12-01 定）。
+
+    - git_ahead：容器落后（容器 ≠ git，工作树 = git）→ 待部署
+    - worktree_ahead：工作树改了未提交（容器 = git，工作树 ≠ git；或容器 = 工作树 ≠ git）
+    - container_only：容器里有、git 里没有
+    - worktree_only：工作树有、git 里没有（未提交新文件）
+    - inconsistent：三者互不相同，需要人看
+    - same：一致
+    """
+    if container == git == worktree:
+        return "same"
+    if container is not None and git is None and worktree is None:
+        return "container_only"
+    if worktree is not None and git is None and container is None:
+        return "worktree_only"
+    if git is None and container is not None and worktree is not None:
+        return "inconsistent"
+    # git 存在的情况
+    if container == git and worktree != git:
+        return "worktree_ahead"
+    if container == worktree and container != git:
+        return "worktree_ahead"  # 工作树改了并已热更新，git 落后
+    if container != git and worktree == git:
+        return "git_ahead"  # 容器落后，工作树干净
+    if container != git and worktree != git and container != worktree:
+        return "inconsistent"
+    if container is None and git is not None:
+        return "missing-in-container"
+    return "inconsistent"
+
+
 _CONTAINER_SCRIPT = r"""
 import hashlib, json, sys
 
@@ -181,30 +229,47 @@ def main() -> int:
 
         diff: list[str] = []
         eol_only: list[str] = []
-        for path in sorted(git_norm):
+        directions: dict[str, str] = {}
+        wt = worktree_fingerprint(repo, sorted(set(git_norm) | set(live["norm"])))
+        for path in sorted(set(git_norm) | set(live["norm"]) | set(wt)):
             c_norm = live["norm"].get(path)
             c_raw = live["raw"].get(path)
-            if c_norm is None:
-                diff.append(f"{path} (missing-in-container)")
+            g_norm = git_norm.get(path)
+            g_raw = git_raw.get(path)
+            w_norm = wt.get(path)
+            d = classify(c_norm, g_norm, w_norm)
+            if d == "same":
+                # 归一后一致，但原始字节不同 → 只是行尾差异
+                if c_raw is not None and g_raw is not None and c_raw != g_raw:
+                    eol_only.append(path)
                 continue
-            if c_norm != git_norm[path]:
-                diff.append(path)
-            elif c_raw != git_raw[path]:
-                eol_only.append(path)
-        # 容器里多出来的文件（HEAD 没有）也要报，否则「多塞了文件」看不见
-        extra = sorted(set(live["norm"]) - set(git_norm))
-        for path in extra:
-            diff.append(f"{path} (new-in-container)")
+            directions[path] = d
+            diff.append(path)
 
         record["diff_files"] = diff
+        record["directions"] = directions
         record["eol_only_files"] = eol_only
-        # 只有真内容差异进 drift；纯行尾差异算 same（换行风格不影响「能否从 git 重建」）
-        record["status"] = "drift" if diff else "same"
+        # 2026-12-01 定：status 由方向决定，不再单一 drift 一刀切。
+        # 同一个 diff_files 里混着「容器比 git 新」和「git 比容器新」，读的人必然误判。
+        kinds = set(directions.values())
+        if not kinds:
+            record["status"] = "same"
+        elif kinds == {"git_ahead"}:
+            record["status"] = "git_ahead"       # 容器落后，待部署
+        elif kinds == {"worktree_ahead"}:
+            record["status"] = "worktree_ahead"  # 工作树改了未提交
+        elif kinds == {"container_only"}:
+            record["status"] = "container_only"  # 容器里有、git 里没有
+        elif kinds == {"worktree_only"}:
+            record["status"] = "worktree_only"
+        else:
+            record["status"] = "inconsistent"    # 混合方向或三者互不相同，需要人看
     except Exception as exc:  # noqa: BLE001 — 检查本身出错要如实报 unknown，不许当成 same
         record["error"] = str(exc)[:300]
 
     print(json.dumps(record, ensure_ascii=False, sort_keys=True))
-    return 0 if record["status"] in ("same", "drift") else 2
+    return 0 if record["status"] in ("same", "git_ahead", "worktree_ahead",
+                                     "container_only", "worktree_only", "inconsistent") else 2
 
 
 if __name__ == "__main__":

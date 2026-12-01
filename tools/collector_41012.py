@@ -172,6 +172,7 @@ def one_round() -> list[dict]:
         "git_sha": d.get("git_sha", ""),
         "git_head": d.get("head", ""),
         "diff_files": d.get("diff_files") or [],
+        "directions": d.get("directions") or {},
         "eol_only_files": d.get("eol_only_files") or [],
         "code_error": d.get("error", ""),
         "unregistered_restarts": unregistered_restarts(),
