@@ -26,6 +26,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+CONTAINER = "zhishu-mem-app"
 EVENTS = ROOT / "logs" / "docker-events-41012.jsonl"
 LIFECYCLE = ROOT / "logs" / "lifecycle-41012.jsonl"
 RESTARTS = ROOT / "logs" / "restarts.log"
@@ -67,10 +68,48 @@ def health() -> dict:
         return {}
 
 
+def container_facts() -> dict:
+    """运行容器的版本三样（2026-12-01 定）：StartedAt / image ID / manifest digest。
+
+    为什么要记：日期 tag 可以被后来者覆盖（12-01 就发生过 20261201 被顶掉、
+    旧 manifest 被删），只看 tag 说不清「跑着的是哪版」。digest 一旦产生不会再变。
+    """
+    facts = {"started_at": "", "image_id": "", "manifest_digest": "", "config_image": ""}
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", CONTAINER, "--format",
+             "{{.State.StartedAt}}|{{.Image}}|{{.Config.Image}}"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            parts = out.stdout.strip().split("|")
+            if len(parts) == 3:
+                facts["started_at"], facts["image_id"], facts["config_image"] = parts
+        if facts["config_image"]:
+            out2 = subprocess.run(
+                ["docker", "image", "inspect", facts["config_image"], "--format",
+                 "{{.Id}}|{{json .RepoDigests}}"],
+                capture_output=True, text=True, timeout=15,
+            )
+            if out2.returncode == 0 and out2.stdout.strip():
+                mid, digests = out2.stdout.strip().split("|", 1)
+                facts["manifest_digest"] = mid
+                try:
+                    digs = json.loads(digests)
+                    if isinstance(digs, list) and digs:
+                        facts["manifest_digest"] = digs[0].split("@")[-1]
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return facts
+
+
 def one_round() -> dict:
     d = check_drift()
     h = health()
     gp = h.get("gate_partial_today") or {}
+    cf = container_facts()
     return {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
         "event": "collector-poll",
@@ -84,6 +123,10 @@ def one_round() -> dict:
         "unregistered_restarts": unregistered_restarts(),
         "gate_partial_pct": gp.get("pct"),
         "gate_partial_alert": bool(gp.get("alert", False)),
+        # 2026-12-01 起：同一 tag 被换掉 / 容器被 recreate 都能从台账直接看出来
+        "started_at": cf["started_at"],
+        "image_id": cf["image_id"],
+        "manifest_digest": cf["manifest_digest"],
     }
 
 
