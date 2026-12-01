@@ -396,6 +396,12 @@ from .presets import register_presets  # noqa: E402
 
 register_presets(mcp)
 
+# API Key 页面管理（/console/api/keys*）：2026-12-01 用户定「key 收归只能在页面生成，
+# 新 key 存明文供眼睛查看，配套 MEM_REQUIRE_KEY=1 让无 key 的 MCP 调用报错（有日志有审计）」。
+from .keys_console import register_keys_console  # noqa: E402
+
+register_keys_console(mcp)
+
 # 决策请示台账（/console/api/asks*）：2026-11-29 用户定「请示进看板『等你处理』，
 # 选 A/B/C/D 或写批注，点确认即入库；AI 在聊天窗口外也要接到答复」。
 from .asks import register_asks, register_asks_tools  # noqa: E402

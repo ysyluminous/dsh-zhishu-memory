@@ -49,10 +49,12 @@ def clean_name(name: str | None) -> str:
 
 
 def list_keys(user_id: str) -> list[dict[str, Any]]:
+    # 2026-12-01 用户定：#mcp 页眼睛按钮要能看明文 → 新 key 的 key_plain 一并入库存放。
+    # 老 key（明文从未落盘）key_plain 为 None，页面显示「未存明文」，要全文就重新生成。
     with _connect() as c:
         with c.cursor() as cur:
             cur.execute(
-                """select key_hash, name, created_at, last_used_at
+                """select key_hash, name, note, key_plain, created_at, last_used_at
                      from mem.api_key
                     where user_id = %s
                     order by created_at desc""",
@@ -64,15 +66,18 @@ def list_keys(user_id: str) -> list[dict[str, Any]]:
             "id": row[0],
             "fingerprint": fingerprint(row[0]),
             "name": row[1] or "",
-            "created_at": row[2].isoformat() if row[2] else None,
-            "last_used_at": row[3].isoformat() if row[3] else None,
+            "note": row[2] or "",
+            "key_plain": row[3],
+            "created_at": row[4].isoformat() if row[4] else None,
+            "last_used_at": row[5].isoformat() if row[5] else None,
         }
         for row in rows
     ]
 
 
-def create_key(user_id: str, name: str = "", limit: int = MAX_KEYS) -> dict[str, Any]:
+def create_key(user_id: str, name: str = "", note: str = "", limit: int = MAX_KEYS) -> dict[str, Any]:
     label = clean_name(name)
+    note_clean = " ".join((note or "").split())[:200]
     with _connect() as c:
         with c.cursor() as cur:
             cur.execute(
@@ -87,9 +92,9 @@ def create_key(user_id: str, name: str = "", limit: int = MAX_KEYS) -> dict[str,
                 (user_id, user_id),
             )
             cur.execute(
-                """insert into mem.api_key (key_hash,user_id,name)
-                   values (%s,%s,%s) returning created_at""",
-                (digest, user_id, label),
+                """insert into mem.api_key (key_hash,user_id,name,note,key_plain)
+                   values (%s,%s,%s,%s,%s) returning created_at""",
+                (digest, user_id, label, note_clean, key),
             )
             created = cur.fetchone()[0]
         c.commit()
@@ -98,6 +103,7 @@ def create_key(user_id: str, name: str = "", limit: int = MAX_KEYS) -> dict[str,
         "key": key,
         "fingerprint": fingerprint(digest),
         "name": label,
+        "note": note_clean,
         "created_at": created.isoformat() if created else None,
     }
 

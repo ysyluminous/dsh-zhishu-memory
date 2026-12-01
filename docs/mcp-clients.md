@@ -33,7 +33,7 @@ WorkBuddy 5.x 支持 `"type": "streamableHttp"` 的远程 MCP，所以**不需�
 ## 2. 开了鉴权之后：带 key
 
 服务端设 `MEM_REQUIRE_KEY=1` 后，必须带 `x-api-key`。先生成一把只给 WorkBuddy 用的 key
-（**用 `issue_key.py`，值不回显**；下面的 `make_key.py` 会把明文打到屏幕，2026-11-26 因此泄过一次，已弃用）：
+（**首选页面生成（2026-12-01 起）**：`http://127.0.0.1:41013/#mcp` →「API Key 管理」→ 填名称+备注生成，明文可随时 👁 查看；CLI 应急备用 `issue_key.py`，值不回显。下面的 `make_key.py` 会把明文打到屏幕，2026-11-26 因此泄过一次，已弃用）：
 
 ```bash
 python tools/issue_key.py --user owner --name WorkBuddy --out .secrets/keys/workbuddy.key

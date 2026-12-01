@@ -57,6 +57,10 @@ export const api = {
     getJSON(`/console/api/ctx${qs({ limit, offset, conversation_id })}`),
   ctxDetail: (id) => getJSON(`/console/api/ctx/detail${qs({ id })}`),
   mcp: () => getJSON('/console/api/mcp'),
+  // API Key 页面管理（2026-12-01 用户定：key 只能在页面生成，新 key 存明文供眼睛查看）。
+  keys: () => getJSON('/console/api/keys'),
+  keysCreate: (payload) => postJSON('/console/api/keys', payload),
+  keysRevoke: (payload) => postJSON('/console/api/keys/revoke', payload),
   compat: () => getJSON('/console/api/compat'),
   compatPreview: (id) => getJSON(`/console/api/compat/preview${qs({ id })}`),
   compatApply: (id) => postJSON('/console/api/compat/apply', { id }),

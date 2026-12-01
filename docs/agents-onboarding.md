@@ -9,7 +9,7 @@
 |---|---|
 | MCP 端点 | `POST http://127.0.0.1:41012/mcp`（Streamable HTTP，**不需要 stdio 桥**） |
 | key 现状 | `MEM_REQUIRE_KEY=0`：不带 key 也能用（落到默认用户 `owner`）；**建议带 key**，控制台才能分清是哪个智能体在调 |
-| 发 key（权威） | `python tools/issue_key.py --name <智能体名/日期> --out .secrets/keys/<名字>.key` —— 值只落盘**不回显**（`make_key.py` 会把明文打到屏幕，11-26 泄过一次，别再用） |
+| 发 key（权威） | **页面生成（2026-12-01 起首选）**：打开 `http://127.0.0.1:41013/#mcp` →「API Key 管理」→ 填名称+备注 → 生成；明文入库可随时点 👁 查看。CLI 应急备用：`python tools/issue_key.py --name <智能体名/日期> --out .secrets/keys/<名字>.key`（值只落盘不回显；`make_key.py` 会把明文打到屏幕，11-26 泄过一次，别再用） |
 | key 规则 | 存 `mem.api_key`（库里只有 sha256）；客户端放请求头 `x-api-key` |
 | 验证 | 控制台 `http://127.0.0.1:41012/console#mcp`：谁连了、调了什么、成没成 |
 | 使用约定 | 开工先调 `gate(用户原话)`；收工 `remember` 写回（这是全部连入智能体的强制铁律，gate 会自动注入） |
@@ -147,4 +147,4 @@ curl -sS -X POST http://127.0.0.1:41012/mcp \
 ---
 出处：2026-12-01 用户要求"做一个各 AI 智能体对接总览，热门在前（DSH/opencode/pi），最后通用方案"；
 现状实测：`MEM_REQUIRE_KEY=0`、WorkBuddy mcp.json 已带 workbody key、mem.api_key 现有 5 把 key、
-发 key 权威工具 `tools/issue_key.py`（make_key.py 已弃用）。
+发 key 权威入口：**面板 `#mcp` 页「API Key 管理」**（2026-12-01 起用户定：key 收归页面生成，名称+备注+明文可查看+可吊销）；`tools/issue_key.py` 降为 CLI 应急备用（make_key.py 已弃用）。注意 MCP 已强制鉴权（MEM_REQUIRE_KEY=1）：**不带 key 的调用会直接报错**。
