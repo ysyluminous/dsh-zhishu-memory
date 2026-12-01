@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import {
   Table, Input, Drawer, Tag, Space, Typography, Empty, Spin, Switch,
-  Card, Descriptions, Alert, Progress, Collapse,
+  Card, Descriptions, Alert, Progress, Collapse, Segmented,
 } from 'antd';
 import { useLoad, api } from '../api';
 
@@ -70,11 +70,44 @@ const TRACE_COLUMNS = [
   { title: 'compact', dataIndex: 'compaction', width: 90, render: (v) => (v ? <Tag>{v}</Tag> : '—') },
 ];
 
+const HEALTH_DOC = 'ctx/health-latest';
+
+function HealthReport() {
+  const health = useLoad(() => api.doc(HEALTH_DOC), []);
+  if (health.loading) return <Spin />;
+  if (health.error) {
+    return <Alert type="warning" showIcon message="健康报告还没生成"
+      description={`先跑 tools/ctx_health_report_20261201.py --apply 写入 mem.doc（${HEALTH_DOC}）。错误：${health.error.message || health.error}`} />;
+  }
+  const body = health.data?.body || health.data?.doc?.body || '';
+  return (
+    <Space direction="vertical" style={{ width: '100%' }} size={12}>
+      <Card size="small" title="怎么看这份报告"
+        extra={<Text type="secondary" style={{ fontSize: 12 }}>真源 token_daily / ctx_trace / conv</Text>}>
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          缓存命中已从 token_daily 接过来（ctx_trace 那张表不带缓存字段，别拿它判缓存）。
+          关键词命中口径由用户 2026-12-01 拍板；批注按 🔴 该处理 / 🟡 该整理 / 🟢 健康 分色。
+          逐条会话内容与原文在「会话」页，点左侧菜单切换。
+        </Text>
+      </Card>
+      <Card size="small" title={health.data?.title || '上下文健康报告'}>
+        <pre style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 13, lineHeight: 1.7 }}>
+          {body || '（报告正文为空）'}
+        </pre>
+      </Card>
+      <Text type="secondary" style={{ fontSize: 11 }}>
+        重算：docker exec zhishu-mem-app python tools/ctx_health_report_20261201.py --apply
+      </Text>
+    </Space>
+  );
+}
+
 export default function Ctx() {
   const [q, setQ] = useState('');
   const [offset, setOffset] = useState(0);
   const [onlyFail, setOnlyFail] = useState(false);
   const [open, setOpen] = useState(null);
+  const [tab, setTab] = useState('health');
   const limit = 20;
 
   const { data, loading, error } = useLoad(
@@ -83,13 +116,22 @@ export default function Ctx() {
   );
   const detail = useLoad(() => (open ? api.ctxDetail(open) : Promise.resolve(null)), [open]);
 
-  if (error) return <Empty description={String(error.message || error)} />;
-
   // 后端只支持按 conversation_id 过滤，失败过滤在前端做（一页 200 条够筛）
   const rows = (data?.rows || []).filter((r) => (onlyFail ? !r.ok : true));
 
   return (
     <Space direction="vertical" style={{ width: '100%' }} size={12}>
+      <Segmented
+        value={tab}
+        onChange={setTab}
+        options={[
+          { label: '健康报告', value: 'health' },
+          { label: '门控追踪', value: 'gate' },
+        ]}
+      />
+      {tab === 'health' ? <HealthReport /> : (
+      <>
+      {error && <Alert type="error" showIcon message="门控追踪读取失败" description={String(error.message || error)} />}
       <Space wrap>
         <Input.Search
           allowClear
@@ -241,6 +283,8 @@ export default function Ctx() {
           );
         })()}
       </Drawer>
+      </>
+      )}
     </Space>
   );
 }
