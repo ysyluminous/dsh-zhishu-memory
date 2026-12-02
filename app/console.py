@@ -117,7 +117,65 @@ def overview(_: Request) -> JSONResponse:
         """,
         ("dsh:%",),
     ) or {}
-    return JSONResponse({"ok": True, "env": SERVICE_ENV, "db": DB_LABEL, "data": row})
+
+    # 架构大盘（t-20261202-a399d2）：七层架构节点，计数直查真实表
+    arch_row = _one(
+        """
+        select
+          (select count(*) from mem.conv) as ingest_convs,
+          (select count(*) from mem.conv_message_all) as ingest_msgs,
+          (select count(*) from mem.extract) as extract_rows,
+          (select count(*) from mem.doc) as store_docs,
+          (select count(*) from mem.doc_version) as store_versions,
+          (select count(*) from mem.edge) as store_edges,
+          (select count(*) from mem.quiz_bank) as quiz_bank,
+          (select count(*) from mem.quiz_daily) as quiz_daily,
+          (select count(*) from mem.ask) as ask_rows,
+          (select count(*) from mem.collab_task) as collab_tasks,
+          (select count(*) from mem.gate_log) as gate_rows,
+          (select count(*) from mem.task_run_log) as run_logs,
+          (select count(*) from mem.test_report) as test_reports,
+          (select count(*) from mem.lifecycle) as lifecycle_rows,
+          (select count(*) from mem.tombstone) as tombstone_rows,
+          (select count(*) from mem.conv_message) as hot_msgs,
+          (select count(*) from back.conv_message) as cold_msgs
+        """
+    ) or {}
+
+    architecture = [
+        {"key": "ingest", "name": "摄入·聊天采集", "layer": 1,
+         "count": arch_row.get("ingest_msgs", 0),
+         "status": "on", "route": "/convs",
+         "hint": "conv 3543 / conv_message_all 234432（sync_sessions 采集）"},
+        {"key": "extract", "name": "提炼·reflect", "layer": 2,
+         "count": arch_row.get("extract_rows", 0),
+         "status": "partial", "route": "/docs",
+         "hint": "extract 表 1 行；30min 定时提炼未落地（无 reflect 定时任务）"},
+        {"key": "store", "name": "记忆存储", "layer": 3,
+         "count": arch_row.get("store_docs", 0),
+         "status": "on", "route": "/docs",
+         "hint": "doc 5139 / doc_version 327 / edge 4329"},
+        {"key": "vector", "name": "向量化·bge-small", "layer": 4,
+         "count": 0,
+         "status": "off", "route": "",
+         "hint": "无 vector 表/代码（方案 pending，t-20261202-602c16）"},
+        {"key": "recall", "name": "检索·recall", "layer": 5,
+         "count": arch_row.get("store_edges", 0),
+         "status": "on", "route": "/search",
+         "hint": "search/related/conv_search 已实现（trgm+二元组+重要度+新鲜度）"},
+        {"key": "quiz", "name": "考卷·闭环", "layer": 6,
+         "count": arch_row.get("quiz_bank", 0),
+         "status": "partial", "route": "/quiz",
+         "hint": "quiz_bank 20 / quiz_daily 0（考卷日跑未落地）"},
+        {"key": "archive", "name": "归档·14天冷存", "layer": 7,
+         "count": arch_row.get("cold_msgs", 0),
+         "status": "on", "route": "/archive",
+         "hint": "hot %s / cold %s（archive_conv_message 原子搬迁）"
+                 % (arch_row.get("hot_msgs", 0), arch_row.get("cold_msgs", 0))},
+    ]
+
+    return JSONResponse({"ok": True, "env": SERVICE_ENV, "db": DB_LABEL,
+                         "data": row, "architecture": architecture})
 
 
 # ── 视图一：会话 ─────────────────────────────────────────────────────────────

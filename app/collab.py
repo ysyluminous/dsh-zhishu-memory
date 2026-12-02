@@ -1288,6 +1288,96 @@ def decision_timeline(task_id: str, user_id: str | None = None) -> dict[str, Any
     return {"ok": True, "task_id": task_id, "logs": rows}
 
 
+# ── 跨实体摘要（t-20261202-029fb5 面板穿透）────────────────────────────────
+# 面板里 task:/doc:/rule:/idea:/agent:/ask:/run: 编码点击后统一到这里取详情。
+# 只读、复用既有表，不新建图存储、不改 relation 语义。
+_ENTITY_TYPES = ("task", "doc", "rule", "idea", "agent", "ask", "run")
+
+
+def entity_brief(type_: str, node_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """跨实体摘要（只读）：一次返回某实体的标题/状态/关键字段/正文摘要。
+
+    id 可带前缀（task:xxx）也可裸值；找不到返回 found=False（不报错、不白屏）。
+    """
+    uid = user_id or DEFAULT_USER
+    t = (type_ or "").strip().lower()
+    nid = (node_id or "").strip()
+    if t not in _ENTITY_TYPES:
+        return {"ok": False, "error": f"未知类型 {type_}（支持 {', '.join(_ENTITY_TYPES)}）"}
+    if not nid:
+        return {"ok": False, "error": "id 必填"}
+    head, _, tail = nid.partition(":")
+    if head == t and tail:
+        nid = tail
+
+    if t == "task":
+        r = _one("""select id,title,state,importance,urgency,roi_score,quadrant,
+                           ai_id,anchor,updated_at
+                      from mem.collab_task where user_id=%s and id=%s""", (uid, nid))
+        if not r:
+            return {"ok": True, "type": t, "id": nid, "found": False}
+        return {"ok": True, "type": t, "id": nid, "found": True,
+                "title": r["title"], "status": r["state"],
+                "fields": {"状态": r["state"], "象限": r["quadrant"],
+                           "ROI": str(r["roi_score"]), "重要度": r["importance"],
+                           "紧急度": r["urgency"], "执行 AI": r["ai_id"] or "—"},
+                "summary": r["anchor"] or "", "updated_at": r["updated_at"]}
+
+    if t in ("doc", "rule"):
+        r = _one("""select path,title,kind,body,updated_at from mem.doc
+                     where user_id=%s and path=%s""", (uid, nid))
+        if not r:
+            return {"ok": True, "type": t, "id": nid, "found": False}
+        body = r["body"] or ""
+        return {"ok": True, "type": t, "id": nid, "found": True,
+                "title": r["title"] or r["path"], "status": r["kind"],
+                "fields": {"路径": r["path"], "类型": r["kind"], "字数": len(body)},
+                "summary": body[:1500], "updated_at": r["updated_at"]}
+
+    if t == "idea":
+        r = _one("""select id,title,status,priority,decision,body,updated_at
+                      from mem.idea where user_id=%s and id=%s""", (uid, nid))
+        if not r:
+            return {"ok": True, "type": t, "id": nid, "found": False}
+        return {"ok": True, "type": t, "id": nid, "found": True,
+                "title": r["title"], "status": r["status"],
+                "fields": {"状态": r["status"], "优先级": r["priority"],
+                           "关联决策": r["decision"] or "—"},
+                "summary": (r["body"] or "")[:1200], "updated_at": r["updated_at"]}
+
+    if t == "agent":
+        r = _one("""select id,name,model,vendor,role,enabled,health_status
+                      from mem.ai_roster where user_id=%s and id=%s""", (uid, nid))
+        if not r:
+            return {"ok": True, "type": t, "id": nid, "found": False}
+        return {"ok": True, "type": t, "id": nid, "found": True,
+                "title": r["name"] or r["id"], "status": "启用" if r["enabled"] else "停用",
+                "fields": {"模型": r["model"] or "—", "厂商": r["vendor"] or "—",
+                           "角色": r["role"], "健康": r["health_status"]},
+                "summary": "", "updated_at": ""}
+
+    if t == "ask":
+        r = _one("""select ask_key,title,status,priority,body,created_at
+                      from mem.ask where user_id=%s and ask_key=%s""", (uid, nid))
+        if not r:
+            return {"ok": True, "type": t, "id": nid, "found": False}
+        return {"ok": True, "type": t, "id": nid, "found": True,
+                "title": r["title"], "status": r["status"],
+                "fields": {"请示键": r["ask_key"], "状态": r["status"],
+                           "优先级": r["priority"]},
+                "summary": (r["body"] or "")[:1200], "updated_at": r["created_at"]}
+
+    # run:<run_id>：聚合该次运行的事件数与最近时间
+    r = _one("""select count(*) as n, max(started_at) as last, min(task_id) as task_id
+                  from mem.task_run_log where user_id=%s and run_id=%s""", (uid, nid))
+    if not r or not r["n"]:
+        return {"ok": True, "type": t, "id": nid, "found": False}
+    return {"ok": True, "type": t, "id": nid, "found": True,
+            "title": f"执行运行 {nid}", "status": "已完成",
+            "fields": {"事件数": r["n"], "任务": r["task_id"] or "—"},
+            "summary": "", "updated_at": r["last"]}
+
+
 def test_report_save(task_id: str, kind: str = "unit", env: str = "",
                       cases: Any = None, summary: str = "", issues: Any = None,
                       avoid_tips: str = "", rebuild_required: bool = False,
@@ -1666,6 +1756,11 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         return JSONResponse(decision_timeline(request.query_params.get("task_id", ""),
                                              user_id=_uid(request)))
 
+    def collab_entity_brief(request: Request) -> JSONResponse:
+        return JSONResponse(entity_brief(request.query_params.get("type", ""),
+                                         request.query_params.get("id", ""),
+                                         user_id=_uid(request)))
+
     def collab_test_report_get(request: Request) -> JSONResponse:
         return JSONResponse(test_report_get(request.query_params.get("task_id", ""),
                                           user_id=_uid(request)))
@@ -1744,6 +1839,7 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/collab/task-deps", methods=["GET"])(collab_task_deps_view)
     mcp.custom_route("/console/api/collab/decision/related", methods=["GET"])(collab_decision_related)
     mcp.custom_route("/console/api/collab/decision/timeline", methods=["GET"])(collab_decision_timeline)
+    mcp.custom_route("/console/api/collab/entity", methods=["GET"])(collab_entity_brief)
     mcp.custom_route("/console/api/collab/test-report/get", methods=["GET"])(collab_test_report_get)
     mcp.custom_route("/console/api/collab/test-report/save", methods=["POST"])(collab_test_report_save)
     mcp.custom_route("/console/api/collab/test-report/review", methods=["POST"])(collab_test_report_review)

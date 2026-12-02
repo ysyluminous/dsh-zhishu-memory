@@ -135,6 +135,9 @@ export const api = {
     getJSON(`/console/api/collab/decision/related${qs({ path })}`),
   collabDecisionTimeline: ({ task_id = '' } = {}) =>
     getJSON(`/console/api/collab/decision/timeline${qs({ task_id })}`),
+  // 跨实体摘要（t-20261202-029fb5 面板穿透）：task/doc/rule/idea/agent/ask/run
+  entityBrief: ({ type = '', id = '' } = {}) =>
+    getJSON(`/console/api/collab/entity${qs({ type, id })}`),
   collabHandoverRefresh: (payload) => postJSON('/console/api/collab/handover/refresh', payload),
   collabEvents: ({ task_id = '', limit = 80 } = {}) =>
     getJSON(`/console/api/collab/events${qs({ task_id, limit })}`),

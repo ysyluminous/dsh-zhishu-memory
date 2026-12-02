@@ -56,7 +56,8 @@ const PAGES = [
   { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
 ];
 
-const PAGE_KEYS = PAGES.map((p) => p.key);
+// 导出给 #overview 架构大盘做「后端 route → 真实页面」归一化（t-20261202-9941f8）。
+export const PAGE_KEYS = PAGES.map((p) => p.key);
 
 // 支持 #overview / #compat 这种 hash 路由：DSH 面板用 iframe 嵌这一页，
 // 并且用 hash 指定要打开哪个页签（旧的 /console?embed=1#compat 就是这么用的）。

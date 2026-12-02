@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Button, Card, Descriptions, Drawer, Empty, Input, Modal, Pagination,
   Radio, Segmented, Select, Space, Spin, Switch, Tag, Typography, message,
@@ -217,33 +217,87 @@ function TaskTree() {
   const [crumb, setCrumb] = useState([]);          // 祖先链
   const [selected, setSelected] = useState(null);   // 当前节点
   const [loadingNode, setLoadingNode] = useState('');
+  const [stateFilter, setStateFilter] = useState('');  // 状态筛选
+  // 连点死循环防护（t-20261202-06da45）：已加载缓存（含无子节点）+ 在途去重
+  const kidsCacheRef = useRef({});      // id -> children[]（折叠后仍留，再展开走缓存）
+  const loadedRef = useRef(new Set());  // 已加载过的 id（含无子节点=叶子，短路后续点击）
+  const loadingRef = useRef(new Set()); // 在途 id：连点第二击直接短路，不再发请求
 
   useEffect(() => {
-    api.collabTasks({ limit: 100, parent_card: '' }).then((d) => setRoots(d?.tasks || [])).catch(() => setRoots([]));
-  }, []);
+    api.collabTasks({ limit: 100, parent_card: '', state: stateFilter, sort: 'roi' })
+      .then((d) => setRoots(d?.tasks || [])).catch(() => setRoots([]));
+  }, [stateFilter]);
 
   const loadChildren = async (parentId) => {
+    if (loadedRef.current.has(parentId)) {
+      return { kids: kidsCacheRef.current[parentId] || [], cached: true };
+    }
+    if (loadingRef.current.has(parentId)) return null;   // 在途：连点短路
+    loadingRef.current.add(parentId);
     setLoadingNode(parentId);
     try {
-      const d = await api.collabTasks({ limit: 100, parent_card: parentId });
-      setExpanded((p) => ({ ...p, [parentId]: d?.tasks || [] }));
-    } catch { setExpanded((p) => ({ ...p, [parentId]: [] })); }
-    finally { setLoadingNode(''); }
+      const d = await api.collabTasks({ limit: 100, parent_card: parentId, state: stateFilter, sort: 'roi' });
+      const kids = d?.tasks || [];
+      kidsCacheRef.current[parentId] = kids;
+      loadedRef.current.add(parentId);
+      return { kids, cached: false };
+    } catch {
+      kidsCacheRef.current[parentId] = [];
+      loadedRef.current.add(parentId);
+      return { kids: [], cached: false };
+    } finally {
+      loadingRef.current.delete(parentId);
+      setLoadingNode('');
+    }
   };
 
   const onToggle = async (node) => {
-    if (expanded[node.id]) {
-      setExpanded((p) => { const c = { ...p }; delete c[node.id]; return c; });
+    const cur = expanded[node.id];
+    if (cur !== undefined) {
+      // 已加载态：有子级=折叠/展开；无子级（[]）=no-op，不发请求、不改路径
+      if (cur.length > 0) {
+        setExpanded((p) => { const c = { ...p }; delete c[node.id]; return c; });
+      }
       return;
     }
-    setCrumb((c) => [...c, node]);
-    setSelected(node);
-    await loadChildren(node.id);
+    const res = await loadChildren(node.id);
+    if (!res) return;   // 在途连点：本击不追加路径
+    setExpanded((p) => ({ ...p, [node.id]: res.kids }));   // 展开/缓存再展开统一恢复
+    if (res.kids.length > 0) {
+      setSelected(node);
+      setCrumb((c) => (c.some((n) => n.id === node.id) ? c : [...c, node]));
+    }
+    // 无子节点：只记 expanded=[]（后续点击 no-op），不选中、不开详情卡、不改路径
   };
 
   const onCrumb = (idx) => {
     setCrumb((c) => c.slice(0, idx + 1));
     setSelected(c[c.length - 1] || null);
+  };
+
+  // ── 领任务话术（t-20261202-c76d7d）──
+  const [claimNode, setClaimNode] = useState(null);
+
+  const onClaim = (node) => {
+    setClaimNode(node);
+  };
+
+  const copyClaimScript = async () => {
+    const n = claimNode;
+    if (!n) return;
+    const postName = n.want_post || n.post_name || '执行';
+    const req = (n.brief?.do || ['执行任务卡交底'])[0] || n.requirement || '';
+    const script = [
+      '【角色前提】你将以「' + postName + '」身份执行本任务；开工前重开会话、拉取规则与记忆，确认 role 后再 claim。',
+      '认领 ' + n.id + '：' + req,
+      '交付物段以 cloud/owner/20261202-43feaef7.md 写回四件套为准（产出 doc+references 边／决策入 ask 台账／run_log≥3条）。',
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(script);
+      message.success('领任务话术已复制，可直接粘贴给 AI');
+    } catch {
+      message.info('剪贴板不可用，请在弹窗手动复制');
+    }
   };
 
   const STATE_COLOR = { pending: 'default', dispatched: 'blue', claimed: 'processing',
@@ -265,6 +319,10 @@ function TaskTree() {
             {kids.length ? `${kids.length} 子级` : '（无子级）'}
           </Text>}
           {node.roi_score > 0 && <Text type="secondary" style={{ fontSize: 10 }}>ROI {node.roi_score}</Text>}
+          {!isGroup && (
+            <Button size="small" type="link" style={{ fontSize: 11, padding: '0 4px' }}
+              onClick={(e) => { e.stopPropagation(); onClaim(node); }}>领任务</Button>
+          )}
         </div>
         {kids !== undefined && kids.length > 0 && (
           <div>{kids.sort((a, b) => (b.roi_score || 0) - (a.roi_score || 0)).map((c) => renderNode(c, depth + 1))}</div>
@@ -274,10 +332,29 @@ function TaskTree() {
   };
 
   if (roots === null) return <Spin />;
-  if (!roots.length) return <Empty description="暂无根级任务（分组卡为根）" />;
+  if (!roots.length) return <Empty description={stateFilter ? `无「${stateFilter}」状态任务` : '暂无根级任务（分组卡为根）'} />;
+
+  const STATE_OPTIONS = [
+    { value: '', label: '全部状态' },
+    { value: 'pending', label: 'pending' },
+    { value: 'dispatched', label: 'dispatched' },
+    { value: 'claimed', label: 'claimed' },
+    { value: 'running', label: 'running' },
+    { value: 'done', label: 'done' },
+    { value: 'escalated', label: 'escalated' },
+  ];
 
   return (
     <Space direction="vertical" size={8} style={{ width: '100%' }}>
+      {/* 状态筛选 */}
+      <Space size={8}>
+        <Text type="secondary" style={{ fontSize: 12 }}>状态：</Text>
+        <Select style={{ width: 140 }} value={stateFilter} onChange={setStateFilter}
+          options={STATE_OPTIONS} />
+        {stateFilter && <Text type="secondary" style={{ fontSize: 11 }}>
+          （筛选后懒加载子级仍带 state 参数）
+        </Text>}
+      </Space>
       {/* 面包屑 */}
       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
         <Text type="secondary" style={{ fontSize: 12 }}>路径：</Text>
@@ -303,6 +380,33 @@ function TaskTree() {
           </Descriptions>
         </Card>
       )}
+
+      {/* 领任务话术 Modal */}
+      <Modal open={!!claimNode} onCancel={() => setClaimNode(null)}
+        title={`领任务：${claimNode?.title || ''}`} width={680}
+        footer={[
+          <Button key="copy" type="primary" onClick={copyClaimScript}>复制话术</Button>,
+          <Button key="close" onClick={() => setClaimNode(null)}>关闭</Button>,
+        ]}>
+        {claimNode && (
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            <Descriptions size="small" column={2} bordered>
+              <Descriptions.Item label="任务 ID">{claimNode.id}</Descriptions.Item>
+              <Descriptions.Item label="ROI">{claimNode.roi_score || '—'}</Descriptions.Item>
+              <Descriptions.Item label="象限">{claimNode.quadrant || '—'}</Descriptions.Item>
+              <Descriptions.Item label="状态">{claimNode.state}</Descriptions.Item>
+            </Descriptions>
+            <Card size="small" title="话术（复制后粘贴给 AI）" type="inner">
+              <TextArea rows={6} readOnly style={{ fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 12 }}
+                value={claimNode ? [
+                  '【角色前提】你将以「' + (claimNode.want_post || claimNode.post_name || '执行') + '」身份执行本任务；开工前重开会话、拉取规则与记忆，确认 role 后再 claim。',
+                  '认领 ' + claimNode.id + '：' + ((claimNode.brief?.do || ['执行任务卡交底'])[0] || claimNode.requirement || ''),
+                  '交付物段以 cloud/owner/20261202-43feaef7.md 写回四件套为准（产出 doc+references 边／决策入 ask 台账／run_log≥3条）。',
+                ].join('\n') : ''} />
+            </Card>
+          </Space>
+        )}
+      </Modal>
     </Space>
   );
 }

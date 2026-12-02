@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { Alert, Table, Input, Drawer, Tag, Space, Typography, Select, Spin, Empty, Tabs, Switch, Button, Modal, Card } from 'antd';
 import { useLoad, api } from '../api';
 import Quiz from './Quiz';
+import EntityText from '../components/EntityText';
+import RefDetailModal from '../components/RefDetailModal';
 
 const { Text } = Typography;
 
@@ -9,6 +11,12 @@ const DECISION_CATS = [
   ['tasks', '任务', 'blue'], ['asks', '请示', 'purple'], ['docs', '文档', 'default'],
   ['agents', '智能体', 'cyan'], ['run_logs', '执行日志', 'green'], ['ideas', '思路', 'orange'],
 ];
+
+// 关联分类 → 实体类型（t-20261202-029fb5 穿透用）
+const TYPE_OF = {
+  tasks: 'task', asks: 'ask', docs: 'doc',
+  agents: 'agent', run_logs: 'run', ideas: 'idea',
+};
 
 function DecisionRel({ path, onPick }) {
   const { data, loading, error } = useLoad(() => api.collabDecisionRelated({ path }), [path]);
@@ -31,12 +39,14 @@ function DecisionRel({ path, onPick }) {
             <Tag color={color}>{label} {items.length}</Tag>
             <Space size={4} wrap style={{ marginTop: 4 }}>
               {items.map((dst) => {
-                const isTask = key === 'tasks' && String(dst).startsWith('task:');
+                const d = String(dst);
+                const type = TYPE_OF[key] || 'doc';
+                const id = d.slice(d.indexOf(':') + 1);
+                const isTask = type === 'task';
                 return (
                   <Button key={dst} size="small" type={isTask ? 'primary' : 'default'}
-                    onClick={() => onPick({ id: String(dst).replace('task:', ''),
-                      label: String(dst), type: 'task' })}>
-                    {String(dst).slice(0, 34)}
+                    onClick={() => onPick({ type, id, label: d })}>
+                    {d.slice(0, 34)}
                   </Button>);
               })}
             </Space>
@@ -232,7 +242,9 @@ function DocsTable() {
               {detail.data.doc.kind} · {detail.data.body_len} 字 · {detail.data.doc.updated_at}
               {detail.data.truncated ? '（已截断）' : ''}
             </Text>
-            <div style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>{detail.data.body}</div>
+            <div style={{ whiteSpace: 'pre-wrap', fontSize: 13 }}>
+              <EntityText text={detail.data.body} onPick={setRelObj} />
+            </div>
             <VersionChain path={detail.data.doc.path} onPickPath={(p) => setOpen(p)} />
             {detail.data.doc.kind === 'decision' && (
               <DecisionRel path={detail.data.doc.path} onPick={setRelObj} />
@@ -241,21 +253,12 @@ function DocsTable() {
         )}
       </Drawer>
 
-      {/* 二级模态框：关联对象详情 */}
-      <Modal open={!!relObj} onCancel={() => setRelObj(null)}
-        title={relObj?.label || '关联详情'} width={640}
-        footer={<Button onClick={() => setRelObj(null)}>返回</Button>}>
-        {relObj?.type === 'task' ? (
-          <Space direction="vertical" size={6} style={{ width: '100%' }}>
-            <Text type="secondary">任务：{relObj.label}</Text>
-            <Button type="primary" size="small" onClick={() => setLogTask(relObj.id)}>
-              查看执行日志（三级下钻）
-            </Button>
-          </Space>
-        ) : (
-          <Text type="secondary">{relObj?.label}（{relObj?.type}）— 详情见文档区/对应页</Text>
-        )}
-      </Modal>
+      {/* 二级模态框：关联对象详情（跨实体穿透，t-20261202-029fb5） */}
+      <RefDetailModal
+        target={relObj}
+        onClose={() => setRelObj(null)}
+        onDrillTask={(id) => { setRelObj(null); setLogTask(id); }}
+      />
 
       {/* 三级模态框：任务执行日志时间线 */}
       <Modal open={!!logTask} onCancel={() => setLogTask(null)}
