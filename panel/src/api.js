@@ -47,9 +47,11 @@ export const api = {
     getJSON(`/console/api/convs${qs({ q, limit, offset })}`),
   conv: (id) => getJSON(`/console/api/conv${qs({ id })}`),
   // 版本管理 B 档（2026-11-29）：默认只出最新一版，include_history=1 才把被接替的旧条放回来。
-  docs: ({ q = '', kind = '', limit = 20, offset = 0, include_history = 0 } = {}) =>
-    getJSON(`/console/api/docs${qs({ q, kind, limit, offset, include_history })}`),
+  docs: ({ q = '', kind = '', limit = 20, offset = 0, include_history = 0, aggregate = 0 } = {}) =>
+    getJSON(`/console/api/docs${qs({ q, kind, limit, offset, include_history, aggregate })}`),
   doc: (path) => getJSON(`/console/api/doc${qs({ path })}`),
+  docVersions: (path) => getJSON(`/console/api/doc/versions${qs({ path })}`),
+  docDiff: (a, b) => getJSON(`/console/api/doc/diff${qs({ a, b })}`),
   quiz: ({ limit = 200, offset = 0 } = {}) => getJSON(`/console/api/quiz${qs({ limit, offset })}`),
   gate: ({ q = '', source = '', limit = 20, offset = 0 } = {}) =>
     getJSON(`/console/api/gate${qs({ q, source, limit, offset })}`),

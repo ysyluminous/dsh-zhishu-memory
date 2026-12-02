@@ -1584,6 +1584,11 @@ CREATE TABLE IF NOT EXISTS mem.doc (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     user_id text DEFAULT 'owner'::text NOT NULL,
     visibility text DEFAULT 'personal'::text NOT NULL,
+    -- t-20261202-ca3471 文档版本化（阶段一只读）：doc_key=同一逻辑文档稳定键（topic_key 口径）；
+    -- version/prev_id 为 doc_key 组内快照，编辑写回时维护属阶段二。
+    doc_key text DEFAULT ''::text NOT NULL,
+    version int DEFAULT 1 NOT NULL,
+    prev_id text DEFAULT ''::text NOT NULL,
     CONSTRAINT doc_visibility_check CHECK ((visibility = ANY (ARRAY['public'::text, 'personal'::text])))
 );
 
@@ -10850,6 +10855,25 @@ group by user_id, conversation_id;
 --    select conversation_id, prompt_chars, peak_prompt_chars, compression_ratio, created_at
 --      from mem.fly_ctx_turn where compaction_suspected order by created_at desc;
 -- ③ 近 20 轮均值/峰值：select * from mem.fly_ctx_window order by last_turn_at desc;
+
+-- ── migrations/2026-12-02-ca3471-doc-versioning.sql（t-20261202-ca3471 /ai/doc 文档版本化）──
+-- mem.doc 三列已在上面建表段内联；这里补链查询索引与存量回填（幂等可重跑）。
+create index if not exists doc_user_dockey_idx on mem.doc (user_id, doc_key, updated_at);
+with ranked as (
+    select path,
+           row_number() over (partition by user_id, lower(trim(coalesce(title, ''))) order by updated_at, path) as rn,
+           lag(path)    over (partition by user_id, lower(trim(coalesce(title, ''))) order by updated_at, path) as prev_path
+    from mem.doc
+)
+update mem.doc d
+   set doc_key  = case when coalesce(trim(d.title), '') = '' then d.path
+                       else lower(trim(d.title)) end,
+       version  = r.rn,
+       prev_id  = coalesce(r.prev_path, '')
+  from ranked r
+ where d.path = r.path;
+-- 口径注释：doc_key=lower(trim(title))（topic_key 口径，与 doc_current 视图同源）；空标题回落 path。
+-- 新文档写回时维护三列属阶段二（编辑/发布写回），阶段一只读展示。
 
 -- init.sql 结束
 

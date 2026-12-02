@@ -332,6 +332,9 @@ def docs(request: Request) -> JSONResponse:
     # 版本管理 B 档（2026-11-29 用户定）：默认只出最新一版，被接替的旧条藏起来；
     # 页面勾「包含历史版本」（include_history=1）才放回旧条，并给出每条的版本标记。
     include_history = (request.query_params.get("include_history") or "").strip() in ("1", "true", "yes")
+    # 按 doc_key 聚合（t-20261202-ca3471）：显式开关，每键只出最新一版并带组内版本数；
+    # 默认口径维持 2026-11-29 B 档不变（只藏被显式接替的旧条）。
+    aggregate = (request.query_params.get("aggregate") or "").strip() in ("1", "true", "yes")
     where = "(path like %s or coalesce(title,'') like %s)"
     params: list[Any] = [like, like]
     if kind:
@@ -343,11 +346,15 @@ def docs(request: Request) -> JSONResponse:
     if flagged and not include_history:
         where += " and not (path = any(%s))"
         params.append(flagged)
+    if aggregate:
+        where = f"doc_key <> '' and ({where})"
+        where += " and version = (select max(d2.version) from mem.doc d2 where d2.user_id = mem.doc.user_id and d2.doc_key = mem.doc.doc_key)"
     total = _count(f"select count(*) as n from mem.doc where {where}", tuple(params))
     rows = _rows(
         f"""
         select path, kind, title, length(body) as body_len,
                {_TS.format(col='updated_at')} as updated_at
+               {", (select count(*) from mem.doc d3 where d3.user_id = mem.doc.user_id and d3.doc_key = mem.doc.doc_key) as ver_n" if aggregate else ""}
         from mem.doc
         where {where}
         order by updated_at desc
@@ -360,9 +367,11 @@ def docs(request: Request) -> JSONResponse:
     return JSONResponse({
         "ok": True, "total": total, "rows": rows, "kinds": kinds,
         "include_history": include_history,
+        "aggregate": aggregate,
         "superseded_total": len(flagged),
-        "hint": ("已含被接替的旧条" if include_history
-                 else f"默认只出最新一版（隐藏 {len(flagged)} 条被接替的旧条）；要看历史勾「包含历史版本」"),
+        "hint": ("按 doc_key 聚合：每键只出最新一版（组内版本数见 ver_n）" if aggregate
+                 else ("已含被接替的旧条" if include_history
+                       else f"默认只出最新一版（隐藏 {len(flagged)} 条被接替的旧条）；要看历史勾「包含历史版本」")),
     })
 
 
@@ -372,7 +381,7 @@ def doc_detail(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": "path required"}, status_code=400)
     row = _one(
         f"""
-        select path, kind, title, body, hash,
+        select path, kind, title, body, hash, doc_key, version, prev_id,
                {_TS.format(col='updated_at')} as updated_at
         from mem.doc where path = %s
         """,
@@ -385,6 +394,83 @@ def doc_detail(request: Request) -> JSONResponse:
     body = row.get("body") or ""
     return JSONResponse({"ok": True, "doc": row, "body_len": len(body),
                          "body": body[:20000], "truncated": len(body) > 20000})
+
+
+def doc_versions(request: Request) -> JSONResponse:
+    """版本链（t-20261202-ca3471）：给定 path → 其 doc_key 组内全部版本，旧→新。
+
+    数据源是 mem.doc 三个物化列（doc_key/version/prev_id，迁移 2026-12-02-ca3471），
+    与 doc_current 视图同一口径（归一标题）；只读 SELECT，无写库。
+    """
+    path = (request.query_params.get("path") or "").strip()
+    if not path:
+        return JSONResponse({"ok": False, "error": "path required"}, status_code=400)
+    row = _one("select doc_key, version, prev_id from mem.doc where path = %s", (path,))
+    if not row:
+        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+    key = row.get("doc_key") or ""
+    if not key:
+        # 阶段一兜底：空键（无标题）不成链，只返回自己。
+        rows = _one(
+            f"""select path, kind, title, version, prev_id, length(body) as body_len,
+                       {_TS.format(col='updated_at')} as updated_at, true as is_current_version
+                from mem.doc where path = %s""",
+            (path,),
+        )
+        return JSONResponse({"ok": True, "doc_key": "", "total": 1, "rows": [rows],
+                             "current_path": path, "hint": "该文档无标题（doc_key 为空），未成链"})
+    rows = _rows(
+        f"""
+        select path, kind, title, version, prev_id, length(body) as body_len,
+               {_TS.format(col='updated_at')} as updated_at
+        from mem.doc
+        where doc_key = %s
+        order by version asc
+        """,
+        (key,),
+    )
+    # 血缘标注（supersede/doc_version 事件链，与检索 annotate 同一套）：
+    # 版本号列是按 updated_at 推导的物化快照，血缘事件是显式登记的因果——两层都亮出来。
+    for r in rows:
+        _doc_version.annotate_paths(DEFAULT_USER, [r])
+    current = max(rows, key=lambda r: (r.get("updated_at") or "", r.get("version") or 0))
+    return JSONResponse({"ok": True, "doc_key": key, "total": len(rows),
+                         "rows": rows, "current_path": current.get("path")})
+
+
+def doc_diff(request: Request) -> JSONResponse:
+    """两版正文 diff（t-20261202-ca3471）：?a=<旧path>&b=<新path>，默认 b 的 prev_id。
+
+    纯 Python difflib unified diff，只读两行 body，无写库。返回 diff 文本与增删行数统计。
+    """
+    a = (request.query_params.get("a") or "").strip()
+    b = (request.query_params.get("b") or "").strip()
+    if not b:
+        return JSONResponse({"ok": False, "error": "b (newer path) required"}, status_code=400)
+    if not a:
+        brow = _one("select prev_id from mem.doc where path = %s", (b,))
+        a = (brow or {}).get("prev_id") or ""
+        if not a:
+            return JSONResponse({"ok": False, "error": "b 无 prev_id，需显式传 a"}, status_code=400)
+    rows = _rows("select path, title, body from mem.doc where path = any(%s)", ([a, b],))
+    by_path = {r["path"]: r for r in rows}
+    if a not in by_path or b not in by_path:
+        missing = [p for p in (a, b) if p not in by_path]
+        return JSONResponse({"ok": False, "error": f"not found: {','.join(missing)}"}, status_code=404)
+    a_lines = (by_path[a].get("body") or "").splitlines(keepends=True)
+    b_lines = (by_path[b].get("body") or "").splitlines(keepends=True)
+    import difflib
+    diff_text = "".join(difflib.unified_diff(
+        a_lines, b_lines, fromfile=a, tofile=b, n=3))
+    added = sum(1 for ln in diff_text.splitlines() if ln.startswith("+") and not ln.startswith("+++"))
+    removed = sum(1 for ln in diff_text.splitlines() if ln.startswith("-") and not ln.startswith("---"))
+    return JSONResponse({
+        "ok": True, "a": a, "b": b,
+        "a_title": by_path[a].get("title"), "b_title": by_path[b].get("title"),
+        "added": added, "removed": removed,
+        "identical": a_lines == b_lines,
+        "diff": diff_text[:20000], "truncated": len(diff_text) > 20000,
+    })
 
 
 def quiz(request: Request) -> JSONResponse:
@@ -696,6 +782,8 @@ def register_console(mcp) -> None:
     mcp.custom_route("/console/api/gate", methods=["GET"])(gate_log)
     mcp.custom_route("/console/api/docs", methods=["GET"])(docs)
     mcp.custom_route("/console/api/doc", methods=["GET"])(doc_detail)
+    mcp.custom_route("/console/api/doc/versions", methods=["GET"])(doc_versions)
+    mcp.custom_route("/console/api/doc/diff", methods=["GET"])(doc_diff)
     mcp.custom_route("/console/api/quiz", methods=["GET"])(quiz)
     mcp.custom_route("/console/api/mcp", methods=["GET"])(mcp_service)
     mcp.custom_route("/console/api/compat", methods=["GET"])(compat_tools)
