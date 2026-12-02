@@ -10875,5 +10875,23 @@ update mem.doc d
 -- 口径注释：doc_key=lower(trim(title))（topic_key 口径，与 doc_current 视图同源）；空标题回落 path。
 -- 新文档写回时维护三列属阶段二（编辑/发布写回），阶段一只读展示。
 
+-- t-20261202-0311d5：记忆队列 daemon——断档告警表（幂等可重跑）。
+-- 不改 mem.queue_item 结构；消化事件复用 mem.collab_event(type='note', task_id='queue-daemon')。
+CREATE TABLE IF NOT EXISTS mem.queue_alert (
+    id               bigint generated always as identity primary key,
+    user_id          text    not null default 'owner',
+    kind             text    not null default 'stall',
+    pending_count    int     not null default 0,
+    hours_since_last numeric not null default 0,
+    detail           text    not null default '',
+    raised_at        timestamptz not null default now(),
+    resolved_at      timestamptz,
+    resolved_note    text    not null default '',
+    constraint queue_alert_kind_ck check (kind in ('stall'))
+);
+COMMENT ON TABLE mem.queue_alert IS '队列消化断档告警（t-20261202-0311d5）：同类 open 告警去重，恢复消化自动 resolve';
+CREATE INDEX IF NOT EXISTS queue_alert_open_idx
+    ON mem.queue_alert (user_id, kind) WHERE resolved_at IS NULL;
+
 -- init.sql 结束
 

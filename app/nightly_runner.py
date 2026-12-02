@@ -299,6 +299,26 @@ def morning_summary() -> None:
     log_line("[早报] 收尾摘要已写 data/nightly/morning-" + today + ".md")
 
 
+def run_queue_round(st: dict) -> None:
+    """队列 daemon 单轮：复用 tools/queue_daemon.py（幂等认领 + collab_event 留痕 + 断档告警）。
+
+    独立 subprocess，15 分钟硬超时；结果摘要进 report，state 记 last_queue_run。
+    """
+    st["last_queue_run"] = now_local().isoformat()
+    try:
+        p = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "queue_daemon.py"),
+             "--once", "--limit", "10"],
+            cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=TASK_TIMEOUT)
+        tail = (p.stdout or "").strip()[-300:]
+        log_line("[队列] exit=" + str(p.returncode) + " " + " ".join(tail.split())[:240])
+    except subprocess.TimeoutExpired:
+        log_line("[队列] 超时（>15min），下一跳重试（daemon 幂等，不会重复消费）")
+    except Exception as exc:
+        log_line(f"[队列] 失败：{type(exc).__name__}: {str(exc)[:150]}")
+
+
 def run_daily_archive(st: dict) -> None:
     """每天一次：聊天原文冷热分层（14 天前原子搬进 back schema）。
 
@@ -363,6 +383,13 @@ def tick() -> None:
     todo = pick_todo() if budget_left() else None
     if todo:
         run_todo(todo)
+
+    # ③.5 记忆队列消化（t-20261202-0311d5）：每小时最多一跳，不挤占 Pi 模型槽
+    # （queue_daemon 自带端点探测，端点不可用整轮跳过并留事件）。
+    if budget_left():
+        last_q = str(st.get("last_queue_run") or "")
+        if not last_q or (now_local() - datetime.fromisoformat(last_q)) >= timedelta(minutes=60):
+            run_queue_round(st)
 
     # ④ 每 3 跳拆一条思路
     if st["counter"] % 3 == 1 and budget_left():
