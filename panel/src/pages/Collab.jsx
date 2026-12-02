@@ -56,8 +56,11 @@ export default function Collab() {
   const roster = useLoad(api.collabRoster, []);
   const rules = useLoad(api.collabRules, []);
   const msgs = useLoad(() => api.collabMessages({ limit: 50 }), []);
-  const tasks = useLoad(api.collabTasks, []);
+  const tasks = useLoad(api.collabTasksDetail, []);
   const events = useLoad(() => api.collabEvents({ limit: 80 }), []);
+  // 任务依赖视图（t-69d70a）：全量依赖图，供详情/阻塞标签/筛选共用
+  const depsMap = useLoad(api.collabTaskDepsMap, {});
+  const [onlyBlocked, setOnlyBlocked] = useState(false);
 
   const [newTask, setNewTask] = useState({ title: '', capability: '', want_ai: '', want_model: '' });
 
@@ -71,7 +74,36 @@ export default function Collab() {
   const [probeRes, setProbeRes] = useState(null);
   const [probing, setProbing] = useState(false);
 
-  const refreshAll = () => { ov.reload(); roster.reload(); rules.reload(); msgs.reload(); tasks.reload(); events.reload(); };
+  const refreshAll = () => { ov.reload(); roster.reload(); rules.reload(); msgs.reload(); tasks.reload(); events.reload(); depsMap.reload(); };
+
+  // ── T3：复制交底 + 执行日志 ──
+  const [briefTask, setBriefTask] = useState(null);
+  const [logTask, setLogTask] = useState(null);
+  const runLog = useLoad(() => api.collabRunLog({ task_id: logTask?.id || '' }), [logTask?.id]);
+
+  const copyHandoff = async (t) => {
+    const brief = t.brief || {};
+    const handoff = [
+      `# ${t.title}`,
+      `任务号: ${t.id}`,
+      `状态: ${t.state} / 承接 AI: ${t.ai_id || '未派'}`,
+      '',
+      '## handoff_brief',
+      `- background: ${brief.background || ''}`,
+      `- constraints: ${(brief.constraints || []).join('；') || '无'}`,
+      `- do: ${(brief.do || []).join('；') || '无'}`,
+      `- dont: ${(brief.dont || []).join('；') || '无'}`,
+      `- acceptance: ${(brief.acceptance || []).join('；') || '无'}`,
+      `- handoff_hint: ${brief.handoff_hint || ''}`,
+    ].join('\n');
+    setBriefTask({ ...t, handoff });
+    try {
+      await navigator.clipboard.writeText(handoff);
+      message.success('交底全文已复制到剪贴板');
+    } catch {
+      message.info('浏览器剪贴板不可用，请在弹窗里手动复制');
+    }
+  };
 
   // ── roster 保存 / 启停 / 删除 / 上下移 ──
   const saveRoster = async () => {
@@ -136,6 +168,17 @@ export default function Collab() {
     pending: 'default', dispatched: 'blue', claimed: 'cyan', running: 'processing',
     done: 'green', failed: 'red', reassigned: 'orange', escalated: 'red',
   };
+  // 依赖视图（口径：done 才解除；references 不算依赖）
+  const depState = (d) => d?.blocked || {};
+  const blockedBy = (id) => depState(depsMap.data)[id] || [];
+  const taskTitle = (id) => depsMap.data?.states?.[id]?.title || id;
+  const taskState = (id) => depsMap.data?.states?.[id]?.state || 'unknown';
+  const DepTag = ({ id }) => <Tag color={taskState(id) === 'done' ? 'green' : 'orange'}
+    style={{ fontSize: 11 }}>{id} · {taskState(id) === 'done' ? '已完成' : (taskState(id) === 'running' || taskState(id) === 'claimed' ? '进行中' : '未完成')}</Tag>;
+  const openTask = (id) => {
+    const t = (tasks.data?.tasks || []).find((x) => x.id === id);
+    if (t) copyHandoff(t); else message.info(`任务 ${id} 不在当前列表，可在搜索框定位`);
+  };
   const CAPS_OPTS = ['doc-batch', 'label', 'code', 'browser', 'orchestrate', 'long-task']
     .map((v) => ({ value: v, label: v }));
 
@@ -145,6 +188,13 @@ export default function Collab() {
         <Space size={4} direction="vertical">
           <Text strong style={{ fontSize: 13 }}>{r.title}</Text>
           <Text type="secondary" code style={{ fontSize: 11 }}>{r.id}</Text>
+          {blockedBy(r.id).length > 0 && (
+            <Tooltip title={`依赖口径：前置任务 ${blockedBy(r.id).join('、')} 未 done，不能 claim`}>
+              <Tag color="orange" style={{ fontSize: 11 }}>
+                被 {blockedBy(r.id).join('、')} 阻塞
+              </Tag>
+            </Tooltip>
+          )}
           {r.capability && <Tag style={{ fontSize: 11 }}>{r.capability}</Tag>}
         </Space>) },
     { title: '状态', dataIndex: 'state', width: 96,
@@ -160,22 +210,71 @@ export default function Collab() {
         : <Text type="secondary">自动</Text>) },
     { title: '尝试', key: 'att', width: 76,
       render: (_, r) => <Text style={{ fontSize: 12 }}>{r.attempt}/{r.max_attempt}</Text> },
+    { title: '模型/执行方式', key: 'exec', width: 150,
+      render: (_, r) => r.last_model || r.last_via
+        ? <Space size={4} direction="vertical" style={{ lineHeight: 1.4 }}>
+            {r.last_model && <Text code style={{ fontSize: 11 }}>{r.last_model}</Text>}
+            {r.last_via && <Text type="secondary" style={{ fontSize: 11 }}>{r.last_via}{r.last_tool ? ` · ${r.last_tool}` : ''}</Text>}
+          </Space>
+        : <Text type="secondary">—</Text> },
+    { title: '最近执行', key: 'last', width: 170,
+      render: (_, r) => r.last_ts
+        ? <Space size={4} direction="vertical" style={{ lineHeight: 1.4 }}>
+            <Tag style={{ fontSize: 11 }}>{r.last_event}</Tag>
+            <Text type="secondary" style={{ fontSize: 11 }}>{String(r.last_ts).replace('T', ' ').slice(5, 16)}</Text>
+            {r.last_note && <Text type="secondary" style={{ fontSize: 11 }} title={r.last_note}>{String(r.last_note).slice(0, 14)}…</Text>}
+          </Space>
+        : <Text type="secondary">未执行</Text> },
+    { title: '执行次数', dataIndex: 'run_count', width: 76,
+      render: (v) => <Text style={{ fontSize: 12 }}>{v || 0}</Text> },
     { title: '最近更新', dataIndex: 'updated_at', width: 140,
       render: (v) => <Text type="secondary" style={{ fontSize: 12 }}>{String(v).replace('T', ' ').slice(0, 19)}</Text> },
-    { title: '操作', key: 'act', width: 190,
+    { title: '操作', key: 'act', width: 300,
       render: (_, r) => {
         const canDispatch = ['pending', 'dispatched', 'failed', 'reassigned'].includes(r.state);
         const canRun = ['claimed', 'running'].includes(r.state);
         return (
-          <Space size={4}>
+          <Space size={4} wrap>
+            <Button size="small" onClick={() => copyHandoff(r)}>复制交底</Button>
+            <Button size="small" onClick={() => setLogTask(r)}>日志</Button>
             {canDispatch && <Button size="small" type="primary" onClick={() => dispatchTask(r.id)}>派单</Button>}
-            {canRun && <Button size="small" onClick={() => finishTask(r.id)}>完成</Button>}
+            {canRun && <Button size="small" type="primary" onClick={() => finishTask(r.id)}>完成</Button>}
             {canRun && <Popconfirm title="改派给下一个可用 AI？" okText="改派"
               onConfirm={() => handoffTask(r.id)}>
               <Button size="small">改派</Button>
             </Popconfirm>}
           </Space>);
       } },
+  ];
+
+  const runLogCols = [
+    { title: '#', dataIndex: 'seq', width: 44, render: (v) => <Text type="secondary">{v}</Text> },
+    { title: '时间', dataIndex: 'started_at', width: 145,
+      render: (v) => <Text type="secondary" style={{ fontSize: 11 }}>{String(v).replace('T', ' ').slice(0, 19)}</Text> },
+    { title: '事件', dataIndex: 'event', width: 84,
+      render: (v) => <Tag color={v === 'finish' ? 'green' : v === 'fail' || v === 'timeout' ? 'red' : v === 'claim' ? 'blue' : 'default'}>{v}</Tag> },
+    { title: 'AI', dataIndex: 'ai_id', width: 100, render: (v) => <Text code style={{ fontSize: 11 }}>{v || '—'}</Text> },
+    { title: '模型', dataIndex: 'model', width: 120, render: (v) => v ? <Text code style={{ fontSize: 11 }}>{v}</Text> : <Text type="secondary">—</Text> },
+    { title: '方式', key: 'via', width: 80,
+      render: (_, r) => <Space size={2}>{r.via && <Tag style={{ fontSize: 10 }}>{r.via}</Tag>}{r.tool && <Text type="secondary" style={{ fontSize: 10 }}>{r.tool}</Text>}</Space> },
+    { title: '状态迁移', key: 'st', width: 130,
+      render: (_, r) => <Text style={{ fontSize: 11 }}>{r.state_before || '—'} → {r.state_after || '—'}</Text> },
+    { title: '完成项', dataIndex: 'done_items', width: 180,
+      render: (v) => (v && v.length)
+        ? <Space size={2} wrap>{(Array.isArray(v) ? v : []).slice(0, 3).map((d) => <Tag key={d} style={{ fontSize: 10 }}>{d}</Tag>)}</Space>
+        : <Text type="secondary">—</Text> },
+    { title: '未完成', dataIndex: 'undone_items', width: 120,
+      render: (v) => (v && v.length)
+        ? <Space size={2} wrap>{(Array.isArray(v) ? v : []).slice(0, 2).map((d) => <Tag key={d} color="orange" style={{ fontSize: 10 }}>{d}</Tag>)}</Space>
+        : <Text type="secondary">—</Text> },
+    { title: '验收结果', dataIndex: 'acceptance_result', width: 200,
+      render: (v) => v && Object.keys(v).length
+        ? <Tooltip title={<pre style={{ margin: 0, fontSize: 11 }}>{JSON.stringify(v, null, 1)}</pre>}>
+            <Text code style={{ fontSize: 11 }}>{JSON.stringify(v).slice(0, 40)}</Text>
+          </Tooltip>
+        : <Text type="secondary">—</Text> },
+    { title: '证据/备注', key: 'note', width: 200,
+      render: (_, r) => <Text type="secondary" style={{ fontSize: 11 }} title={r.anchor || r.note}>{String(r.anchor || r.note || '').slice(0, 24) || '—'}</Text> },
   ];
 
   const eventCols = [
@@ -391,6 +490,10 @@ export default function Collab() {
 
       <Card size="small" title="协作任务（自动主控：按顺序+能力+健康派单，超时自动改派，两次即止）"
         extra={<Space>
+          <Tooltip title="只显示前置任务未 done 的卡（depends-on/blocks）">
+            <Switch checked={onlyBlocked} onChange={setOnlyBlocked} size="small" />
+          </Tooltip>
+          <Text type="secondary" style={{ fontSize: 12 }}>仅看被阻塞</Text>
           <Input style={{ width: 240 }} placeholder="新任务标题"
             value={newTask.title} onChange={(e) => setNewTask({ ...newTask, title: e.target.value })} />
           <Select style={{ width: 150 }} placeholder="能力" allowClear options={CAPS_OPTS}
@@ -407,7 +510,8 @@ export default function Collab() {
           <Button type="primary" loading={saving} onClick={createAndDispatch}>新建并派单</Button>
         </Space>}>
         <Table size="small" rowKey="id" loading={tasks.loading}
-          columns={taskCols} dataSource={tasks.data?.tasks || []}
+          columns={taskCols}
+          dataSource={(tasks.data?.tasks || []).filter((t) => !onlyBlocked || blockedBy(t.id).length > 0)}
           pagination={false} scroll={{ x: 900 }} />
       </Card>
 
@@ -426,6 +530,75 @@ export default function Collab() {
           columns={msgCols} dataSource={msgs.data?.messages || []}
           pagination={false} scroll={{ x: 800 }} />
       </Card>
+
+      {/* ── T3：复制交底弹窗 ── */}
+      <Modal open={!!briefTask} onCancel={() => setBriefTask(null)}
+        title={`复制交底：${briefTask?.title || ''}`} width={720} okText="复制并关闭"
+        cancelText="关闭"
+        onOk={async () => {
+          try {
+            await navigator.clipboard.writeText(briefTask.handoff || '');
+            message.success('已复制，可直接粘贴给新会话 AI');
+          } catch { message.error('剪贴板写入失败，请手动选择复制'); }
+          setBriefTask(null);
+        }}>
+        <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
+          以下为 handoff_brief 全文：粘贴给任意 AI 即可开工（含背景/约束/做/不做/验收）。
+        </Paragraph>
+        <Card size="small" title="任务依赖（前置全 done 才解除；references 不算依赖）"
+          style={{ marginBottom: 10 }} bodyStyle={{ padding: 10 }}>
+          {(() => {
+            const id = briefTask?.id || '';
+            const ups = depsMap.data?.upstream?.[id] || [];
+            const downs = depsMap.data?.downstream?.[id] || [];
+            const blockers = blockedBy(id);
+            if (!ups.length && !downs.length) {
+              return <Text type="secondary" style={{ fontSize: 12 }}>无依赖边（可并行派工）</Text>;
+            }
+            return (
+              <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                {blockers.length > 0 && (
+                  <Alert type="warning" showIcon style={{ padding: '4px 8px' }}
+                    message={`被 ${blockers.join('、')} 阻塞`}
+                    description="前置任务未 done，claim 应被拦截（口径见 t-7169f3；执行层校验见 t-b2f346）" />
+                )}
+                <div>
+                  <Text style={{ fontSize: 12 }}>前置任务（depends-on）：</Text>
+                  {ups.length ? <Space size={4} wrap style={{ marginLeft: 6 }}>
+                    {ups.map((u) => <DepTag key={u} id={u} />)}
+                  </Space> : <Text type="secondary" style={{ fontSize: 12 }}> 无</Text>}
+                </div>
+                <div>
+                  <Text style={{ fontSize: 12 }}>后续任务（谁被我挡住）：</Text>
+                  {downs.length ? <Space size={4} wrap style={{ marginLeft: 6 }}>
+                    {downs.map((d) => (
+                      <Button key={d} size="small" type="link" style={{ padding: 0, height: 20 }}
+                        onClick={() => openTask(d)}>
+                        {d} · {taskTitle(d)} →
+                      </Button>
+                    ))}
+                  </Space> : <Text type="secondary" style={{ fontSize: 12 }}> 无</Text>}
+                </div>
+              </Space>
+            );
+          })()}
+        </Card>
+        <TextArea rows={12} readOnly style={{ fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 12 }}
+          value={briefTask?.handoff || ''} />
+      </Modal>
+
+      {/* ── T3：执行日志弹窗 ── */}
+      <Modal open={!!logTask} onCancel={() => setLogTask(null)}
+        title={`执行日志：${logTask?.title || ''}（${logTask?.id || ''}）`} width={1200}
+        footer={<Button onClick={() => setLogTask(null)}>关闭</Button>}>
+        <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
+          时间线：每次 claim/heartbeat/progress/finish/改派/超时都留痕（AI/模型/工具/完成项/验收结果）。
+        </Paragraph>
+        {runLog.error && <Alert type="error" showIcon message={`日志读取失败：${String(runLog.error.message || runLog.error)}`} />}
+        <Table size="small" rowKey="id" loading={runLog.loading}
+          columns={runLogCols} dataSource={runLog.data?.logs || []}
+          pagination={false} scroll={{ x: 1300 }} />
+      </Modal>
 
       {/* ── AI 编辑弹窗 ── */}
       <Modal open={!!rosterEd} onCancel={() => setRosterEd(null)} onOk={saveRoster}

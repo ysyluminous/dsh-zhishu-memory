@@ -147,6 +147,7 @@ _SELECT_COLS = """
   gate, ask_key,
   coalesce(accept_criteria, '[]'::jsonb) as accept_criteria,
   accept_result::text as accept_result,
+  quadrant, roi_score, importance, urgency,
   to_char(done_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as done_at,
   to_char(created_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as created_at,
   to_char(updated_at at time zone 'Asia/Shanghai','MM-DD HH24:MI:SS') as updated_at,
@@ -294,6 +295,8 @@ def list_cards(
     limit: int = 200,
     offset: int = 0,
     recent_done_days: int = 0,
+    quadrant: str = "",
+    sort: str = "order",
 ) -> dict[str, Any]:
     where = ["user_id = %s"]
     params: list[Any] = [user]
@@ -306,6 +309,9 @@ def list_cards(
     if kind:
         where.append("kind = %s")
         params.append(kind)
+    if quadrant and quadrant in ("Q1", "Q2", "Q3", "Q4"):
+        where.append("quadrant = %s")
+        params.append(quadrant)
     like = f"%{q.strip()}%"
     if q.strip():
         where.append("(title like %s or detail like %s or wo like %s or blocked_reason like %s)")
@@ -317,12 +323,14 @@ def list_cards(
     clause = " and ".join(where)
 
     total = _one(f"select count(*) as n from mem.task_board where {clause}", tuple(params)) or {}
+    order = ("roi_score desc, order_idx asc" if sort == "roi"
+             else "order_idx asc, id asc")
     rows = _rows(
         f"""
         select {_SELECT_COLS}
         from mem.task_board
         where {clause}
-        order by (col = 'plan') desc, order_idx asc, id asc
+        order by {order}
         limit %s offset %s
         """,
         (*params, max(1, min(limit, 500)), max(0, offset)),
@@ -530,6 +538,8 @@ def tasks_list(request: Request) -> JSONResponse:
         limit=limit,
         offset=offset,
         recent_done_days=recent_done_days,
+        quadrant=(p.get("quadrant") or "").strip(),
+        sort=(p.get("sort") or "order").strip(),
     )
     return JSONResponse({
         "ok": True,

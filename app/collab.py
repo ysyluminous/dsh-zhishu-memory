@@ -362,6 +362,45 @@ def _event(type_: str, from_ai: str = "", to_ai: str = "", task_id: str = "",
     )
 
 
+def _roster_meta(ai_id: str, user_id: str | None = None) -> dict[str, str]:
+    """从 ai_roster 取模型/供应商/工具来源（日志 payload 规范写入点）。"""
+    uid = user_id or DEFAULT_USER
+    row = _one("select model, vendor, tool_type from mem.ai_roster "
+               "where user_id=%s and id=%s", (uid, (ai_id or "").strip()))
+    if not row:
+        return {"model": "", "vendor": "", "tool": ""}
+    return {"model": str(row.get("model") or ""), "vendor": str(row.get("vendor") or ""),
+            "tool": str(row.get("tool_type") or "")}
+
+
+def _run_log(task_id: str, event: str, ai_id: str = "", state_before: str = "",
+             state_after: str = "", model: str = "", vendor: str = "", tool: str = "",
+             via: str = "", note: str = "", anchor: str = "",
+             done_items: Any = None, undone_items: Any = None,
+             acceptance: Any = None, user_id: str | None = None,
+             run_id: str = "", ended: bool = False) -> int:
+    """任务执行日志写入（t-20261202-6a183f）：每次状态迁移落一行。"""
+    _exec(
+        """insert into mem.task_run_log
+             (user_id, task_id, run_id, seq, ai_id, model, vendor, tool, via, event,
+              state_before, state_after, done_items, undone_items,
+              acceptance_result, anchor, note, started_at, ended_at)
+           values (%s,%s,%s,
+             (select coalesce(max(seq),0)+1 from mem.task_run_log
+               where user_id=%s and task_id=%s),
+             %s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s::jsonb,%s,%s,
+             now(), case when %s then now() else null end)""",
+        (user_id or DEFAULT_USER, task_id, run_id,
+         user_id or DEFAULT_USER, task_id,
+         (ai_id or "")[:100], (model or "")[:100], (vendor or "")[:100],
+         (tool or "")[:100], (via or "")[:20], event,
+         (state_before or "")[:30], (state_after or "")[:30],
+         _jsonb(done_items), _jsonb(undone_items), _jsonb(acceptance),
+         (anchor or "")[:300], (note or "")[:500], bool(ended)),
+    )
+    return 1
+
+
 def _pick_ai(capability: str = "", exclude: set[str] | None = None,
              user_id: str | None = None) -> dict[str, Any] | None:
     """自动主控选人：启用且非 down，能力匹配优先，再按 preferred_order 升序。"""
@@ -390,40 +429,102 @@ def _parse_dt(s: Any) -> datetime | None:
         return None
 
 
+def _roi_calc(importance: int, urgency: int) -> tuple[float, str]:
+    """四象限/ROI 算分（口径 cloud/owner/roi-model-20261202.md）：
+    roi_score = round(importance*2 + urgency*1.5, 1)；
+    Q1 imp>=4&urg>=4 / Q2 imp>=4&urg<4 / Q3 imp<4&urg>=4 / Q4 其余。"""
+    imp = max(1, min(5, int(importance or 3)))
+    urg = max(1, min(5, int(urgency or 3)))
+    roi = round(imp * 2.0 + urg * 1.5, 1)
+    if imp >= 4 and urg >= 4:
+        q = "Q1"
+    elif imp >= 4:
+        q = "Q2"
+    elif urg >= 4:
+        q = "Q3"
+    else:
+        q = "Q4"
+    return roi, q
+
+
+def _heuristic_roi(title: str, kind: str, deadline: Any) -> tuple[int, int]:
+    """缺省启发式初值（t-20261202-a23843）：标题含 地基/阻塞/返修/P0 → imp5/urg4；
+    48h 内截止 → urg+1；其余 imp3/urg3。调用方收到 heuristics=true 自行复核。"""
+    t = (title or "").lower()
+    imp, urg = 3, 3
+    if any(k in t for k in ("地基", "阻塞", "返修", "p0", "闭环")):
+        imp, urg = 5, 4
+    if _parse_dt(deadline):
+        import datetime as _dt
+
+        try:
+            dl = _parse_dt(deadline)
+            hours = (dl - _dt.datetime.now(_dt.timezone.utc)).total_seconds() / 3600
+            if 0 < hours <= 72:
+                urg = min(5, urg + 1)
+        except Exception:  # noqa: BLE001
+            pass
+    return imp, urg
+
+
 def task_create(title: str, kind: str = "task", capability: str = "",
 requirement: str = "", parent_card: str = "", brief: Any = None,
 deadline: Any = None, want_ai: str = "", want_model: str = "",
+importance: int = 0, urgency: int = 0,
 user_id: str | None = None) -> dict[str, Any]:
     """brief=交底包 {background,constraints[],do[],dont[],acceptance[],acceptance_check,handoff_hint,review_by}；
-    deadline=ISO 时间串。让承接 AI 0 上下文也能开工、知道怎么验收、超时找谁。"""
+    deadline=ISO 时间串。让承接 AI 0 上下文也能开工、知道怎么验收、超时找谁。
+    importance/urgency 缺省时按标题/截止启发式取初值（返回 heuristics=true 提示复核）。"""
     uid = user_id or DEFAULT_USER
     t = (title or "").strip()
     if not t:
         raise ValueError("title 不能为空")
     tid = "t-" + datetime.now().strftime("%Y%m%d") + "-" + secrets.token_hex(3)
+    if importance and urgency:
+        imp, urg, heuristics = int(importance), int(urgency), False
+    else:
+        imp, urg = _heuristic_roi(t, kind, deadline)
+        heuristics = True
+    roi, quad = _roi_calc(imp, urg)
     _exec(
         """insert into mem.collab_task
              (id, user_id, title, kind, capability, requirement, parent_card, state, brief, deadline,
-              want_ai, want_model)
-           values (%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s,%s,%s)""",
+              want_ai, want_model, importance, urgency, roi_score, quadrant)
+           values (%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s,%s,%s,%s,%s,%s,%s)""",
         (tid, uid, t[:200], kind or "task", capability or "", requirement or "", parent_card or "",
          json.dumps(brief if isinstance(brief, dict) else {}, ensure_ascii=False), _parse_dt(deadline),
-         str(want_ai or "")[:60], str(want_model or "")[:200]))
-    _event("note", to_ai="", task_id=tid, payload={"title": t, "kind": kind or "task"}, user_id=uid)
-    log.info("collab task created %s kind=%s brief=%s deadline=%s", tid, kind, bool(brief), deadline)
-    return {"ok": True, "id": tid}
+         str(want_ai or "")[:60], str(want_model or "")[:200], imp, urg, roi, quad))
+    _event("note", to_ai="", task_id=tid, payload={"title": t, "kind": kind or "task",
+                                                   "roi": roi, "quadrant": quad}, user_id=uid)
+    log.info("collab task created %s kind=%s roi=%.1f quadrant=%s heuristics=%s",
+             tid, kind, roi, quad, heuristics)
+    return {"ok": True, "id": tid, "roi_score": roi, "quadrant": quad,
+            "importance": imp, "urgency": urg, "heuristics": heuristics}
 
 
-def task_list(state: str = "", limit: int = 100,
+def task_list(state: str = "", limit: int = 100, sort: str = "roi",
+              quadrant: str = "", parent_card: str = "",
               user_id: str | None = None) -> dict[str, Any]:
+    """任务列表：state 过滤；sort=roi（默认，roi_score desc, created_at asc）或 deadline；
+    quadrant=Q1..Q4 过滤；parent_card=父任务 id（传父=只拉该父的子级，树视图懒加载用；
+    不传=根级全量）。"""
     uid = user_id or DEFAULT_USER
     lim = max(1, min(int(limit), 500))
+    where = ["user_id=%s"]
+    params: list[Any] = [uid]
     if state:
-        rows = _rows("select * from mem.collab_task where user_id=%s and state=%s "
-                     "order by updated_at desc limit %s", (uid, state, lim))
-    else:
-        rows = _rows("select * from mem.collab_task where user_id=%s "
-                     "order by updated_at desc limit %s", (uid, lim))
+        where.append("state=%s")
+        params.append(state)
+    if quadrant and quadrant in ("Q1", "Q2", "Q3", "Q4"):
+        where.append("quadrant=%s")
+        params.append(quadrant)
+    if parent_card:
+        where.append("parent_card=%s")
+        params.append(parent_card)
+    wsql = " and ".join(where)
+    order = ("roi_score desc, created_at asc" if sort == "roi" else "deadline asc nulls last, created_at asc")
+    rows = _rows(f"select * from mem.collab_task where {wsql} order by {order} limit %s",
+                 (*params, lim))
     return {"ok": True, "tasks": rows}
 
 
@@ -441,12 +542,29 @@ def events_list(limit: int = 80, task_id: str = "",
 
 
 def dispatch(task_id: str, capability: str | None = None, ai_id: str | None = None,
-             user_id: str | None = None) -> dict[str, Any]:
-    """派单：显式 ai_id > 任务 want_ai（指定通道） > 按能力/顺序自动选。"""
+             user_id: str | None = None, force: bool = False) -> dict[str, Any]:
+    """派单：显式 ai_id > 任务 want_ai（指定通道） > 按能力/顺序自动选。
+
+    依赖前置校验（t-20261202-b2f346）：任一 depends-on 前置非 done → 拒绝派单并提示前置 id；
+    force=true 应急旁路（留痕 run_log）。主流程语义不变，只加一道阻塞闸。
+    """
     uid = user_id or DEFAULT_USER
     t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
     if not t:
         raise ValueError(f"任务 {task_id} 不存在")
+    pending = _pending_deps(task_id, uid)
+    if pending and not force:
+        msg = "前置未完成：" + ",".join(pending)
+        _run_log(task_id, "blocked", ai_id=str(t.get("ai_id") or ""),
+                 state_before=str(t.get("state") or ""), state_after=str(t.get("state") or ""),
+                 note="派单被拒：" + msg, user_id=uid)
+        _event("blocked", from_ai="dispatcher", task_id=task_id,
+               payload={"pending": pending}, user_id=uid)
+        return {"ok": False, "error": msg, "blocked_by": pending}
+    if pending and force:
+        _run_log(task_id, "dispatch_forced", ai_id=str(t.get("ai_id") or ""),
+                 state_before=str(t.get("state") or ""),
+                 note="force 旁路派单：前置未完成 " + ",".join(pending), user_id=uid)
     cap = t["capability"] if capability is None else capability
     chosen = str((ai_id or "")).strip() or str(t.get("want_ai") or "").strip()
     if chosen:
@@ -477,7 +595,54 @@ def dispatch(task_id: str, capability: str | None = None, ai_id: str | None = No
     return {"ok": True, "id": task_id, "ai_id": ai["id"], "name": ai["name"], "attempt": nxt}
 
 
-def claim(task_id: str, ai_id: str, user_id: str | None = None) -> dict[str, Any]:
+def depends_on(task_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """任务依赖（口径 t-20261202-7169f3，执行 t-20261202-b2f346）。
+
+    mem.edge relation='depends-on'：A depends-on B = B done 后才能 claim A；
+    blocks 为反向展示（哪些卡依赖我）。并行=无边；done 才算解除，blocked/escalated 不算。
+    """
+    uid = user_id or DEFAULT_USER
+    deps = _rows(
+        """select e.dst as dep_id, t.state, t.title
+             from mem.edge e
+             left join mem.collab_task t on t.user_id=e.user_id and t.id=e.dst
+            where e.user_id=%s and e.src=%s and e.relation='depends-on'
+            order by e.dst""",
+        (uid, task_id))
+    blocks = _rows(
+        """select e.src as task_id, t.state, t.title
+             from mem.edge e
+             left join mem.collab_task t on t.user_id=e.user_id and t.id=e.src
+            where e.user_id=%s and e.dst=%s and e.relation='depends-on'
+            order by e.src""",
+        (uid, task_id))
+    pending = [str(r["dep_id"]) for r in deps if str(r.get("state") or "") != "done"]
+    return {"task_id": task_id, "depends_on": deps, "blocks": blocks,
+            "pending": pending, "blocked": bool(pending)}
+
+
+def _pending_deps(task_id: str, uid: str) -> list[str]:
+    """被依赖阻塞的前置 id 列表（一次 join 查询，t-20261202-b2f346）。"""
+    rows = _rows(
+        """select e.dst as dep_id from mem.edge e
+             left join mem.collab_task t on t.user_id=e.user_id and t.id=e.dst
+            where e.user_id=%s and e.src=%s and e.relation='depends-on'
+              and (t.state is null or t.state <> 'done')""",
+        (uid, task_id))
+    return [str(r["dep_id"]) for r in rows]
+
+
+def claim(task_id: str, ai_id: str, user_id: str | None = None,
+          via: str = "", model: str = "", vendor: str = "", tool: str = "",
+          force: bool = False) -> dict[str, Any]:
+    """认领任务（原子防重，t-20261202-6a183f；依赖前置校验，t-20261202-b2f346）。
+
+    数据库层条件更新：仅当任务处于 pending/dispatched（或尚无归属）时才能认领；
+    rowcount=0 即冲突（已被别的 AI 认领/进行中/已完成），返回明确错误，不覆盖。
+    认领成功写 run_log claim 行（model/vendor/tool 取自 ai_roster，via 为接入方式）。
+    依赖：任一 depends-on 前置非 done → 拒绝并提示前置 id（run_log 记 blocked 行）；
+    force=true 应急旁路，记 claim_forced 行（留痕）。
+    """
     uid = user_id or DEFAULT_USER
     t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
     if not t:
@@ -485,21 +650,66 @@ def claim(task_id: str, ai_id: str, user_id: str | None = None) -> dict[str, Any
     aid = (ai_id or "").strip()
     if not aid:
         raise ValueError("ai_id 不能为空")
-    _exec("""update mem.collab_task set state='claimed', ai_id=%s, claimed_at=now(),
-            heartbeat_at=now(), updated_at=now() where user_id=%s and id=%s""", (aid, uid, task_id))
+    cur_state = str(t.get("state") or "")
+    pending = _pending_deps(task_id, uid)
+    if pending:
+        if not force:
+            msg = "前置未完成：" + ",".join(pending)
+            _run_log(task_id, "blocked", ai_id=aid, state_before=cur_state,
+                     state_after=cur_state, note=msg, via=via, user_id=uid)
+            _event("blocked", from_ai=aid, task_id=task_id,
+                   payload={"pending": pending}, user_id=uid)
+            raise ValueError(msg)
+        _run_log(task_id, "claim_forced", ai_id=aid, state_before=cur_state,
+                 note="force 旁路：前置未完成 " + ",".join(pending), via=via, user_id=uid)
+    n = _exec(
+        """update mem.collab_task set state='claimed', ai_id=%s, claimed_at=now(),
+            heartbeat_at=now(), updated_at=now()
+          where user_id=%s and id=%s
+            and state in ('pending','dispatched')
+            and (ai_id='' or ai_id=%s)""",
+        (aid, uid, task_id, aid),
+    )
+    if n != 1:
+        raise ValueError(
+            f"认领冲突：任务 {task_id} 当前状态={cur_state or '未知'}，"
+            f"已被 {t.get('ai_id') or '无'} 认领/进行中，不能重复认领")
+    meta = _roster_meta(aid, uid)
+    run_id = f"run-{secrets.token_hex(6)}"
+    _run_log(task_id, "claim", ai_id=aid, state_before=cur_state, state_after="claimed",
+             model=model or meta["model"], vendor=vendor or meta["vendor"],
+             tool=tool or meta["tool"], via=via, run_id=run_id, ended=False, user_id=uid)
     _event("claim", from_ai=aid, task_id=task_id, user_id=uid)
-    return {"ok": True, "id": task_id, "ai_id": aid}
+    return {"ok": True, "id": task_id, "ai_id": aid, "run_id": run_id,
+            "model": meta["model"], "vendor": meta["vendor"], "tool": meta["tool"]}
 
 
 def heartbeat(task_id: str, ai_id: str = "", note: str = "",
-              user_id: str | None = None) -> dict[str, Any]:
+              user_id: str | None = None, via: str = "") -> dict[str, Any]:
+    """心跳：仅当任务处于 claimed/running 且归属匹配（或未指定 ai_id）时刷新。"""
     uid = user_id or DEFAULT_USER
     t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
     if not t:
         raise ValueError(f"任务 {task_id} 不存在")
-    _exec("""update mem.collab_task set state='running', heartbeat_at=now(), updated_at=now()
-            where user_id=%s and id=%s""", (uid, task_id))
-    _event("heartbeat", from_ai=ai_id or t["ai_id"], task_id=task_id,
+    aid = (ai_id or "").strip()
+    cur_state = str(t.get("state") or "")
+    owner = str(t.get("ai_id") or "")
+    if aid and owner and aid != owner:
+        raise ValueError(
+            f"归属校验失败：任务 {task_id} 由 {owner} 执行，{aid} 不能发心跳")
+    if cur_state not in ("claimed", "running"):
+        raise ValueError(f"任务 {task_id} 当前状态={cur_state or '未知'}，不能发心跳")
+    n = _exec(
+        """update mem.collab_task set state='running', heartbeat_at=now(), updated_at=now()
+          where user_id=%s and id=%s and state in ('claimed','running')
+            and (ai_id='' or ai_id=%s)""",
+        (uid, task_id, aid),
+    )
+    if n != 1:
+        raise ValueError(f"心跳冲突：任务 {task_id} 状态已变化，请重新 claim")
+    _run_log(task_id, "heartbeat", ai_id=aid or owner, state_before=cur_state,
+             state_after="running", note=note, via=via, user_id=uid)
+    _event("heartbeat", from_ai=aid or t["ai_id"], task_id=task_id,
            payload={"note": note[:200]}, user_id=uid)
     return {"ok": True, "id": task_id}
 
@@ -507,6 +717,13 @@ def heartbeat(task_id: str, ai_id: str = "", note: str = "",
 def _fail_task(t: dict[str, Any], code: str, msg: str,
                user_id: str | None = None) -> dict[str, Any]:
     uid = user_id or DEFAULT_USER
+    # 依赖未解除的卡不改派（t-20261202-b2f346）：改派了也跑不动，跳过并留痕。
+    pending = _pending_deps(t["id"], uid)
+    if pending:
+        _run_log(t["id"], "blocked", ai_id=str(t.get("ai_id") or ""),
+                 state_before=str(t.get("state") or ""), state_after=str(t.get("state") or ""),
+                 note="自动改派跳过：前置未完成 " + ",".join(pending), user_id=uid)
+        return {"ok": False, "skipped": True, "reason": "deps_pending", "pending": pending}
     nxt = int(t["attempt"]) + 1
     cap = t.get("capability") or ""
     old_ai = t.get("ai_id") or ""
@@ -516,11 +733,15 @@ def _fail_task(t: dict[str, Any], code: str, msg: str,
             _exec("""update mem.collab_task set state='dispatched', ai_id=%s, attempt=%s,
                     fail_code=%s, fail_msg=%s, heartbeat_at=null, updated_at=now()
                     where user_id=%s and id=%s""", (ai["id"], nxt, code, (msg or "")[:300], uid, t["id"]))
+            _run_log(t["id"], "reassign", ai_id=old_ai, state_before=str(t.get("state") or ""),
+                     state_after="dispatched", note=msg, user_id=uid)
             _event("reassign", from_ai=old_ai, to_ai=ai["id"], task_id=t["id"],
                    payload={"reason": code, "msg": (msg or "")[:300], "attempt": nxt}, user_id=uid)
             return {"ok": True, "state": "dispatched", "ai_id": ai["id"], "attempt": nxt}
         _exec("update mem.collab_task set state='escalated', updated_at=now() "
               "where user_id=%s and id=%s", (uid, t["id"]))
+        _run_log(t["id"], "escalate", ai_id=old_ai, state_before=str(t.get("state") or ""),
+                 state_after="escalated", note=msg, user_id=uid)
         _event("escalate", from_ai=old_ai, task_id=t["id"],
                payload={"reason": "无可用 AI 接手"}, user_id=uid)
         message_create(f"协作任务需人工接手：{t['title']}", f"{code}: {msg}",
@@ -528,6 +749,8 @@ def _fail_task(t: dict[str, Any], code: str, msg: str,
         return {"ok": False, "state": "escalated"}
     _exec("update mem.collab_task set state='escalated', fail_code=%s, fail_msg=%s, "
           "updated_at=now() where user_id=%s and id=%s", (code, (msg or "")[:300], uid, t["id"]))
+    _run_log(t["id"], "escalate", ai_id=old_ai, state_before=str(t.get("state") or ""),
+             state_after="escalated", note=msg, user_id=uid)
     _event("escalate", from_ai=old_ai, task_id=t["id"],
            payload={"reason": code, "msg": (msg or "")[:300], "attempt": nxt}, user_id=uid)
     message_create(f"协作任务多次失败，转人工：{t['title']}",
@@ -537,19 +760,70 @@ def _fail_task(t: dict[str, Any], code: str, msg: str,
 
 
 def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
-           ai_id: str = "", user_id: str | None = None) -> dict[str, Any]:
+           ai_id: str = "", user_id: str | None = None, via: str = "",
+           done_items: Any = None, undone_items: Any = None,
+           acceptance_result: Any = None, run_id: str = "") -> dict[str, Any]:
+    """收口任务：ok=True 原子置 done 并写 run_log finish 行（携带验收结构）。
+
+    归属校验：任务须处于 claimed/running；若指定 ai_id 必须与任务归属一致。
+    ok=False 走 _fail_task（handoff 失败路径，写 fail/reassign 日志）。
+    """
     uid = user_id or DEFAULT_USER
     t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
     if not t:
         raise ValueError(f"任务 {task_id} 不存在")
+    aid = (ai_id or "").strip()
+    owner = str(t.get("ai_id") or "")
+    cur_state = str(t.get("state") or "")
+    if aid and owner and aid != owner:
+        raise ValueError(f"归属校验失败：任务 {task_id} 由 {owner} 执行，{aid} 不能收口")
+    if ok and cur_state not in ("claimed", "running"):
+        raise ValueError(f"任务 {task_id} 当前状态={cur_state or '未知'}，不能置 done")
     if ok:
-        _exec("""update mem.collab_task set state='done', finished_at=now(), anchor=%s,
-                fail_code='', fail_msg='', updated_at=now() where user_id=%s and id=%s""",
-              ((anchor or "")[:300], uid, task_id))
-        _event("note", from_ai=ai_id or t["ai_id"], task_id=task_id,
+        n = _exec(
+            """update mem.collab_task set state='done', finished_at=now(), anchor=%s,
+                fail_code='', fail_msg='', updated_at=now()
+              where user_id=%s and id=%s and state in ('claimed','running')
+                and (ai_id='' or ai_id=%s)""",
+            ((anchor or "")[:300], uid, task_id, aid),
+        )
+        if n != 1:
+            raise ValueError(f"收口冲突：任务 {task_id} 状态已变化，不能置 done")
+        acc = acceptance_result if acceptance_result is not None else \
+            {"passed": True, "evidence": (anchor or "")[:300]}
+        _run_log(task_id, "finish", ai_id=aid or owner, state_before=cur_state,
+                 state_after="done", anchor=anchor, note=msg,
+                 done_items=done_items, undone_items=undone_items,
+                 acceptance=acc, run_id=run_id, ended=True, user_id=uid)
+        _event("note", from_ai=aid or t["ai_id"], task_id=task_id,
                payload={"done": True, "anchor": (anchor or "")[:300]}, user_id=uid)
         return {"ok": True, "state": "done"}
     return _fail_task(t, "handoff", msg or "执行方报错", uid)
+
+
+def progress(task_id: str, ai_id: str = "", done_items: Any = None,
+             undone_items: Any = None, note: str = "",
+             user_id: str | None = None, via: str = "") -> dict[str, Any]:
+    """过程进度上报（t-20261202-452fa5）：追加 run_log progress 行。
+
+    归属校验同 heartbeat：指定 ai_id 必须与任务归属一致。
+    done_items/undone_items 为完成项/未完成项（JSON 数组），随进度滚动更新。
+    """
+    uid = user_id or DEFAULT_USER
+    t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
+    if not t:
+        raise ValueError(f"任务 {task_id} 不存在")
+    aid = (ai_id or "").strip()
+    owner = str(t.get("ai_id") or "")
+    if aid and owner and aid != owner:
+        raise ValueError(f"归属校验失败：任务 {task_id} 由 {owner} 执行，{aid} 不能报进度")
+    cur_state = str(t.get("state") or "")
+    if cur_state not in ("claimed", "running"):
+        raise ValueError(f"任务 {task_id} 当前状态={cur_state or '未知'}，不能报进度")
+    _run_log(task_id, "progress", ai_id=aid or owner, state_before=cur_state,
+             state_after=cur_state, done_items=done_items, undone_items=undone_items,
+             note=note, via=via, user_id=uid)
+    return {"ok": True, "id": task_id}
 
 
 def handoff(task_id: str, reason: str, from_ai: str = "",
@@ -558,6 +832,9 @@ def handoff(task_id: str, reason: str, from_ai: str = "",
     t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
     if not t:
         raise ValueError(f"任务 {task_id} 不存在")
+    _run_log(task_id, "handoff", ai_id=from_ai or t.get("ai_id") or "",
+             state_before=str(t.get("state") or ""), state_after="failed",
+             note=reason, user_id=uid)
     _event("handoff", from_ai=from_ai or t["ai_id"], task_id=task_id,
            payload={"reason": (reason or "")[:300]}, user_id=uid)
     return _fail_task(t, "handoff", reason, uid)
@@ -574,6 +851,14 @@ def timeout_sweep(user_id: str | None = None) -> dict[str, Any]:
         (uid, cutoff, cutoff))
     n = 0
     for t in rows:
+        if _pending_deps(t["id"], uid):
+            _run_log(t["id"], "timeout_skip", ai_id=str(t.get("ai_id") or ""),
+                     state_before=str(t.get("state") or ""), state_after=str(t.get("state") or ""),
+                     note="前置未完成，跳过超时改派", user_id=uid)
+            continue
+        _run_log(t["id"], "timeout", ai_id=str(t.get("ai_id") or ""),
+                 state_before=str(t.get("state") or ""), state_after="failed",
+                 note=f"心跳超时 > {HEARTBEAT_TIMEOUT_MIN} 分钟", user_id=uid)
         _event("timeout", from_ai=t["ai_id"], task_id=t["id"],
                payload={"heartbeat_at": str(t.get("heartbeat_at")),
                         "threshold_min": HEARTBEAT_TIMEOUT_MIN}, user_id=uid)
@@ -613,6 +898,234 @@ def probe_report(rows: Any, user_id: str | None = None) -> dict[str, Any]:
 
 
 # ── 路由注册 ─────────────────────────────────────────────────────────────────
+
+def tasks_detail(limit: int = 100, user_id: str | None = None) -> dict[str, Any]:
+    """任务列表 + 每任务最近执行摘要（T3 面板聚合，只读）。
+
+    每个任务附 last_run（run_log 最新一行：event/ai/model/vendor/via/ts/note），
+    供面板展示「模型/最近执行」列与复制交底入口。
+    """
+    uid = user_id or DEFAULT_USER
+    lim = max(1, min(int(limit), 500))
+    rows = _rows(
+        """select t.*, l.event as last_event, l.ai_id as last_ai, l.model as last_model,
+                  l.vendor as last_vendor, l.tool as last_tool, l.via as last_via,
+                  l.note as last_note, l.started_at as last_ts,
+                  (select count(*) from mem.task_run_log r
+                    where r.user_id=t.user_id and r.task_id=t.id) as run_count
+           from mem.collab_task t
+           left join lateral (
+               select * from mem.task_run_log l
+                where l.user_id=t.user_id and l.task_id=t.id
+                order by l.id desc limit 1
+           ) l on true
+           where t.user_id=%s
+           order by t.updated_at desc limit %s""",
+        (uid, lim),
+    )
+    return {"ok": True, "tasks": rows}
+
+
+def decision_related(doc_path: str, user_id: str | None = None) -> dict[str, Any]:
+    """决策关联聚合（只读，T-decision-modal 用）：按 relation 词表六类分组。"""
+    uid = user_id or DEFAULT_USER
+    path = (doc_path or "").strip()
+    if not path:
+        return {"ok": False, "error": "doc_path 必填"}
+    rows = _rows(
+        """select dst, relation from mem.edge
+          where user_id=%s and src=%s
+            and relation in ('implements','answers','references','executed-by',
+                           'logged-in','derives')
+          order by relation, dst""",
+        (uid, path))
+    cats = {"tasks": [], "asks": [], "docs": [], "agents": [],
+            "run_logs": [], "ideas": []}
+    KEY = {"implements": "tasks", "answers": "asks", "references": "docs",
+           "executed-by": "agents", "logged-in": "run_logs", "derives": "ideas"}
+    for r in rows:
+        cats[KEY[r["relation"]]].append(r["dst"])
+    return {"ok": True, "path": path, "counts": {k: len(v) for k, v in cats.items()},
+            "related": cats}
+
+
+def task_deps_map(user_id: str | None = None) -> dict[str, Any]:
+    """全量任务依赖图（只读，t-69d70a 面板依赖视图用）。
+
+    数据源：mem.edge relation in ('depends-on','blocks')；口径见
+    projects/task-dependency-spec-v1.md（7169f3）——done 才解除，
+    references 不算依赖。节点统一去掉 'task:' 前缀，返回裸 id 便于前端跳转。
+    """
+    uid = user_id or DEFAULT_USER
+    edges = _rows(
+        """select src, relation, dst from mem.edge
+          where user_id=%s and relation in ('depends-on','blocks')
+          order by relation, src, dst""", (uid,))
+    states = _rows(
+        """select id, left(title, 120) as title, state from mem.collab_task
+          where user_id=%s""", (uid,))
+    smap = {r["id"]: r for r in states}
+
+    def bare(v: str) -> str:
+        return str(v or "").strip().removeprefix("task:")
+
+    # upstream[A] = A 的前置（A depends-on B → B；C blocks A → C）
+    upstream: dict[str, list[str]] = {}
+    downstream: dict[str, list[str]] = {}
+    norm = []
+    for e in edges:
+        a, b = bare(e["src"]), bare(e["dst"])
+        if e["relation"] == "depends-on":
+            u, v = a, b          # a 依赖 b
+        else:                     # blocks: src 挡住 dst
+            u, v = b, a          # dst 依赖 src
+        if not u or not v:
+            continue
+        norm.append({"src": u, "relation": e["relation"], "dst": v})
+        upstream.setdefault(u, []).append(v)
+        downstream.setdefault(v, []).append(u)
+
+    blocked = {}
+    for tid, ups in upstream.items():
+        pending = [x for x in ups if (smap.get(x) or {}).get("state") != "done"]
+        if pending:
+            blocked[tid] = pending
+    return {
+        "ok": True,
+        "edges": norm,
+        "states": {k: {"title": v["title"], "state": v["state"]} for k, v in smap.items()},
+        "upstream": upstream,
+        "downstream": downstream,
+        "blocked": blocked,
+        "counts": {"edges": len(norm), "blocked_tasks": len(blocked)},
+    }
+
+
+def task_deps(task_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """单任务依赖详情（只读）：前置（含状态/就绪）/后续（可跳转）。"""
+    uid = user_id or DEFAULT_USER
+    tid = (task_id or "").strip().removeprefix("task:")
+    if not tid:
+        return {"ok": False, "error": "task_id 必填"}
+    m = task_deps_map(uid)
+    states = m["states"]
+    ups = m["upstream"].get(tid, [])
+    downs = m["downstream"].get(tid, [])
+    pre = [{"id": x, "title": (states.get(x) or {}).get("title") or x,
+            "state": (states.get(x) or {}).get("state") or "unknown",
+            "ready": (states.get(x) or {}).get("state") == "done"} for x in ups]
+    nxt = [{"id": x, "title": (states.get(x) or {}).get("title") or x,
+            "state": (states.get(x) or {}).get("state") or "unknown"} for x in downs]
+    blockers = m["blocked"].get(tid, [])
+    return {"ok": True, "task_id": tid, "upstream": pre, "downstream": nxt,
+            "blocked_by": blockers, "ready": not blockers,
+            "blocked_label": f"被 {', '.join(blockers)} 阻塞" if blockers else ""}
+
+
+def decision_timeline(task_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """任务执行日志流（只读，三级下钻 L3）。"""
+    uid = user_id or DEFAULT_USER
+    rows = _rows(
+        """select id, run_id, seq, ai_id, model, vendor, tool, via, event,
+                  state_before, state_after, done_items, undone_items,
+                  acceptance_result, anchor, note, started_at
+             from mem.task_run_log
+            where user_id=%s and task_id=%s
+            order by id asc""",
+        (uid, (task_id or "").strip()))
+    return {"ok": True, "task_id": task_id, "logs": rows}
+
+
+def flows_board(user_id: str | None = None) -> dict[str, Any]:
+    """流程聚合（只读，T-flow-page 用）：每个流程的全量节点+边+状态。"""
+    uid = user_id or DEFAULT_USER
+    flows = _rows(
+        """select f.id, f.title, f.description, f.status, f.owner_post, f.source_doc,
+                  f.updated_at,
+                  coalesce((select jsonb_agg(jsonb_build_object(
+                        'seq', n.seq, 'title', n.title, 'executor', n.executor,
+                        'gate', n.gate, 'artifact', n.artifact, 'status', n.status,
+                        'source', n.source) order by n.seq)
+                      from mem.flow_node n where n.flow_id=f.id), '[]'::jsonb) as nodes,
+                  coalesce((select jsonb_agg(jsonb_build_object(
+                        'from_seq', e.from_seq, 'to_seq', e.to_seq,
+                        'relation', e.relation, 'note', e.note) order by e.id)
+                      from mem.flow_edge e where e.flow_id=f.id), '[]'::jsonb) as edges
+           from mem.flow_process f
+          where f.user_id=%s
+          order by (f.status='active') desc, f.updated_at desc""",
+        (uid,),
+    )
+    return {"ok": True, "flows": flows}
+
+
+def flow_detail(flow_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """单流程详情（只读）：节点序列+边（同 flows_board 的单条）。"""
+    uid = user_id or DEFAULT_USER
+    fid = (flow_id or "").strip()
+    proc = _one("select * from mem.flow_process where user_id=%s and id=%s", (uid, fid))
+    if not proc:
+        return {"ok": False, "error": f"流程不存在：{flow_id}"}
+    nodes = _rows(
+        "select seq, title, executor, gate, artifact, status, source "
+        "from mem.flow_node where flow_id=%s order by seq", (fid,))
+    edges = _rows(
+        "select from_seq, to_seq, relation, note from mem.flow_edge "
+        "where flow_id=%s order by id", (fid,))
+    return {"ok": True, "flow": proc, "nodes": nodes, "edges": edges}
+
+
+def posts_board(user_id: str | None = None) -> dict[str, Any]:
+    """岗位聚合（只读，T4 面板用）：每个岗位的全量档案 + 未结任务数/事件数/
+    最近执行 + 交接包摘要。复用 handover_tools._aggregate 口径。"""
+    from .handover_tools import _aggregate
+
+    uid = user_id or DEFAULT_USER
+    posts = _rows(
+        """select id, name, post_title, duties, rules_refs, context_pack_path,
+                  handover_doc_path, exclusive, role, model, vendor, enabled,
+                  health_status, health_note, preferred_order, is_free,
+                  is_preferred, tool_type, base_url, current_task_id
+           from mem.ai_roster where user_id=%s
+           order by case when exclusive then 0 else 1 end, preferred_order, id""",
+        (uid,),
+    )
+    out = []
+    for p in posts:
+        a = _aggregate(uid, p["id"])
+        if not a.get("ok"):
+            continue
+        out.append({
+            **{k: p[k] for k in ("id", "name", "post_title", "duties", "rules_refs",
+                                "context_pack_path", "handover_doc_path", "exclusive",
+                                "role", "model", "vendor", "enabled", "health_status",
+                                "health_note", "preferred_order", "is_free",
+                                "is_preferred", "tool_type", "base_url",
+                                "current_task_id")},
+            "open_tasks": len(a["open_tasks"]),
+            "pending_asks": len(a["pending_asks"]),
+            "pending_docs": len(a["pending_docs"]),
+            "open_task_ids": [t["id"] for t in a["open_tasks"][:5]],
+            "handover_path": p["handover_doc_path"] or "",
+            "conv_scoped": {c["source"]: c["n"] for c in a["conv_counts"]},
+        })
+    return {"ok": True, "posts": out}
+
+
+def run_log_stream(task_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """单任务执行日志流（只读）：时间线 run_log 全量行。"""
+    uid = user_id or DEFAULT_USER
+    rows = _rows(
+        """select id, run_id, seq, ai_id, model, vendor, tool, via, event,
+                  state_before, state_after, done_items, undone_items,
+                  acceptance_result, anchor, note, started_at, ended_at
+             from mem.task_run_log
+            where user_id=%s and task_id=%s
+            order by id asc""",
+        (uid, task_id),
+    )
+    return {"ok": True, "task_id": task_id, "logs": rows}
+
 
 def register_collab(mcp) -> None:  # noqa: ANN001
     from .json_out import SafeJSONResponse as JSONResponse
@@ -731,7 +1244,11 @@ def register_collab(mcp) -> None:  # noqa: ANN001
             lim = int(request.query_params.get("limit", "100"))
         except ValueError:
             lim = 100
-        return JSONResponse(task_list(state=st, limit=lim, user_id=_uid(request)))
+        return JSONResponse(task_list(state=st, limit=lim,
+                                     sort=request.query_params.get("sort", "roi"),
+                                     quadrant=request.query_params.get("quadrant", ""),
+                                     parent_card=request.query_params.get("parent_card", ""),
+                                     user_id=_uid(request)))
 
     async def collab_task_create(request: Request) -> JSONResponse:
         body = await request.json()
@@ -750,7 +1267,8 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         try:
             return JSONResponse(dispatch(str(body.get("id", "")), body.get("capability"),
                                         ai_id=str(body.get("ai_id") or "") or None,
-                                        user_id=_uid(request)))
+                                        user_id=_uid(request),
+                                        force=bool(body.get("force", False))))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
@@ -758,9 +1276,15 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         body = await request.json()
         try:
             return JSONResponse(claim(str(body.get("id", "")), str(body.get("ai_id", "")),
-                                       _uid(request)))
+                                       _uid(request), force=bool(body.get("force", False))))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    def collab_task_deps(request: Request) -> JSONResponse:
+        tid = (request.query_params.get("task_id") or "").strip()
+        if not tid:
+            return JSONResponse({"ok": False, "error": "task_id 必填"}, status_code=400)
+        return JSONResponse(depends_on(tid, _uid(request)))
 
     async def collab_heartbeat(request: Request) -> JSONResponse:
         body = await request.json()
@@ -798,6 +1322,57 @@ def register_collab(mcp) -> None:  # noqa: ANN001
             lim = 80
         return JSONResponse(events_list(limit=lim, task_id=tid, user_id=_uid(request)))
 
+    def collab_tasks_detail(request: Request) -> JSONResponse:
+        try:
+            lim = int(request.query_params.get("limit", "100"))
+        except ValueError:
+            lim = 100
+        return JSONResponse(tasks_detail(limit=lim, user_id=_uid(request)))
+
+    def collab_run_log(request: Request) -> JSONResponse:
+        return JSONResponse(run_log_stream(request.query_params.get("task_id", ""),
+                                         user_id=_uid(request)))
+
+    def collab_task_deps_view(request: Request) -> JSONResponse:
+        tid = request.query_params.get("task_id", "")
+        if tid:
+            return JSONResponse(task_deps(tid, user_id=_uid(request)))
+        return JSONResponse(task_deps_map(user_id=_uid(request)))
+
+    def collab_decision_related(request: Request) -> JSONResponse:
+        return JSONResponse(decision_related(request.query_params.get("path", ""),
+                                            user_id=_uid(request)))
+
+    def collab_decision_timeline(request: Request) -> JSONResponse:
+        return JSONResponse(decision_timeline(request.query_params.get("task_id", ""),
+                                             user_id=_uid(request)))
+
+    def collab_flows_board(request: Request) -> JSONResponse:
+        return JSONResponse(flows_board(user_id=_uid(request)))
+
+    def collab_flow_detail(request: Request) -> JSONResponse:
+        return JSONResponse(flow_detail(request.query_params.get("flow_id", ""),
+                                       user_id=_uid(request)))
+
+    def collab_posts_board(request: Request) -> JSONResponse:
+        return JSONResponse(posts_board(user_id=_uid(request)))
+
+    async def collab_handover_refresh(request: Request) -> JSONResponse:
+        from .handover_tools import _aggregate, _render, _write_doc
+
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": "body 必须是 JSON"}, status_code=400)
+        post = str((body or {}).get("post") or "").strip().lower()
+        if not post:
+            return JSONResponse({"ok": False, "error": "post 必填"}, status_code=400)
+        a = _aggregate(_uid(request), post)
+        if not a.get("ok"):
+            return JSONResponse({"ok": False, "error": a.get("error")}, status_code=404)
+        path = _write_doc(_uid(request), post, _render(a, post))
+        return JSONResponse({"ok": True, "path": path})
+
     async def collab_probe_report(request: Request) -> JSONResponse:
         try:
             body = await request.json()
@@ -808,9 +1383,19 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         return JSONResponse(probe_report(body.get("rows") or [], _uid(request)))
 
     mcp.custom_route("/console/api/collab/tasks", methods=["GET"])(collab_tasks)
+    mcp.custom_route("/console/api/collab/tasks-detail", methods=["GET"])(collab_tasks_detail)
+    mcp.custom_route("/console/api/collab/run-log", methods=["GET"])(collab_run_log)
+    mcp.custom_route("/console/api/collab/task-deps", methods=["GET"])(collab_task_deps_view)
+    mcp.custom_route("/console/api/collab/decision/related", methods=["GET"])(collab_decision_related)
+    mcp.custom_route("/console/api/collab/decision/timeline", methods=["GET"])(collab_decision_timeline)
+    mcp.custom_route("/console/api/collab/flows-board", methods=["GET"])(collab_flows_board)
+    mcp.custom_route("/console/api/collab/flow-detail", methods=["GET"])(collab_flow_detail)
+    mcp.custom_route("/console/api/collab/posts-board", methods=["GET"])(collab_posts_board)
+    mcp.custom_route("/console/api/collab/handover/refresh", methods=["POST"])(collab_handover_refresh)
     mcp.custom_route("/console/api/collab/task/create", methods=["POST"])(collab_task_create)
     mcp.custom_route("/console/api/collab/task/dispatch", methods=["POST"])(collab_dispatch)
     mcp.custom_route("/console/api/collab/task/claim", methods=["POST"])(collab_claim)
+    mcp.custom_route("/console/api/collab/task/deps", methods=["GET"])(collab_task_deps)
     mcp.custom_route("/console/api/collab/task/heartbeat", methods=["POST"])(collab_heartbeat)
     mcp.custom_route("/console/api/collab/task/finish", methods=["POST"])(collab_finish)
     mcp.custom_route("/console/api/collab/task/handoff", methods=["POST"])(collab_handoff)

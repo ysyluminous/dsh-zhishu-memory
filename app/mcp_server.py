@@ -371,6 +371,7 @@ async def healthz(_: Request) -> JSONResponse:
 # 只读控制台：同源挂在服务端口（/console + /console/api/*）。
 # 2026-11-17 用户定：控制台是服务自带的独立 HTML 页，不嵌 DSH、不另起端口。
 from .console import register_console  # noqa: E402  （放在 mcp 实例之后，避免循环导入）
+from .console import _rows  # noqa: E402  （run_log_list 只读查询）
 
 register_console(mcp)
 
@@ -440,6 +441,22 @@ from .archive_tools import register_archive_tools  # noqa: E402
 
 register_archive_tools(mcp)
 
+# 岗位管理（t-20261202-e593ad）：agent_post_list/get/save/update/disable，
+# 互斥冲突服务层预检 + DB 唯一索引双保险。
+from .post_tools import register_post_tools  # noqa: E402
+
+register_post_tools(mcp)
+
+# 交接包（t-20261202-250fe4）：handover_get/refresh，按岗位聚合生成
+from .handover_tools import register_handover_tools  # noqa: E402
+
+register_handover_tools(mcp)
+
+# 流程（t-20261202-808f66）：flow_list/get/nodes，只读 mem.flow_process/node/edge
+from .flow_tools import register_flow_tools  # noqa: E402
+
+register_flow_tools(mcp)
+
 # 协作任务 MCP 工具（t-20261201-3722ba，2026-12-01 用户定）：
 # 让任意接了本 MCP 的 AI 一步看到待办任务、认领、续心跳、收口，不用手写 curl。
 # 复用 collab.py 现有 task_list/claim/heartbeat/finish，不新造状态机、不复制状态逻辑。
@@ -447,74 +464,163 @@ register_archive_tools(mcp)
 # 派单 dispatch / 删除任务 / sweep 仍走 console API，不在这里开写面。
 # 鉴权口径：user_id 由 x-api-key 解析（_need_user）；ai_id 由调用方自报（执行 AI 自己的
 # id，如 paseo-pi），与 REST /console/api/collab/task/* 的 body 同名字段一致。
-from .collab import claim, finish, heartbeat, task_create, task_list  # noqa: E402
+from .collab import claim, depends_on, finish, heartbeat, progress, task_create, task_list  # noqa: E402
 
 
 @mcp.tool
-def collab_task_list(state: str = "", limit: int = 100) -> dict[str, Any]:
+def collab_task_list(state: str = "", limit: int = 100, sort: str = "roi",
+                     quadrant: str = "", parent_card: str = "") -> dict[str, Any]:
     """列出当前用户的协作任务（只读）。
 
     用途：开工前先看有没有派给我的活；state 可传 pending/dispatched/claimed/
-    running/done/escalated 过滤，留空=全部；limit 1~500，按 updated_at 倒序。
-    返回 {"ok": true, "tasks": [...]}，每行含 id/title/state/ai_id/deadline 等。
+    running/done/escalated 过滤，留空=全部；limit 1~500。
+    排序（t-20261202-90f149）：sort=roi（默认，roi_score 降序、created_at 升序）
+    或 deadline；quadrant=Q1/Q2/Q3/Q4 过滤（四象限口径 cloud/owner/roi-model-20261202.md）。
+    任务树（t-20261202-a79486）：parent_card=父任务 id（传父=只拉该父的子级，
+    树视图逐层懒加载用；不传=根级全量）。
+    返回 {"ok": true, "tasks": [...]}，每行含 id/title/state/ai_id/deadline/
+    roi_score/quadrant/parent_card 等。
     边界：只读，不改任何状态；创建/删除任务不走这里（走 console API）。
     鉴权：user_id 由 x-api-key 解析；本工具不带 ai_id。
     """
     try:
         user = _need_user()
-        return task_list(state=state, limit=limit, user_id=user["id"])
+        if quadrant and quadrant not in ("Q1", "Q2", "Q3", "Q4"):
+            return {"ok": False, "error": "quadrant 只能是 Q1/Q2/Q3/Q4"}
+        if sort not in ("roi", "deadline"):
+            return {"ok": False, "error": "sort 只能是 roi 或 deadline"}
+        return task_list(state=state, limit=limit, sort=sort, quadrant=quadrant,
+                         parent_card=parent_card, user_id=user["id"])
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
 
 @mcp.tool
-def collab_task_claim(task_id: str, ai_id: str) -> dict[str, Any]:
-    """认领协作任务（写操作）。
+def collab_task_claim(task_id: str, ai_id: str, via: str = "",
+                     model: str = "", vendor: str = "", tool: str = "",
+                     force: bool = False) -> dict[str, Any]:
+    """认领协作任务（写操作，原子防重 + 依赖前置校验）。
 
     用途：开工前立刻认领，把自己设为执行方：state=claimed、ai_id=我、
-    claimed_at/heartbeat_at=now，并写 claim 事件进事件流。任务不存在或
-    ai_id 为空时报错（ValueError → error 字段，不抛异常）。
-    边界：只认领，不创建/删除任务；重复认领会覆盖 ai_id（以最后一次为准）。
-    鉴权：user_id 由 x-api-key 解析；ai_id 由调用方自报（执行 AI 的 id，如 paseo-pi）。
+    claimed_at/heartbeat_at=now，并写 claim 事件 + run_log claim 行。
+    传 via（mcp/cli/http/panel/system）+ model/vendor/tool（执行画像，缺省取
+    ai_roster），日志可回答「哪个模型/哪个AI/什么时间/执行方式」。
+    依赖（t-20261202-b2f346）：任一 depends-on 前置非 done → 拒绝并提示前置 id
+    （run_log 记 blocked 行）；force=true 应急旁路，记 claim_forced 行。
+    边界：只认领，不创建/删除任务；已被认领/进行中的任务重复认领会被拒
+    （数据库层条件更新 + rowcount 判定，不覆盖）。
+    鉴权：user_id 由 x-api-key 解析；ai_id 由调用方自报（执行 AI 的 id）。
     """
     try:
         user = _need_user()
-        return claim(task_id, ai_id, user_id=user["id"])
+        return claim(task_id, ai_id, user_id=user["id"], via=via,
+                     model=model, vendor=vendor, tool=tool, force=force)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
 
 @mcp.tool
-def collab_task_heartbeat(task_id: str, ai_id: str = "", note: str = "") -> dict[str, Any]:
-    """给正在执行的任务续心跳（写操作）。
+def task_deps(task_id: str) -> dict[str, Any]:
+    """列任务依赖（只读，t-20261202-b2f346）。
+
+    用途：开工前看这张卡的前置（depends-on，全部 done 才可认领）与后续
+    （blocks，哪些卡依赖它）及各自 state。blocked=true 表示前置未解除。
+    口径：mem.edge relation='depends-on'（A depends-on B = B done 后才能 claim A）；
+    并行=无边；done 才算解除，blocked/escalated 不算（t-20261202-7169f3）。
+    鉴权：user_id 由 x-api-key 解析。
+    """
+    try:
+        user = _need_user()
+        return {"ok": True, **depends_on(task_id, user["id"])}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_heartbeat(task_id: str, ai_id: str = "", note: str = "",
+                          via: str = "") -> dict[str, Any]:
+    """给正在执行的任务续心跳（写操作，归属校验）。
 
     用途：每完成一个阶段性动作调一次：state 置 running、heartbeat_at=now，
-    防超时改派；note 写清做到哪了（≤200 字，进事件流）。任务不存在时报错。
-    边界：只续命，不改任务内容、不创建/删除任务；心跳超时（默认 20 分钟）
-    由 timeout_sweep 处理，不在这里判。
+    防超时改派；note 写清做到哪了（≤200 字，进 run_log）。非本 AI 发心跳
+    会被拒（归属校验）；任务不在 claimed/running 状态也会拒。
     鉴权：user_id 由 x-api-key 解析；ai_id 自报（缺省回落任务上记录的 ai_id）。
     """
     try:
         user = _need_user()
-        return heartbeat(task_id, ai_id, note, user_id=user["id"])
+        return heartbeat(task_id, ai_id, note, user_id=user["id"], via=via)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
 
 @mcp.tool
 def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
-                       ai_id: str = "") -> dict[str, Any]:
+                       ai_id: str = "", via: str = "", run_id: str = "",
+                       done_items: str = "", undone_items: str = "",
+                       acceptance_result: str = "") -> dict[str, Any]:
     """收口协作任务（写操作，ok=true 置 done / ok=false 走失败改派）。
 
     用途：干完活必须调：ok=true 时 state=done、finished_at=now、anchor 记产物
-    出处（文件:行号，≤300 字）；ok=false 时按 handoff 走失败改派/升级
-    （attempt+1，超限转人工并弹窗）。
-    边界：只收口，不创建/删除任务；失败路径复用 collab._fail_task，不新造状态机。
+    出处（文件:行号，≤300 字）；done_items/undone_items/acceptance_result 传
+    JSON 字符串（完成项/未完成项/验收结果，进 run_log）；ok=false 时按 handoff
+    走失败改派/升级（attempt+1，超限转人工并弹窗）。非本 AI 收口会被拒。
     鉴权：user_id 由 x-api-key 解析；ai_id 自报（缺省回落任务记录的 ai_id）。
     """
     try:
         user = _need_user()
-        return finish(task_id, ok=ok, anchor=anchor, msg=msg, ai_id=ai_id, user_id=user["id"])
+        acc = json.loads(acceptance_result) if acceptance_result.strip() else None
+        d = json.loads(done_items) if done_items.strip() else None
+        u = json.loads(undone_items) if undone_items.strip() else None
+        return finish(task_id, ok=ok, anchor=anchor, msg=msg, ai_id=ai_id, user_id=user["id"],
+                      via=via, run_id=run_id, done_items=d, undone_items=u,
+                      acceptance_result=acc)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def run_log_list(task_id: str = "", limit: int = 100) -> dict[str, Any]:
+    """任务执行日志（只读）：按任务时间线展示 run_log（时间/AI/模型/工具/完成项/
+    未完成项/验收结果）。task_id 留空=最近日志；limit 1~500。"""
+    try:
+        user = _need_user()
+        lim = max(1, min(int(limit), 500))
+        if task_id:
+            rows = _rows(
+                """select id, task_id, run_id, seq, ai_id, model, vendor, tool, via, event,
+                          state_before, state_after, done_items, undone_items,
+                          acceptance_result, anchor, note, started_at, ended_at
+                     from mem.task_run_log where user_id=%s and task_id=%s
+                     order by id asc limit %s""",
+                (user["id"], task_id, lim))
+        else:
+            rows = _rows(
+                """select id, task_id, run_id, seq, ai_id, model, vendor, tool, via, event,
+                          state_before, state_after, done_items, undone_items,
+                          acceptance_result, anchor, note, started_at, ended_at
+                     from mem.task_run_log where user_id=%s
+                     order by id desc limit %s""",
+                (user["id"], lim))
+        return {"ok": True, "logs": rows}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_progress(task_id: str, ai_id: str = "", done_items: str = "",
+                         undone_items: str = "", note: str = "") -> dict[str, Any]:
+    """过程进度上报（写操作，归属校验）：追加 run_log progress 行。
+
+    用途：完成一个阶段性动作后报进度：done_items/undone_items 传 JSON 字符串
+    （完成项/未完成项数组），note 写进展。非本 AI 报进度会被拒。
+    鉴权：user_id 由 x-api-key 解析；ai_id 自报（缺省回落任务记录的 ai_id）。
+    """
+    try:
+        user = _need_user()
+        d = json.loads(done_items) if done_items.strip() else None
+        u = json.loads(undone_items) if undone_items.strip() else None
+        return progress(task_id, ai_id, done_items=d, undone_items=u, note=note,
+                        user_id=user["id"])
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -522,13 +628,18 @@ def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str
 @mcp.tool
 def collab_task_register(title: str, capability: str = "", requirement: str = "",
                          brief_json: str = "", deadline: str = "",
-                         want_ai: str = "") -> dict[str, Any]:
+                         want_ai: str = "", importance: int = 0, urgency: int = 0,
+                         parent_card: str = "") -> dict[str, Any]:
     """登记一条协作任务（写操作，复用 collab.task_create，不新造状态机）。
 
     用途：把「0 上下文可执行」的任务交给通道 AI：title=任务名；capability=能力标签
     （如 code/doc/research）；requirement=一句话要求；brief_json=交底包 JSON 字符串
     （{background,constraints[],do[],dont[],acceptance[],handoff_hint}）；
     deadline=ISO 时间串；want_ai=指定承接通道（留空按能力+排序自动认领）。
+    四象限（t-20261202-90f149）：importance/urgency（1-5）必填其一成对传入，
+    缺省会走启发式初值并回 heuristics=true 提示复核；算分口径 cloud/owner/roi-model-20261202.md。
+    任务树（t-20261202-a79486）：parent_card=父任务 id（分组卡 kind=group 或子任务），
+    挂父后即进入树视图；不传=根级。
     边界：只登记，不派单（派单是 dispatch，仍走 console/自动主控）；不删除任务。
     鉴权：user_id 由 x-api-key 解析。
     """
@@ -539,9 +650,17 @@ def collab_task_register(title: str, capability: str = "", requirement: str = ""
             brief = json.loads(brief_json)
             if not isinstance(brief, dict):
                 raise ValueError("brief_json 必须是 JSON 对象")
+        if (importance and not urgency) or (urgency and not importance):
+            return {"ok": False,
+                    "error": "importance/urgency 必须成对传入（1-5）；缺省请两个都不传（走启发式）"}
+        if importance and not (1 <= importance <= 5):
+            return {"ok": False, "error": "importance 必须在 1-5"}
+        if urgency and not (1 <= urgency <= 5):
+            return {"ok": False, "error": "urgency 必须在 1-5"}
         return task_create(title=title, capability=capability, requirement=requirement,
                            brief=brief, deadline=deadline or None, want_ai=want_ai,
-                           user_id=user["id"])
+                           importance=importance, urgency=urgency,
+                           parent_card=parent_card or None, user_id=user["id"])
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Alert, Button, Descriptions, Drawer, Empty, Input, Modal, Pagination,
-  Radio, Segmented, Select, Space, Switch, Tag, Typography, message,
+  Alert, Button, Card, Descriptions, Drawer, Empty, Input, Modal, Pagination,
+  Radio, Segmented, Select, Space, Spin, Switch, Tag, Typography, message,
 } from 'antd';
 import { useLoad, api } from '../api';
 
@@ -210,10 +210,110 @@ function AskPanel({ ask, busy, onSubmit }) {
   );
 }
 
+// ── 任务树视图（t-20261202-4a7f66）：parent_card 逐层懒加载 + 面包屑 + 子树进度 + 阻塞标记 ──
+function TaskTree() {
+  const [roots, setRoots] = useState(null);
+  const [expanded, setExpanded] = useState({});   // parent_id -> children[]
+  const [crumb, setCrumb] = useState([]);          // 祖先链
+  const [selected, setSelected] = useState(null);   // 当前节点
+  const [loadingNode, setLoadingNode] = useState('');
+
+  useEffect(() => {
+    api.collabTasks({ limit: 100, parent_card: '' }).then((d) => setRoots(d?.tasks || [])).catch(() => setRoots([]));
+  }, []);
+
+  const loadChildren = async (parentId) => {
+    setLoadingNode(parentId);
+    try {
+      const d = await api.collabTasks({ limit: 100, parent_card: parentId });
+      setExpanded((p) => ({ ...p, [parentId]: d?.tasks || [] }));
+    } catch { setExpanded((p) => ({ ...p, [parentId]: [] })); }
+    finally { setLoadingNode(''); }
+  };
+
+  const onToggle = async (node) => {
+    if (expanded[node.id]) {
+      setExpanded((p) => { const c = { ...p }; delete c[node.id]; return c; });
+      return;
+    }
+    setCrumb((c) => [...c, node]);
+    setSelected(node);
+    await loadChildren(node.id);
+  };
+
+  const onCrumb = (idx) => {
+    setCrumb((c) => c.slice(0, idx + 1));
+    setSelected(c[c.length - 1] || null);
+  };
+
+  const STATE_COLOR = { pending: 'default', dispatched: 'blue', claimed: 'processing',
+    running: 'processing', done: 'green', escalated: 'red' };
+  const renderNode = (node, depth) => {
+    const kids = expanded[node.id];
+    const isGroup = node.kind === 'group';
+    return (
+      <div key={node.id}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0',
+          paddingLeft: depth * 18, cursor: 'pointer' }}
+          onClick={() => onToggle(node)}>
+          <span style={{ fontSize: depth === 0 ? 14 : 12, fontWeight: depth === 0 ? 700 : 400 }}>
+            {depth === 0 ? '📁 ' : '└ '}{node.title}
+          </span>
+          {isGroup && <Tag color="gold">分组</Tag>}
+          <Tag color={STATE_COLOR[node.state] || 'default'} style={{ fontSize: 10 }}>{node.state}</Tag>
+          {kids !== undefined && <Text type="secondary" style={{ fontSize: 11 }}>
+            {kids.length ? `${kids.length} 子级` : '（无子级）'}
+          </Text>}
+          {node.roi_score > 0 && <Text type="secondary" style={{ fontSize: 10 }}>ROI {node.roi_score}</Text>}
+        </div>
+        {kids !== undefined && kids.length > 0 && (
+          <div>{kids.sort((a, b) => (b.roi_score || 0) - (a.roi_score || 0)).map((c) => renderNode(c, depth + 1))}</div>
+        )}
+      </div>
+    );
+  };
+
+  if (roots === null) return <Spin />;
+  if (!roots.length) return <Empty description="暂无根级任务（分组卡为根）" />;
+
+  return (
+    <Space direction="vertical" size={8} style={{ width: '100%' }}>
+      {/* 面包屑 */}
+      <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+        <Text type="secondary" style={{ fontSize: 12 }}>路径：</Text>
+        <a onClick={() => { setCrumb([]); setSelected(null); }}>根</a>
+        {crumb.map((n, i) => (
+          <span key={n.id} style={{ display: 'inline-flex', gap: 4 }}>
+            <Text type="secondary">/</Text>
+            <a onClick={() => onCrumb(i)}>{n.title?.slice(0, 12)}</a>
+          </span>
+        ))}
+      </div>
+      {/* 根节点列表（默认折叠，展开才拉子级） */}
+      {roots.map((r) => renderNode(r, 0))}
+      {loadingNode && <Text type="secondary">加载子级中…</Text>}
+      {/* 选中节点详情 */}
+      {selected && (
+        <Card size="small" title={`${selected.title}（${selected.id}）`} type="inner">
+          <Descriptions size="small" column={2}>
+            <Descriptions.Item label="状态">{selected.state}</Descriptions.Item>
+            <Descriptions.Item label="ROI">{selected.roi_score || '—'}</Descriptions.Item>
+            <Descriptions.Item label="象限">{selected.quadrant || '—'}</Descriptions.Item>
+            <Descriptions.Item label="分组">{selected.kind === 'group' ? '是' : '否'}</Descriptions.Item>
+          </Descriptions>
+        </Card>
+      )}
+    </Space>
+  );
+}
+
 export default function Tasks() {
   const [recentDone, setRecentDone] = useState(true);
+  const [quadrant, setQuadrant] = useState('');
+  const [roiSort, setRoiSort] = useState(false);
   const { data, error, loading, reload } = useLoad(
-    () => api.tasks({ recent_done_days: recentDone ? 7 : 0 }), [recentDone],
+    () => api.tasks({ recent_done_days: recentDone ? 7 : 0, quadrant, sort: roiSort ? 'roi' : 'order' }),
+    [recentDone, quadrant, roiSort],
   );
   const [q, setQ] = useState('');
   const [batch, setBatch] = useState('');
@@ -225,7 +325,7 @@ export default function Tasks() {
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState(0);
 
-  // 两视图：记住上次选择，键盘 1/2 切换（原型第六节）
+  // 两视图：记住上次选择，键盘 1/2/3 切换（原型第六节）
   const [view, setView] = useState(() => {
     try { return localStorage.getItem('zhishu.board.view') === 'ai' ? 'ai' : 'me'; } catch { return 'me'; }
   });
@@ -237,6 +337,7 @@ export default function Tasks() {
       if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
       if (e.key === '1') setView('me');
       if (e.key === '2') setView('ai');
+      if (e.key === '3') setView('tree');
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -471,6 +572,11 @@ export default function Tasks() {
         </div>
       ) : null}
       <div style={{ ...metaStyle, marginTop: 6, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        {r.quadrant ? (
+          <span style={{ color: r.quadrant === 'Q1' ? DOT.running : r.quadrant === 'Q2' ? '#4E9BE8' : r.quadrant === 'Q3' ? DOT.attention : MUTED, fontWeight: 600 }}>
+            {r.quadrant}{r.roi_score ? ` · ROI ${r.roi_score}` : ''}
+          </span>
+        ) : null}
         {r.batch ? <span>{BATCH_LABEL[r.batch] || r.batch}</span> : null}
         {r.kind === 'plan' ? <span style={{ color: TEXT }}>思路</span> : null}
         {r.kind === 'ask' ? <span style={{ color: DOT.waiting }}>请示</span> : null}
@@ -490,7 +596,7 @@ export default function Tasks() {
 
   // 每列排序 + 分页：一屏只放 8 条，超出翻页。
   const pageInfo = (key, list) => {
-    const ordered = sorted(list, sortBy);
+    const ordered = roiSort ? list : sorted(list, sortBy);
     const total = ordered.length;
     const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
     const page = Math.min(pages[key] || 1, pageCount);
@@ -622,9 +728,10 @@ export default function Tasks() {
           options={[
             { value: 'me', label: `我的台 ${meOpen}` },
             { value: 'ai', label: `AI 台 ${aiOpen}` },
+            { value: 'tree', label: '任务树' },
           ]}
         />
-        <span style={metaStyle}>{data?.db || 'mem'} · 共 {data?.total ?? '—'} 张 · 快捷键 1 我的台 / 2 AI 台</span>
+        <span style={metaStyle}>{data?.db || 'mem'} · 共 {data?.total ?? '—'} 张 · 快捷键 1 我的台 / 2 AI 台 / 3 任务树</span>
         <Space style={{ marginLeft: 'auto' }} size={8}>
           <Input.Search allowClear placeholder="搜标题 / 工单 / 卡点" style={{ width: 190 }}
             value={q} onChange={(e) => setQ(e.target.value)} />
@@ -638,6 +745,27 @@ export default function Tasks() {
           <Button size="small" onClick={reload} loading={loading}>刷新</Button>
         </Space>
       </div>
+
+      {/* 四象限筛选（t-20261202-859e8b）：口径 cloud/owner/roi-model-20261202.md */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', margin: '8px 0 10px' }}>
+        <span style={metaStyle}>象限：</span>
+        {[['', '全部'], ['Q1', 'Q1 重要紧急'], ['Q2', 'Q2 重要不紧急'],
+          ['Q3', 'Q3 紧急不重要'], ['Q4', 'Q4 不紧急不重要']].map(([val, label]) => {
+          const n = (data?.rows || []).filter((r) => r.quadrant === val).length;
+          return (
+            <button key={val} type="button" onClick={() => setQuadrant(val)}
+              style={{
+                border: `1px solid ${quadrant === val ? PRI : LINE}`, borderRadius: 12,
+                background: quadrant === val ? PRI : 'transparent', color: quadrant === val ? '#fff' : MUTED,
+                fontSize: 12, padding: '3px 12px', cursor: 'pointer', lineHeight: 1.6,
+              }}>
+              {label}{n > 0 ? ` ${n}` : ''}
+            </button>);
+        })}
+        {roiSort ? <span style={metaStyle}>（ROI 降序：重要紧急在最前）</span> : null}
+      </div>
+
+      {view === 'tree' && <TaskTree />}
 
       {/* 我的台：醒目快速录入条 */}
       {view === 'me' && (

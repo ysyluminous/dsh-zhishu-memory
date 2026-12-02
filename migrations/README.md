@@ -16,6 +16,7 @@
 | 2026-11-16 | `2026-11-16-ai-call-media.sql` | zhishu · ai | `ai.call` 媒体扩列 9 列（图/视频记账）——**已于 2026-11-16 由用户批红、智枢后端执行**；配套 [回填方案](../../docs/org/tech/ai-call-media-backfill.md) |
 | 2026-12-01 | `2026-12-01-skill.sql` | mem | `mem.skill`（skill 元数据注册表：分类/标签/适合与不适合场景/优先级）+ `mem.skill_hit`（命中审计，供复盘哪些 skill 从没被用）。正文存 `mem.doc(kind='skill')` 复用版本历史。**已于 2026-12-01 由用户批红、本机执行** |
 | 2026-12-02 | `2026-12-02-conv-message-archive.sql` | mem · back | 聊天原文冷热分层：建 `back` schema + `back.conv_message`（LIKE 热表含默认值，只加 (conversation_id, seq) 小索引）+ 读取视图 `mem.conv_message_all`。数据搬迁由 `tools/archive_conv_message.py` 分批原子执行（14 天前原文搬冷），nightly_runner 每日一跳。**已于 2026-12-02 本机执行**：hot 96,503 + cold 136,374 = 232,877 恒等式成立 |
+| 2026-12-02 | `2026-12-02-task-run-log.sql` | mem | 任务执行日志真源 `mem.task_run_log`（t-20261202-6a183f）：claim/heartbeat/progress/finish/fail/timeout/handoff/reassign/escalate/import 事件行，含 model/vendor/tool/via/done_items/undone_items/acceptance_result；claim 用条件 update + rowcount 原子防重。**已于 2026-12-02 本机执行** |
 
 ## ⚠ `growth.activity_log` 的 id 空洞：不是数据缺失，勿清理、勿重排
 

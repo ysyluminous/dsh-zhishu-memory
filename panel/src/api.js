@@ -74,8 +74,8 @@ export const api = {
   compatApplyAll: (payload = {}) => postJSON('/console/api/compat/apply-all', payload),
   compatEffect: ({ days = 7 } = {}) => getJSON(`/console/api/compat/effect${qs({ days })}`),
   // 任务看板：读写都走登录会话 cookie（2026-11-29 起不再带审核令牌）。
-  tasks: ({ q = '', col = '', batch = '', kind = '', recent_done_days = 0, limit = 500, offset = 0 } = {}) =>
-    getJSON(`/console/api/tasks${qs({ q, col, batch, kind, recent_done_days, limit, offset })}`),
+  tasks: ({ q = '', col = '', batch = '', kind = '', recent_done_days = 0, limit = 500, offset = 0, quadrant = '', sort = 'order' } = {}) =>
+    getJSON(`/console/api/tasks${qs({ q, col, batch, kind, recent_done_days, limit, offset, quadrant, sort })}`),
   taskCreate: (payload) => postJSON('/console/api/tasks', payload),
   taskMove: (payload) => postJSON('/console/api/tasks/move', payload),
   taskEvents: (id) => getJSON(`/console/api/tasks/events${qs({ id })}`),
@@ -111,8 +111,25 @@ export const api = {
   collabMessageCreate: (payload) => postJSON('/console/api/collab/messages/create', payload),
   collabMessageRead: (payload) => postJSON('/console/api/collab/messages/read', payload),
   // 第二批：协作任务 / 事件流 / 派单 / 探针上报（脚本走 x-review-token）
-  collabTasks: ({ state = '', limit = 100 } = {}) =>
-    getJSON(`/console/api/collab/tasks${qs({ state, limit })}`),
+  collabTasks: ({ state = '', limit = 100, sort = 'roi', quadrant = '', parent_card = '' } = {}) =>
+    getJSON(`/console/api/collab/tasks${qs({ state, limit, sort, quadrant, parent_card })}`),
+  collabTasksDetail: ({ limit = 100 } = {}) =>
+    getJSON(`/console/api/collab/tasks-detail${qs({ limit })}`),
+  collabRunLog: ({ task_id = '' } = {}) =>
+    getJSON(`/console/api/collab/run-log${qs({ task_id })}`),
+  // 任务依赖视图（t-69d70a）：全量依赖图 / 单卡前置后续
+  collabTaskDepsMap: () => getJSON('/console/api/collab/task-deps'),
+  collabTaskDeps: ({ task_id = '' } = {}) =>
+    getJSON(`/console/api/collab/task-deps${qs({ task_id })}`),
+  collabPostsBoard: () => getJSON('/console/api/collab/posts-board'),
+  collabFlowsBoard: () => getJSON('/console/api/collab/flows-board'),
+  collabFlowDetail: ({ flow_id = '' } = {}) =>
+    getJSON(`/console/api/collab/flow-detail${qs({ flow_id })}`),
+  collabDecisionRelated: ({ path = '' } = {}) =>
+    getJSON(`/console/api/collab/decision/related${qs({ path })}`),
+  collabDecisionTimeline: ({ task_id = '' } = {}) =>
+    getJSON(`/console/api/collab/decision/timeline${qs({ task_id })}`),
+  collabHandoverRefresh: (payload) => postJSON('/console/api/collab/handover/refresh', payload),
   collabEvents: ({ task_id = '', limit = 80 } = {}) =>
     getJSON(`/console/api/collab/events${qs({ task_id, limit })}`),
   collabTaskCreate: (payload) => postJSON('/console/api/collab/task/create', payload),

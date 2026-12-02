@@ -1,6 +1,6 @@
 -- zhishu-memory 初始化：整库结构 + 公开预设种子（单文件自足）
 
--- 由 tools/build_init_sql.py 生成于 2026-11-29 06:14 UTC
+-- 由 tools/build_init_sql.py 生成于 2026-12-02 08:23 UTC
 
 -- 用法: psql -d mem -f install/init.sql
 
@@ -6427,6 +6427,49 @@ select
 from mem.task_board
 group by user_id, col;
 
+-- ── migrations/2026-11-29-ask.sql ──
+-- 2026-11-29 决策请示台账：用户在看板「等你处理」直接选 A/B/C/D 或写批注，点确认即入库；AI 侧可查可接盘
+-- 执行：docker exec -i zhishu-mem-pg psql -U postgres -d mem < migrations/2026-11-29-ask.sql
+-- 口径：请示正文必须是五段式（标题/描述/选项/选项优缺点/客观推荐），一条只有一条待决；
+--       超时只挂起（deferred），删数据/花钱/改行为这类高风险项永不自动执行。
+
+
+create table if not exists mem.ask (
+  id bigserial primary key,
+  user_id text not null default 'owner',
+  ask_key text not null unique,                          -- ask-20261129-xxxx
+  title text not null,                                   -- 决策标题（通俗，一句话）
+  body text not null default '',                         -- 决策描述（来龙去脉，大白话）
+  options jsonb not null default '[]'::jsonb,            -- [{key,label,desc,pros,cons}]
+  recommend text not null default '',                    -- 客观推荐选项 + 理由
+  priority integer not null default 50,                  -- ROI 排序，大的先发
+  source text not null default '',
+  anchor text not null default '',
+  status text not null default 'pending',                -- pending|answered|deferred|cancelled|expired
+  answer_key text not null default '',                   -- 用户选的 A/B/C/D
+  answer_note text not null default '',                  -- 用户批注
+  answered_by text not null default '',                  -- page | mcp:<key>
+  answered_at timestamptz,
+  card_id bigint,                                        -- 关联的看板卡
+  due_at timestamptz not null default now() + interval '10 minutes',   -- 超时线：到点 AI 转做不需决策的事
+  deferred_until timestamptz,                            -- 挂起到什么时候再提
+  ai_read_at timestamptz,                                -- AI 已接收盘的标记
+  result jsonb not null default '{}'::jsonb,             -- 入库回执（记忆条目 id 等）
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table mem.ask drop constraint if exists ask_status_check;
+alter table mem.ask add constraint ask_status_check
+  check (status in ('pending','answered','deferred','cancelled','expired'));
+
+create index if not exists ask_status_idx on mem.ask (status, priority desc, created_at);
+create index if not exists ask_card_idx on mem.ask (card_id);
+
+-- 看板卡片多一种类型：请示卡（固定在「等你处理」，用户拍完自动进「完成」）
+alter table mem.task_board drop constraint if exists task_board_kind_ck;
+alter table mem.task_board add constraint task_board_kind_ck check (kind in ('task','plan','ask'));
+
 -- ── migrations/2026-11-29-doc-version.sql ──
 -- mem.supersede / mem.doc_version / mem.doc_current
 -- 迁移日期：2026-11-29
@@ -6571,6 +6614,834 @@ create table if not exists mem.preset_registry (
   note text not null default '',
   updated_at timestamptz not null default now()
 );
+
+-- ── migrations/2026-11-30-board-taxonomy-m1.sql ──
+-- 看板二维分类 M1（2026-11-30）：gate / ask_key / accept_criteria / accept_result + col='review'
+--
+-- 来龙去脉（底稿 docs/ops/board-taxonomy-20261129.md，用户 2026-11-29 拍板 ask-2b370c4288 = A 分步做）：
+-- 看板只有「谁做」一栏（owner），没有「等人做什么动作」一栏，于是拍板 / 授权 / 验收 / 知会
+-- 全被压成同一个状态 col='waiting' + owner='owner' + 一句 blocked_reason 文案。
+-- 本迁移只加列与放行栏位取值，不动任何一行数据：旧行 gate 一律默认 'none'。
+-- 数据迁移（25 张 WO 工单归 6 批）是 M2，走 tools/retax_board.py --dry-run → 认 → --apply。
+--
+-- 执行（幂等，可重复跑）：
+--   本地库：python tools/apply_board_m1.py
+--   线上库：python tools/apply_board_m1.py --online     （用户下指令后）
+
+
+-- 1) gate：在等人做什么动作。none 没人等 / decide 拍板 / approve 授权 / accept 验收 / info 知会
+--    顺序：先建列（带默认 none），再加 check——反序会报 column "gate" does not exist
+alter table mem.task_board add column if not exists gate text not null default 'none';
+alter table mem.task_board drop constraint if exists task_board_gate_check;
+alter table mem.task_board add constraint task_board_gate_check
+    check (gate in ('none','decide','approve','accept','info'));
+comment on column mem.task_board.gate is
+  '2026-11-30 M1：在等人做什么动作——none 没人等 / decide 拍板 / approve 授权 / accept 验收 / info 知会';
+
+-- 2) ask_key：关联 mem.ask 台账（拍板与授权共用同一条请示）
+alter table mem.task_board add column if not exists ask_key text;
+comment on column mem.task_board.ask_key is
+  '2026-11-30 M1：关联的请示台账键（mem.ask.ask_key）；blocked_reason 从此只写「等哪条请示」';
+
+-- 3) accept_criteria / accept_result：验收标准与勾验结论
+alter table mem.task_board add column if not exists accept_criteria jsonb not null default '[]'::jsonb;
+alter table mem.task_board add column if not exists accept_result jsonb;
+comment on column mem.task_board.accept_criteria is
+  '2026-11-30 M1：验收标准清单（AI 侧 kind=task 进 running 必填，写入侧卡）';
+comment on column mem.task_board.accept_result is
+  '2026-11-30 M1：勾验结论 {verdict:"pass"/"reject", note, by, at}';
+
+-- 4) col 放行 'review'「待验收」（旧 check 约束若存在则替换）
+alter table mem.task_board drop constraint if exists task_board_col_check;
+alter table mem.task_board add constraint task_board_col_check
+    check (col in ('running','waiting','attention','done','plan','review'));
+
+-- 5) 老索引不含 gate；M4 巡检要按 gate 计数，补一个部分索引（只建非 none 的，量小）
+create index if not exists task_board_gate_pending
+    on mem.task_board (user_id, gate, col)
+    where gate <> 'none';
+
+
+-- 复核（跑完自查）
+select 'gate 列' as item, count(*) as n
+  from information_schema.columns
+ where table_schema = 'mem' and table_name = 'task_board'
+   and column_name in ('gate','ask_key','accept_criteria','accept_result')
+union all
+select '旧行 gate 全默认 none', count(*) from mem.task_board where gate = 'none';
+
+-- ── migrations/2026-11-30-item-state.sql ──
+-- mem.item_state 全库通用状态台账
+-- 迁移日期：2026-11-30
+-- 归属：memory-mcp（mem 库）· 需求方：用户 2026-11-30 拍板（七维量化评分 4.01/5）
+-- 出处：docs/ops/item-state-decision-20261130.md
+--       用户 2026-11-30：「选项 A，这个表作为全部通用状态和状态机以及标注表，加入全局规则，
+--       比如方案淘汰的、文档过时的等」；并担心「联查麻烦 / 忘记标注」。
+--
+-- 边界铁律（写进 DDL，不只写文档）：
+--   本表只记**流程账**——这条素材处理到哪一步、产出指向哪、为什么跳过。
+--   **不抄** task_board.col / queue_item.status 的业务取值；产出用 output_type+output_id
+--   指过去，指过去不复制正文。防「半年后两个状态源打架」。
+--
+-- 幂等：可重复执行；表/索引存在时原样跳过，CHECK 用 ADD CONSTRAINT ... IF NOT EXISTS 语义。
+-- 回滚：见 2026-11-30-item-state-rollback.sql。
+--
+-- 状态机（单向推进，允许显式回退一级，不允许跳级）：
+--   conv:   new → extracted → queued → done → merged        triaged_skip(判无价值) / stale(作废) 为旁路
+--   doc:    new → superseded(方案淘汰) / outdated(文档过时) / archived   ← 用户要求的全局标注
+--   prompt: new → draft → deprecated
+--
+-- 防双源：owns_states 影子表列出「该类型归本表管的状态集」，校验脚本强制原表不再出现这些值。
+
+-- ─────────────────────────────────────────────────────────────
+-- 1. 主表
+-- ─────────────────────────────────────────────────────────────
+create table if not exists mem.item_state (
+  subject_type text        not null,               -- conv / doc / prompt / board_card / queue_item
+  subject_id   text        not null,               -- 对应表主键（统一转 text）
+  state         text        not null,               -- 见下方各类型状态机
+  output_type  text,                              -- task_board / idea / todo / none（产出指向）
+  output_id    text,                              -- 指向产出行的 id，指过去不复制正文
+  reason       text,                              -- 跳过/推进的原因，旁路状态必填
+  changed_by   text        not null default 'auto',
+  changed_at   timestamptz not null default now(),
+  primary key (subject_type, subject_id)
+);
+
+-- 待处理清单查询：只索引活跃状态（部分索引，不随总量退化）
+create index if not exists item_state_active_idx
+  on mem.item_state (subject_type, state)
+  where state in ('new', 'extracted', 'queued', 'draft');
+
+-- 逾期/审计查询：按类型+时间
+create index if not exists item_state_changed_idx
+  on mem.item_state (subject_type, changed_at desc);
+
+-- ─────────────────────────────────────────────────────────────
+-- 2. 状态合法性约束（每类型一套，互不干扰）
+-- ─────────────────────────────────────────────────────────────
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'item_state_conv_state_valid') then
+    alter table mem.item_state add constraint item_state_conv_state_valid check (
+      subject_type <> 'conv' or state in
+        ('new','extracted','queued','done','merged','triaged_skip','stale')
+    );
+  end if;
+
+  if not exists (select 1 from pg_constraint where conname = 'item_state_doc_state_valid') then
+    alter table mem.item_state add constraint item_state_doc_state_valid check (
+      subject_type <> 'doc' or state in
+        ('new','superseded','outdated','archived')
+    );
+  end if;
+
+  if not exists (select 1 from pg_constraint where conname = 'item_state_prompt_state_valid') then
+    alter table mem.item_state add constraint item_state_prompt_state_valid check (
+      subject_type <> 'prompt' or state in ('new','draft','deprecated')
+    );
+  end if;
+
+  if not exists (select 1 from pg_constraint where conname = 'item_state_skip_requires_reason') then
+    -- 旁路状态必须写原因，否则审计时看不出「为什么判它没价值」
+    alter table mem.item_state add constraint item_state_skip_requires_reason check (
+      state not in ('triaged_skip','stale')
+      or (reason is not null and length(btrim(reason)) > 0)
+    );
+  end if;
+end $$;
+
+-- ─────────────────────────────────────────────────────────────
+-- 3. 防双源：本表 owns_states 与原表状态列互斥
+--    owns_states 里出现的取值，原表（task_board.col / queue_item.status ...）不许再用。
+-- ─────────────────────────────────────────────────────────────
+create table if not exists mem.item_state_boundary_guard (
+  subject_type text primary key,
+  owns_states  text[] not null
+);
+
+insert into mem.item_state_boundary_guard (subject_type, owns_states) values
+  ('conv',        '{new,triaged_skip,extracted,queued,done,merged,stale}'),
+  ('doc',         '{superseded,outdated,archived}'),
+  ('prompt',      '{draft,deprecated}')
+on conflict (subject_type) do update
+  set owns_states = excluded.owns_states;
+
+-- ─────────────────────────────────────────────────────────────
+-- 4. 回填（关键！不做回填则每个查询都要 coalesce 兜底，回填后可去掉）
+--    只插 state='new' 的占位行，不改任何既有行。已存在的不动。
+-- ─────────────────────────────────────────────────────────────
+--    mem.doc 主键是 path（不是 id），conv 主键是 id。
+--
+--    changed_at 回指素材本身的 updated_at（不是 now()）：
+--    否则 8355 行全落今天，每日脚本算出的「停留天数」恒为 0，SLA 逾期永不触发，
+--    等于台账没有时效。回填历史行 = 让停留天数从素材最后变更日起真实起算。
+insert into mem.item_state (subject_type, subject_id, state, changed_at, changed_by)
+select 'conv', id::text, 'new', coalesce(updated_at, created_at, now()), 'backfill-20261130'
+from mem.conv
+on conflict (subject_type, subject_id) do nothing;
+
+insert into mem.item_state (subject_type, subject_id, state, changed_at, changed_by)
+select 'doc', path, 'new', coalesce(updated_at, now()), 'backfill-20261130'
+from mem.doc
+on conflict (subject_type, subject_id) do nothing;
+
+-- ── migrations/2026-11-30-session-sync.sql ──
+-- Paseo / Pi 会话采集：conv 元数据列（2026-11-30）
+-- 出处：docs/ops/consolidation-plan-20261129.md 第 4 步（采集适配器迁入 zhishu repo）
+--       ask-96d8ed66a3（看板卡 90，用户 2026-11-30 拍板选 A）
+--
+-- 游标不新建表：库里已有 mem.sync_state(name, cursor, updated_at)，
+-- 采集脚本按 name='pi' / 'paseo' 复用同一张表（cursor 存毫秒时间戳的字符串）。
+
+-- Paseo 卡片要挂 provider / 底层正文会话 id / 状态，mem.conv 原本没有承载列。
+-- 只加列与索引，不动既有行（既有行 meta 默认 '{}'）。
+alter table mem.conv add column if not exists meta jsonb not null default '{}'::jsonb;
+
+create index if not exists conv_meta_gin
+  on mem.conv using gin (meta jsonb_path_ops);
+
+-- ── migrations/2026-12-01-apikey-plain.sql ──
+-- 2026-12-01 用户定：API key 收归页面管理 + 强制鉴权（MEM_REQUIRE_KEY=1）。
+-- ① note：页面生成 key 时可写备注（用途、给哪个智能体）。
+-- ② key_plain：新 key 的明文入库，供 #mcp 页眼睛按钮查看；老 key 只有哈希，查看显示「未存明文」。
+-- 安全代价（已向用户说明）：明文在库里，能连库就能看 key；本服务只绑 loopback，收益大于代价。
+alter table mem.api_key add column if not exists note text not null default '';
+alter table mem.api_key add column if not exists key_plain text;
+
+-- ── migrations/2026-12-01-collab-channel.sql ──
+-- 2026-12-01 任务通道指派：允许任务直接指定「谁 + 哪个模型」开工
+-- 例：want_ai=paseo-pi、want_model=xing4.1-preview。留空则按能力/顺序自动选。
+ALTER TABLE mem.collab_task ADD COLUMN IF NOT EXISTS want_ai text NOT NULL DEFAULT '';
+ALTER TABLE mem.collab_task ADD COLUMN IF NOT EXISTS want_model text NOT NULL DEFAULT '';
+COMMENT ON COLUMN mem.collab_task.want_ai IS '指定承接 AI（ai_roster.id）；空=自动派单';
+COMMENT ON COLUMN mem.collab_task.want_model IS '指定模型通道（llm_model.model_id）；仅记录与交接用';
+
+-- ── migrations/2026-12-01-collab-task.sql ──
+-- 2026-12-01 用户定：多 AI 协作指挥台第二批——抗卡死 + 会救援。
+-- 目标：把「派单/认领/心跳/超时改派/SOS/救援」从一次性动作升级为可追踪的任务与事件流。
+--
+-- 两张新表（mem schema，均带 user_id，幂等）：
+--   mem.collab_task  协作任务：自动主控派单的最小工作单元（含心跳与重派次数）
+--   mem.collab_event 事件流：dispatch/claim/heartbeat/handoff/timeout/reassign/sos/ack/rescue/escalate
+--
+-- 执行前需用户批红；回滚见 2026-12-01-collab-task-rollback.sql。
+-- 任务与看板的关系：parent_card 冗余指向 mem.task_board.id，双向可对照（不建外键，避免锁竞争）。
+
+-- ── 1) 协作任务 ─────────────────────────────────────────────────────────────
+create table if not exists mem.collab_task (
+    id           text primary key,                         -- t-<yyyymmdd>-<rand>
+    user_id      text        not null default 'owner',
+    title        text        not null,
+    kind         text        not null default 'task',       -- task | rescue
+    capability   text        not null default '',          -- 需求能力标签，供派单匹配
+    requirement  text        not null default '',
+    state        text        not null default 'pending',   -- pending|dispatched|claimed|running|done|failed|reassigned|escalated|cancelled
+    ai_id        text        not null default '',          -- 当前承接 AI
+    attempt      integer     not null default 0,
+    max_attempt  integer     not null default 2,           -- 同一任务最多改派 2 次（沿用「两次即止」铁律）
+    heartbeat_at timestamptz,                              -- 最后一次心跳
+    claimed_at   timestamptz,
+    finished_at  timestamptz,
+    fail_code    text        not null default '',          -- timeout | handoff | crash
+    fail_msg     text        not null default '',
+    anchor       text        not null default '',          -- 完成证据（文件:行号 / session / 命令原文）
+    parent_card  text        not null default '',          -- 关联 mem.task_board.id
+    created_at   timestamptz not null default now(),
+    updated_at   timestamptz not null default now()
+);
+
+alter table mem.collab_task drop constraint if exists collab_task_state_ck;
+alter table mem.collab_task add constraint collab_task_state_ck
+    check (state in ('pending','dispatched','claimed','running','done','failed','reassigned','escalated','cancelled'));
+alter table mem.collab_task drop constraint if exists collab_task_kind_ck;
+alter table mem.collab_task add constraint collab_task_kind_ck
+    check (kind in ('task','rescue'));
+
+create index if not exists idx_collab_task_state on mem.collab_task (user_id, state);
+create index if not exists idx_collab_task_hb on mem.collab_task (heartbeat_at);
+
+comment on table mem.collab_task is
+'2026-12-01 多AI协作：协作任务（自动主控派单/心跳/超时改派）';
+
+-- ── 2) 事件流 ───────────────────────────────────────────────────────────────
+create table if not exists mem.collab_event (
+    id       bigserial primary key,
+    user_id  text        not null default 'owner',
+    ts       timestamptz not null default now(),
+    type     text        not null,                          -- dispatch|claim|heartbeat|handoff|timeout|reassign|sos|ack|ruling|rescue_start|rescue_done|escalate|note
+    from_ai  text        not null default '',
+    to_ai    text        not null default '',
+    task_id  text        not null default '',
+    payload  jsonb       not null default '{}'::jsonb
+);
+
+alter table mem.collab_event drop constraint if exists collab_event_type_ck;
+alter table mem.collab_event add constraint collab_event_type_ck
+    check (type in ('dispatch','claim','heartbeat','handoff','timeout','reassign','sos','ack','ruling',
+                    'rescue_start','rescue_done','escalate','note',
+                    'blocked','claim_forced','dispatch_forced','timeout_skip'));
+
+create index if not exists idx_collab_event_ts on mem.collab_event (user_id, ts desc);
+create index if not exists idx_collab_event_task on mem.collab_event (task_id);
+
+comment on table mem.collab_event is
+'2026-12-01 多AI协作：事件流（谁派的、谁接的、何时 SOS/救援/升级）';
+
+
+select 'collab_task' as t, count(*) from information_schema.tables
+ where table_schema='mem' and table_name='collab_task'
+union all select 'collab_event', count(*) from information_schema.tables
+ where table_schema='mem' and table_name='collab_event';
+
+-- ── migrations/2026-12-01-collab.sql ──
+-- 2026-12-01 用户定：多 AI 协作指挥台落地第一步。
+-- 目标：把「AI 画像与优先级 / 动作黑白名单 / 系统通知」从口头约定升级为库内真源 + 面板在线维护。
+--
+-- 三张新表（均 mem schema，均带 user_id，全部幂等）：
+--   mem.sys_message     系统通知：AI/探针/人都能写；面板打开时把未读且 modal 的弹模态框
+--   mem.ai_roster       AI 工具画像：模型/优缺点/场景/是否免费/优先级顺序/健康/当前任务
+--   mem.allow_deny_rule 动作黑白名单：派单器与探针在动手前查它决定 allow / deny / ask
+--
+-- 执行前需用户批红；回滚见 2026-12-01-collab-rollback.sql。
+-- 说明：新表直接把 user_id 建进 create table（无历史数据要兼容，不走 skill.sql 的事后 add column 套路）。
+
+-- ── 1) 系统通知 ─────────────────────────────────────────────────────────────
+create table if not exists mem.sys_message (
+    id          bigserial primary key,
+    user_id     text        not null default 'owner',
+    level       text        not null default 'info',        -- info | warn | critical
+    title       text        not null,
+    body        text        not null default '',
+    source      text        not null default '',            -- 谁发的：catpaw / probe / paseo / owner
+    active      boolean     not null default true,          -- 失效即不再展示（软删）
+    modal       boolean     not null default false,         -- 打开面板是否弹模态框（重要通知才 true）
+    acked       boolean     not null default false,         -- 已被确认
+    acked_at    timestamptz,
+    acked_by    text        not null default '',
+    expires_at  timestamptz,                                -- 到期不再弹；空=长期有效
+    created_at  timestamptz not null default now()
+);
+
+alter table mem.sys_message drop constraint if exists sys_message_level_ck;
+alter table mem.sys_message add constraint sys_message_level_ck
+    check (level in ('info','warn','critical'));
+
+create index if not exists idx_sys_message_inbox
+    on mem.sys_message (user_id, active, acked, created_at desc);
+create index if not exists idx_sys_message_modal
+    on mem.sys_message (user_id, active, modal, acked)
+    where modal = true;
+
+comment on table mem.sys_message is
+'2026-12-01 多AI协作：系统通知（AI/探针写，面板打开弹未读 modal 消息）';
+
+-- ── 2) AI 工具画像与优先级 ───────────────────────────────────────────────────
+create table if not exists mem.ai_roster (
+    id              text primary key,                       -- catpaw / workbuddy / trae-cn / paseo-pi / opencode ...
+    user_id         text        not null default 'owner',
+    name            text        not null,                   -- 展示名
+    model           text        not null default '',       -- 当前模型
+    vendor          text        not null default '',       -- 厂商/来源：meituan / local / bytedance ...
+    pros            text        not null default '',       -- 优点
+    cons            text        not null default '',       -- 缺点
+    scenarios       text        not null default '',       -- 适合场景
+    capabilities    jsonb       not null default '[]'::jsonb, -- 能力标签：["doc-batch","code","browser"]
+    entrypoint      text        not null default '',       -- 调用入口：cli / daemon:port / ide
+    is_free         boolean     not null default false,    -- 是否免费/本地
+    is_preferred    boolean     not null default false,    -- 同等条件是否优先
+    preferred_order integer     not null default 100,      -- 派单顺序，小的先用
+    enabled         boolean     not null default true,     -- 停用即不参与派单
+    role            text        not null default 'worker', -- worker(执行) / arbiter(可仲裁) / human(仅人工)
+    health_status   text        not null default 'unknown',-- ok / degraded / down / unknown
+    health_note     text        not null default '',
+    last_health_at  timestamptz,
+    current_task_id text        not null default '',       -- 冗余指向 mem.task_board.id，便于一屏看
+    meta            jsonb       not null default '{}'::jsonb,
+    created_at      timestamptz not null default now(),
+    updated_at      timestamptz not null default now()
+);
+
+alter table mem.ai_roster drop constraint if exists ai_roster_role_ck;
+alter table mem.ai_roster add constraint ai_roster_role_ck
+    check (role in ('worker','arbiter','human'));
+alter table mem.ai_roster drop constraint if exists ai_roster_health_ck;
+alter table mem.ai_roster add constraint ai_roster_health_ck
+    check (health_status in ('ok','degraded','down','unknown'));
+
+create index if not exists idx_ai_roster_dispatch
+    on mem.ai_roster (user_id, enabled, preferred_order);
+
+comment on table mem.ai_roster is
+'2026-12-01 多AI协作：AI 工具画像 + 派单优先级（自动主控的数据基础）';
+
+-- 初始画像种子：本机在跑的几家，owner 可在线改。
+insert into mem.ai_roster (id, name, model, vendor, pros, cons, scenarios, capabilities,
+                           entrypoint, is_free, preferred_order, role, health_status)
+values
+ ('catpaw',   '妙手 CatPaw',      '待采集', 'meituan', '编排/文档/浏览器/automation/MCP 齐全，可调度宿主能力', '长跑需拆任务', '总指挥候选、看板、文档产出、跨工具编排', '["orchestrate","doc","browser","mcp"]', 'paw cli + MCP', false, 10, 'arbiter', 'unknown'),
+ ('workbuddy','WorkBuddy',        '待采集', 'meituan', '全功能桌面 Agent，有 cli-env/connectors/审计日志', '待摸底', '独立子任务、后台长任务', '["desktop","long-task"]', 'cli(待确认)', false, 20, 'worker',  'unknown'),
+ ('trae-cn',  'Trae CN',          '待采集', 'bytedance', 'IDE 内代码上下文强', '绑定 IDE', '代码修改、仓库级重构', '["code","repo"]', 'ide/plugin', true,  30, 'worker',  'unknown'),
+ ('paseo-pi', 'Paseo + pi',       'swift-1.5-iq3_xxs', 'local', '本地、隐私、模型已调优(64K)', '单槽串行易堵，长上下文敏感', '文档批处理、标注、本地推理', '["doc-batch","label","local-llm"]', 'daemon 127.0.0.1:6767', true, 40, 'worker', 'ok'),
+ ('opencode', 'opencode(-cli)',   '待采集', 'opencode', '终端编码 Agent，已在跑', '单进程长任务风险', '代码任务、脚本', '["code","script"]', 'cli', false, 50, 'worker', 'unknown')
+on conflict (id) do nothing;
+
+-- ── 3) 动作黑白名单 ─────────────────────────────────────────────────────────
+create table if not exists mem.allow_deny_rule (
+    id          bigserial primary key,
+    user_id     text        not null default 'owner',
+    effect      text        not null default 'deny',        -- allow(白) | deny(黑)
+    scope       text        not null default 'action',      -- action | command | path | tool | domain
+    pattern     text        not null,                       -- 匹配目标，如 launch-swift-fast.ps1
+    match       text        not null default 'glob',        -- exact | prefix | glob | regex
+    ai_id       text        not null default '',           -- 适用哪个 AI；空=全体
+    reason      text        not null default '',           -- 为什么允许/禁止（给后来人和 AI 看）
+    enabled     boolean     not null default true,
+    created_at  timestamptz not null default now(),
+    updated_at  timestamptz not null default now()
+);
+
+alter table mem.allow_deny_rule drop constraint if exists allow_deny_effect_ck;
+alter table mem.allow_deny_rule add constraint allow_deny_effect_ck
+    check (effect in ('allow','deny'));
+alter table mem.allow_deny_rule drop constraint if exists allow_deny_scope_ck;
+alter table mem.allow_deny_rule add constraint allow_deny_scope_ck
+    check (scope in ('action','command','path','tool','domain'));
+alter table mem.allow_deny_rule drop constraint if exists allow_deny_match_ck;
+alter table mem.allow_deny_rule add constraint allow_deny_match_ck
+    check (match in ('exact','prefix','glob','regex'));
+
+create index if not exists idx_allow_deny_lookup
+    on mem.allow_deny_rule (user_id, enabled, scope, effect);
+
+comment on table mem.allow_deny_rule is
+'2026-12-01 多AI协作：动作黑白名单，authorize() 在动手前判定 allow/deny/ask';
+
+-- 默认种子（用户已定的两条边界；其余留待在线维护）：
+--   恢复类动作（重启 Strata）默认自动放行；删除类一律不放行（转人工确认）。
+insert into mem.allow_deny_rule (effect, scope, pattern, match, ai_id, reason) values
+ ('allow', 'command', 'launch-swift-fast.ps1', 'glob', '', '用户 2026-12-01 定：Strata 恢复默认自动'),
+ ('deny',  'action',  'delete',                'prefix','', '删除类动作一律先问，不自动执行')
+on conflict do nothing;
+
+
+-- 复核（跑完自查，输出应见 3 张表 + 5 条画像 + 2 条名单）
+select 'sys_message' as t, count(*) from information_schema.tables
+ where table_schema='mem' and table_name='sys_message'
+union all select 'ai_roster', count(*) from information_schema.tables
+ where table_schema='mem' and table_name='ai_roster'
+union all select 'allow_deny_rule', count(*) from information_schema.tables
+ where table_schema='mem' and table_name='allow_deny_rule';
+select id, name, preferred_order, enabled from mem.ai_roster order by preferred_order;
+select effect, scope, pattern, match, ai_id from mem.allow_deny_rule order by id;
+
+-- ── migrations/2026-12-01-org-supply.sql ──
+-- 2026-12-01 多 AI 组织体系 · 供应商/模型/岗位/任职 + 任务交底包（用户拍板「全部执行」）
+-- 原则：ai_tool 不新建表（复用 ai_roster，仅加 tool_type/base_url）；密钥入库但全链路掩码。
+-- 全部 if not exists / drop+add，可重复执行；回滚见同目录 -rollback.sql。
+
+
+-- ── 1. 供应商（七牛/腾讯/阿里云/opencode…）─────────────────────────────────
+CREATE TABLE IF NOT EXISTS mem.llm_vendor (
+  id              text PRIMARY KEY,
+  user_id         text NOT NULL DEFAULT 'owner',
+  vendor_key      text NOT NULL,
+  name            text NOT NULL DEFAULT '',
+  base_url        text NOT NULL,
+  auth_style      text NOT NULL DEFAULT 'bearer',
+  api_key         text NOT NULL DEFAULT '',          -- 原文；接口/页面只回 mask
+  is_free         boolean NOT NULL DEFAULT false,
+  priority_order  integer NOT NULL DEFAULT 100,
+  status          text NOT NULL DEFAULT 'active',
+  last_sync_at    timestamptz,
+  last_error      text NOT NULL DEFAULT '',
+  meta            jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  updated_at      timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, vendor_key)
+);
+ALTER TABLE mem.llm_vendor DROP CONSTRAINT IF EXISTS llm_vendor_status_ck;
+ALTER TABLE mem.llm_vendor ADD CONSTRAINT llm_vendor_status_ck
+  CHECK (status IN ('active','paused','error'));
+COMMENT ON COLUMN mem.llm_vendor.api_key IS '明文存储（MVP），对外一律掩码，日志禁回显';
+COMMENT ON COLUMN mem.llm_vendor.auth_style IS 'bearer | header';
+
+-- ── 2. 模型（由供应商 base_url+/models 同步）──────────────────────────────
+CREATE TABLE IF NOT EXISTS mem.llm_model (
+  id                text PRIMARY KEY,
+  user_id           text NOT NULL DEFAULT 'owner',
+  vendor_id         text NOT NULL REFERENCES mem.llm_vendor(id) ON DELETE CASCADE,
+  model_id          text NOT NULL,                   -- 如 qiniu/conatus-free
+  label             text NOT NULL DEFAULT '',
+  context_len       integer NOT NULL DEFAULT 0,
+  max_output        integer NOT NULL DEFAULT 0,
+  input_modalities  jsonb NOT NULL DEFAULT '["text"]'::jsonb,
+  output_modalities jsonb NOT NULL DEFAULT '["text"]'::jsonb,
+  is_free           boolean NOT NULL DEFAULT false,
+  is_preferred      boolean NOT NULL DEFAULT false,
+  priority_order    integer NOT NULL DEFAULT 100,
+  enabled           boolean NOT NULL DEFAULT true,
+  service_status    text NOT NULL DEFAULT '',
+  description       text NOT NULL DEFAULT '',
+  capabilities      jsonb NOT NULL DEFAULT '[]'::jsonb,
+  synced_at         timestamptz,
+  meta              jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  updated_at        timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, vendor_id, model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_llm_model_pick ON mem.llm_model (user_id, enabled, is_free, priority_order);
+CREATE INDEX IF NOT EXISTS idx_llm_model_vendor ON mem.llm_model (vendor_id);
+
+-- ── 3. 岗位（总裁/复盘员…）─────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS mem.org_post (
+  id             text PRIMARY KEY,
+  user_id        text NOT NULL DEFAULT 'owner',
+  post_key       text NOT NULL,                      -- president | reviewer | ops …
+  title          text NOT NULL DEFAULT '',
+  description     text NOT NULL DEFAULT '',
+  do_rules       text NOT NULL DEFAULT '',
+  dont_rules     text NOT NULL DEFAULT '',
+  rule_refs      jsonb NOT NULL DEFAULT '[]'::jsonb, -- 关联 rule/redline ids/topics
+  plan_refs      jsonb NOT NULL DEFAULT '[]'::jsonb, -- 方案文档锚点
+  context_pack   jsonb NOT NULL DEFAULT '{}'::jsonb, -- 常驻背景/术语/约束（0 上下文注入）
+  deliverable_spec text NOT NULL DEFAULT '',         -- 产出什么算合格
+  status         text NOT NULL DEFAULT 'active',
+  created_at     timestamptz NOT NULL DEFAULT now(),
+  updated_at     timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, post_key)
+);
+ALTER TABLE mem.org_post DROP CONSTRAINT IF EXISTS org_post_status_ck;
+ALTER TABLE mem.org_post ADD CONSTRAINT org_post_status_ck
+  CHECK (status IN ('active','idle','archived'));
+
+-- ── 4. 岗位任职（换人留痕：今天 Strata+OpenCode，后天 pi…）─────────────────
+CREATE TABLE IF NOT EXISTS mem.org_post_holder (
+  id            bigserial PRIMARY KEY,
+  user_id       text NOT NULL DEFAULT 'owner',
+  post_id       text NOT NULL REFERENCES mem.org_post(id) ON DELETE CASCADE,
+  roster_id     text NOT NULL DEFAULT '',            -- 由哪个 ai_roster 担任
+  provider_desc text NOT NULL DEFAULT '',            -- 如 Strata:18500 + opencode-cli
+  started_at    timestamptz NOT NULL DEFAULT now(),
+  ended_at      timestamptz,
+  switch_reason text NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_org_holder_now ON mem.org_post_holder (user_id, post_id, ended_at);
+COMMENT ON TABLE mem.org_post_holder IS '现任=ended_at IS NULL；换人=旧行补 ended_at + 新行';
+
+-- ── 5. 任务交底包（0 上下文可执行）+ 截止期 ────────────────────────────────
+ALTER TABLE mem.collab_task ADD COLUMN IF NOT EXISTS brief jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE mem.collab_task ADD COLUMN IF NOT EXISTS deadline timestamptz;
+COMMENT ON COLUMN mem.collab_task.brief IS '{background,constraints[],do[],dont[],acceptance[],acceptance_check,handoff_hint,review_by}';
+
+-- ── 6. ai_roster 扩展：工具形态 + 接入地址 + 复盘角色 ───────────────────────
+ALTER TABLE mem.ai_roster ADD COLUMN IF NOT EXISTS tool_type text NOT NULL DEFAULT 'agent';
+ALTER TABLE mem.ai_roster ADD COLUMN IF NOT EXISTS base_url text NOT NULL DEFAULT '';
+ALTER TABLE mem.ai_roster DROP CONSTRAINT IF EXISTS ai_roster_role_ck;
+ALTER TABLE mem.ai_roster ADD CONSTRAINT ai_roster_role_ck
+  CHECK (role IN ('worker','arbiter','human','reviewer'));
+
+-- ── 7. 种子：两个岗位 + 初始任职（key 不落库，供应商由 tools/vendor_sync.py 灌入）──
+INSERT INTO mem.org_post (id, user_id, post_key, title, description, do_rules, dont_rules, rule_refs, plan_refs, context_pack, deliverable_spec, status)
+VALUES
+ ('post-president','owner','president','总监（总裁）',
+  '把零碎思路拆成 决策+方案+可执行小任务，对全局结果负责，不亲自做具体执行',
+  '只做拆解/决策/派单/验收标准制定；产出必须能让 0 上下文的小模型直接开工',
+  '不写具体代码/不做长任务；不越过白黑名单授权边界；不代替用户拍板红线事项',
+  '["TABLE_REUSE_FIRST","REDLINE改代码五确认","跑批两次即止"]',
+  '["desk_default_workspace/多AI协作指挥台-方案.md","desk_default_workspace/多AI组织体系-方案.md"]',
+  '{"背景":"智枢记忆+协作指挥台已上线；术语:交底包=任务自带的背景/约束/验收;红线:删/重启共享系统须名单放行"}',
+  'decision(带anchor) + 方案文档 + collab_task[](含brief)', 'active'),
+ ('post-reviewer','owner','reviewer','复盘员',
+  '对照 brief 验收每个任务，未完成要查因、给补救与改派建议，出复盘报告',
+  '逐项核对 acceptance；写 postmortem/growth；给「怎么救这个 AI」的具体动作',
+  '不改动业务代码；不替执行 AI 收尾；不复盘已达标任务',
+  '["REDLINE踩坑必沉淀","汇报表述铁律"]', '[]',
+  '{"飞轮":"失败→postmortem→rule/growth→下次任务 brief 引用"}',
+  '复盘报告 + 补救动作 + 是否重派结论', 'active')
+ON CONFLICT (user_id, post_key) DO NOTHING;
+
+INSERT INTO mem.org_post_holder (user_id, post_id, roster_id, provider_desc, switch_reason)
+VALUES ('owner','post-president','opencode','Strata :18500 + opencode-cli','初始配置：用户拍板「本地 Strata api + OpenCode」先当总监')
+ON CONFLICT DO NOTHING;
+INSERT INTO mem.org_post_holder (user_id, post_id, roster_id, provider_desc, switch_reason)
+VALUES ('owner','post-reviewer','catpaw','妙手 CatPaw + Strata 本地','初始配置：复盘验收')
+ON CONFLICT DO NOTHING;
+
+-- ── migrations/2026-12-01-skill.sql ──
+-- 2026-12-01 用户定：AI 时代 skill 是很核心的东西，值得单独建表管理。
+-- 目标：skill 从「本地文件目录」升级为「数据库真源 + 元数据 + 审计 + 命中记录 + 按需加载」。
+--
+-- 设计：沿用库内既有双表套路（preset_registry 注册表 + mem.doc 正文）。
+--   mem.skill   —— 注册表/元数据（列表筛选、命中统计、gate 注入优先级）
+--   mem.doc     —— 正文（kind='skill'，复用版本历史 + 全文搜索）
+--   mem.skill_hit —— 每次被 gate/MCP 加载的命中记录，供复盘（哪些常命中、哪些从没命中）
+--
+-- 幂等：全部 if not exists / add column if not exists。执行需用户批红。
+
+create table if not exists mem.skill (
+    id            text primary key,              -- 业务主键，如 mcode/agent-brief
+    title         text not null,                 -- 展示标题
+    description   text not null default '',      -- 一句话：它是干什么的（召回用）
+    when_to_use   text not null default '',      -- 适合场景
+    when_not      text not null default '',      -- 不适合场景（边界，防误用）
+    category      text not null default '',      -- 分类：审查类/上下文类/会话类/需求类/工程类/工具类
+    tags          jsonb not null default '[]'::jsonb,  -- 标签：["证据阶梯","两次法则"]
+    source        text not null default '',      -- 来源：mcode-stack / local / manual
+    ref           text not null default '',      -- 指向 mem.doc.path（正文真源）
+    priority      int  not null default 50,      -- 0-100，越大越靠前；skill 默认 50
+    pinned        boolean not null default false,-- 无条件置顶（慎用，默认 false）
+    enabled       boolean not null default true, -- 停用即不再被检索/注入
+    version       int  not null default 1,       -- 内容版本（正文改一次 +1）
+    hit_count     bigint not null default 0,     -- 累计命中次数（冗余计数，复盘用）
+    last_hit_at   timestamptz,
+    note          text not null default '',
+    created_at    timestamptz not null default now(),
+    updated_at    timestamptz not null default now()
+);
+
+-- user_id 放最后单独 add column，兼容「先建表后加列」的幂等套路（同 apikey-plain.sql）。
+alter table mem.skill add column if not exists user_id text not null default 'owner';
+
+create index if not exists idx_skill_user_enabled on mem.skill (user_id, enabled);
+create index if not exists idx_skill_category     on mem.skill (category);
+create index if not exists idx_skill_tags_gin     on mem.skill using gin (tags);
+
+-- 命中审计：skill 被「检索命中但没展开」与「真正加载（gate/MCP skill_get）」都记，action 区分。
+create table if not exists mem.skill_hit (
+    id            bigint generated by default as identity primary key,
+    skill_id      text not null,                 -- mem.skill.id
+    action        text not null,                 -- recall=检索命中 / load=真正加载 / gate=gate注入
+    query         text not null default '',       -- 触发召回的 query（复盘：什么场景在找它）
+    query_hash    text not null default '',
+    source        text not null default '',       -- mcp / panel / gate / import
+    conversation_id text not null default '',
+    project       text not null default '',
+    ok            boolean not null default true,  -- 是否被采纳（展开/采用）
+    created_at    timestamptz not null default now()
+);
+
+create index if not exists idx_skill_hit_skill on mem.skill_hit (skill_id, created_at desc);
+create index if not exists idx_skill_hit_created on mem.skill_hit (created_at desc);
+
+-- mem.doc 正文复用：skill 正文存 path=skills/<id>.md，kind='skill'。
+-- doc 表本身无 category/tags/priority，全部落在 mem.skill 注册表里，两者用 ref 关联。
+-- 为支持「正文改动自动升 version」，这里只登记 kind 是既有值，无需改 doc 表结构。;
+
+-- ── migrations/2026-12-02-conv-message-archive.sql ──
+-- 智枢记忆：聊天原文冷热分层（热表 mem.conv_message 只留约 14 天，超期原文原子搬到 back.conv_message）
+--
+-- 背景：聊天原文全量热留 mem.conv_message（实测 232,877 行 / 626MB，近 30 天增 165,418 行），
+--       整库 894MB，无归档、无生命周期。本迁移只建结构；数据搬迁由
+--       tools/archive_conv_message.py 分批原子执行（WITH moved AS (DELETE ... RETURNING *)
+--       INSERT INTO back...），不在 DDL 里搬数据。
+--
+-- 幂等：全部 if not exists / or replace，可重复执行。
+-- 库：仅本地 docker（zhishu-mem-pg / db=mem）；执行时 --dsn 显式指向本地。
+
+create schema if not exists back;
+
+-- 冷表：列与默认值与热表逐列一致（LIKE INCLUDING DEFAULTS）；
+-- 不抄热表的 pkey / conv_idx / created_idx（冷数据只用于按会话回查原文，
+-- 另建一个小索引 (conversation_id, seq) 足够）。
+create table if not exists back.conv_message (like mem.conv_message including defaults);
+
+create index if not exists back_conv_message_conv_seq_idx
+  on back.conv_message (conversation_id, seq);
+
+-- 读取视图：回查原文（conv_get / conv_search / 审计 / 面板）统一走它；
+-- 写入路径（ingest / sync / import_*）仍只写热表；同步游标保持热表语义。
+create or replace view mem.conv_message_all as
+select * from mem.conv_message
+union all
+select * from back.conv_message;
+
+-- ── migrations/2026-12-02-flow-model.sql ──
+-- 2026-12-02 flow model: mem.flow_process/flow_node/flow_edge (t-20261202-808f66)
+-- Nodes carry source (origin doc/decision); first instance = multi-ai-nightly (migrated node-by-node).
+
+create table if not exists mem.flow_process (
+    id          text primary key,
+    user_id     text not null default 'owner',
+    title       text not null,
+    description text not null default '',
+    status      text not null default 'active',
+    owner_post  text not null default '',
+    source_doc  text not null default '',
+    updated_at  timestamptz not null default now()
+);
+
+create table if not exists mem.flow_node (
+    id         bigserial primary key,
+    flow_id    text not null references mem.flow_process(id),
+    seq        integer not null,
+    title      text not null,
+    executor   text not null default '',
+    gate       text not null default '',
+    artifact   text not null default '',
+    status     text not null default 'pending',
+    source     text not null default '',
+    updated_at timestamptz not null default now(),
+    unique (flow_id, seq)
+);
+
+create table if not exists mem.flow_edge (
+    id         bigserial primary key,
+    flow_id    text not null references mem.flow_process(id),
+    from_seq   integer not null,
+    to_seq     integer not null,
+    relation   text not null default 'flow_next',
+    note       text not null default '',
+    updated_at timestamptz not null default now()
+);
+
+alter table mem.flow_process add constraint flow_process_status_ck
+  check (status in ('active','paused','archived'));
+alter table mem.flow_edge add constraint flow_edge_rel_ck
+  check (relation in ('flow_next','flow_branch','flow_loop'));
+
+create index if not exists idx_flow_node_flow on mem.flow_node (flow_id, seq);
+create index if not exists idx_flow_edge_flow on mem.flow_edge (flow_id);
+
+-- first instance: multi-ai-nightly (逐节点录入，来源 flows/multi-ai-nightly.md / docs/ops/ai-session-orchestration-20261130.md §5)
+insert into mem.flow_process (id, title, description, status, owner_post, source_doc)
+values ('flow:multi-ai-nightly', '多 AI 夜间协同流转', '夜间无人值守：思路拆卡→派工→本地单槽执行→看门狗→独立验收→日报交接',
+        'active', 'arbiter', 'flows/multi-ai-nightly.md')
+on conflict (id) do nothing;
+
+insert into mem.flow_node (flow_id, seq, title, executor, gate, artifact, status, source) values
+('flow:multi-ai-nightly', 1, '人写思路与验收', '人', '无（人主动）', 'task_board 思路卡', 'done', 'docs/ops/ai-session-orchestration-20261130.md §5'),
+('flow:multi-ai-nightly', 2, 'AI 自动拆分方案/任务/请示', '远端 WorkBuddy+混元', 'decide 夜间跳过', 'task_board 子卡 + split 留痕', 'active', 'docs/ops/ai-session-orchestration-20261130.md §5'),
+('flow:multi-ai-nightly', 3, '派工：方案/看门狗给远端，批处理给本地', '调度器', '本地单槽排队', 'running 卡 + owner/watcher', 'active', 'docs/ops/ai-session-orchestration-20261130.md §5'),
+('flow:multi-ai-nightly', 4, '本地单槽顺序执行', '本地 Paseo+Pi+Strata', '空闲才发(/metrics)', '产物路径 + 锁', 'active', 'docs/ops/ai-session-orchestration-20261130.md §5'),
+('flow:multi-ai-nightly', 5, '看门狗巡检心跳/产物/卡状态', '远端 WorkBuddy+混元', '只写事故不重启', '事故卡 / 心跳', 'active', 'docs/ops/ai-session-orchestration-20261130.md §5'),
+('flow:multi-ai-nightly', 6, '独立验收，结论写回', 'watcher 会话', 'accept', 'accept_result 写回', 'active', 'docs/ops/ai-session-orchestration-20261130.md §5'),
+('flow:multi-ai-nightly', 7, '日报 + 下一条动作 + 交接', '远端 WorkBuddy+混元', '无 next_action 不归档', 'daily md + next_action', 'active', 'docs/ops/ai-session-orchestration-20261130.md §5')
+on conflict (flow_id, seq) do nothing;
+
+insert into mem.flow_edge (flow_id, from_seq, to_seq, relation, note) values
+('flow:multi-ai-nightly', 1, 2, 'flow_next', ''),
+('flow:multi-ai-nightly', 2, 3, 'flow_next', ''),
+('flow:multi-ai-nightly', 3, 4, 'flow_next', ''),
+('flow:multi-ai-nightly', 4, 5, 'flow_next', ''),
+('flow:multi-ai-nightly', 5, 6, 'flow_next', ''),
+('flow:multi-ai-nightly', 6, 7, 'flow_next', ''),
+('flow:multi-ai-nightly', 5, 4, 'flow_branch', '故障回路：看门狗发现问题回到本地执行')
+on conflict do nothing;
+
+-- bind arbiter default flow
+alter table mem.ai_roster add column if not exists default_flow_id text not null default '';
+update mem.ai_roster set default_flow_id='flow:multi-ai-nightly', updated_at=now() where id='catpaw';
+
+
+select id, title, status, owner_post from mem.flow_process;
+
+-- ── migrations/2026-12-02-post-model.sql ──
+-- 2026-12-02 post model: ai_roster post fields + one-post-one-owner exclusivity (t-20261202-3905a3)
+--
+-- New columns (all with defaults; existing 5 identity rows stay compatible):
+--   post_title / duties / rules_refs(jsonb) / context_pack_path / handover_doc_path / exclusive
+--
+-- Exclusivity: partial unique index - at most one enabled+exclusive row per (user_id, role).
+-- Backfill included: catpaw = current arbiter (role=arbiter, exclusive=true).
+-- Idempotent: safe to re-run.
+
+alter table mem.ai_roster add column if not exists post_title text not null default '';
+alter table mem.ai_roster add column if not exists duties text not null default '';
+alter table mem.ai_roster add column if not exists rules_refs jsonb not null default '[]'::jsonb;
+alter table mem.ai_roster add column if not exists context_pack_path text not null default '';
+alter table mem.ai_roster add column if not exists handover_doc_path text not null default '';
+alter table mem.ai_roster add column if not exists exclusive boolean not null default false;
+
+update mem.ai_roster
+   set role = 'arbiter', exclusive = true, updated_at = now()
+ where id = 'catpaw';
+
+create unique index if not exists uq_ai_roster_exclusive_role
+  on mem.ai_roster (user_id, role)
+  where exclusive and enabled;
+
+
+select id, role, exclusive, enabled from mem.ai_roster order by id;
+
+-- ── migrations/2026-12-02-roi-model.sql ──
+-- 2026-12-02 ROI/four-quadrant model (t-20261202-a23843)
+-- Formula: roi_score = round(importance*2 + urgency*1.5, 1)
+-- quadrant: Q1 imp>=4&urg>=4; Q2 imp>=4&urg<4; Q3 imp<4&urg>=4; Q4 else
+-- Spec doc: cloud/owner/roi-model-20261202.md (mem.doc kind=spec)
+
+alter table mem.collab_task add column if not exists importance smallint not null default 3;
+alter table mem.collab_task add column if not exists urgency smallint not null default 3;
+alter table mem.collab_task add column if not exists roi_score numeric(4,1) not null default 9.0;
+alter table mem.collab_task add column if not exists quadrant text not null default 'Q4';
+
+alter table mem.task_board add column if not exists importance smallint not null default 3;
+alter table mem.task_board add column if not exists urgency smallint not null default 3;
+alter table mem.task_board add column if not exists roi_score numeric(4,1) not null default 9.0;
+alter table mem.task_board add column if not exists quadrant text not null default 'Q4';
+
+alter table mem.collab_task add constraint collab_task_quadrant_ck
+  check (quadrant in ('Q1','Q2','Q3','Q4'));
+alter table mem.task_board add constraint task_board_quadrant_ck
+  check (quadrant in ('Q1','Q2','Q3','Q4'));
+alter table mem.collab_task add constraint collab_task_imp_ck
+  check (importance between 1 and 5);
+alter table mem.collab_task add constraint collab_task_urg_ck
+  check (urgency between 1 and 5);
+
+create index if not exists idx_collab_task_roi
+  on mem.collab_task (user_id, roi_score desc);
+create index if not exists idx_task_board_roi
+  on mem.task_board (user_id, roi_score desc);
+
+-- ── migrations/2026-12-02-task-run-log.sql ──
+-- 2026-12-02 任务执行日志真源：mem.task_run_log + 状态机原子防重（t-20261202-6a183f）。
+--
+-- 目标：任何任务任意时刻可从日志回答「哪个模型/哪个AI/什么时间/执行方式/
+-- 完成了哪些/未完成哪些/验收结果」。claim/finish/heartbeat/handoff/timeout_sweep
+-- 全部联动写日志；claim 用条件 update + rowcount 判定做数据库层原子防重。
+--
+-- 执行前需用户批红；回滚见 2026-12-02-task-run-log-rollback.sql。
+-- 幂等：全部 if not exists，可重复执行。
+
+create table if not exists mem.task_run_log (
+    id               bigserial primary key,
+    user_id          text        not null default 'owner',
+    task_id          text        not null,
+    run_id           text        not null default '',
+    seq              integer     not null default 0,
+    ai_id            text        not null default '',
+    model            text        not null default '',
+    vendor           text        not null default '',
+    tool             text        not null default '',
+    via              text        not null default '',
+    event            text        not null default '',
+    state_before     text        not null default '',
+    state_after      text        not null default '',
+    done_items       jsonb       not null default '[]'::jsonb,
+    undone_items     jsonb       not null default '[]'::jsonb,
+    acceptance_result jsonb      not null default '{}'::jsonb,
+    anchor           text        not null default '',
+    note             text        not null default '',
+    started_at       timestamptz not null default now(),
+    ended_at         timestamptz
+);
+
+alter table mem.task_run_log drop constraint if exists task_run_log_event_ck;
+alter table mem.task_run_log add constraint task_run_log_event_ck
+    check (event in ('claim','heartbeat','progress','finish','fail','timeout','handoff',
+                     'reassign','escalate','import',
+                     'blocked','claim_forced','dispatch_forced','timeout_skip'));
+
+create index if not exists idx_task_run_log_task on mem.task_run_log (user_id, task_id, id);
+create index if not exists idx_task_run_log_ai on mem.task_run_log (user_id, ai_id, started_at desc);
+
+comment on table mem.task_run_log is
+'2026-12-02 任务执行日志：谁/哪个模型/什么时间/执行方式/完成项/未完成项/验收结果';
+
+
+select 'task_run_log' as t, count(*) from information_schema.tables
+ where table_schema='mem' and table_name='task_run_log';
 
 -- ── migrations/forgot-password-ddl.sql ──
 -- 「忘记密码」建表 DDL（待用户批红，**未执行**）

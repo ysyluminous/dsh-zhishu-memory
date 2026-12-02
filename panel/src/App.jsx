@@ -12,6 +12,7 @@ import {
   AppstoreOutlined,
   RobotOutlined,
   TeamOutlined,
+  IdcardOutlined,
   BankOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
@@ -26,6 +27,8 @@ import Ctx from './pages/Ctx';
 import Compat from './pages/Compat';
 import Agents from './pages/Agents';
 import Collab from './pages/Collab';
+import PostBoard from './pages/PostBoard';
+import Flows from './pages/Flows';
 import Org from './pages/Org';
 import SkillLibrary from './pages/SkillLibrary';
 import Presets from './pages/Presets';
@@ -47,6 +50,8 @@ const PAGES = [
   { key: 'compat', icon: <LinkOutlined />, label: '兼容 AI', el: <Compat /> },
   { key: 'agents', icon: <RobotOutlined />, label: '智能体覆盖', el: <Agents /> },
   { key: 'collab', icon: <TeamOutlined />, label: '协作指挥台', el: <Collab /> },
+  { key: 'posts', icon: <IdcardOutlined />, label: '岗位', el: <PostBoard /> },
+  { key: 'flows', icon: <BranchesOutlined />, label: '流程', el: <Flows /> },
   { key: 'org', icon: <BankOutlined />, label: '组织与模型', el: <Org /> },
   { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
 ];
