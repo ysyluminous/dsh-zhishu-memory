@@ -190,11 +190,23 @@ export default function Collab() {
 
   const copyHandoff = async (t) => {
     const brief = t.brief || {};
+    // 角色前提块（t-20261202-54432b③）：以职能 post 为身份，工具通道只作绑定提示。
+    const postBlock = t.post_name ? [
+      '## 角色前提（职能 post，身份以此为准；工具只决定通道）',
+      `- post: ${t.want_post || ''}（${t.post_name}）`,
+      `- 职责: ${t.post_duties || '见交接包'}`,
+      `- 规则引用: ${(t.post_rules_refs || []).map((r) => (typeof r === 'object' ? r.path : r)).join('、') || '无'}`,
+      `- 上下文包: ${t.post_context_pack_path || '无'}`,
+      `- 交接文档: ${t.post_handover_doc_path || '无'}`,
+      `- 绑定工具通道: ${t.post_bound_tool || '未绑定'}`,
+      '',
+    ] : [];
     const handoff = [
       `# ${t.title}`,
       `任务号: ${t.id}`,
       `状态: ${t.state} / 承接 AI: ${t.ai_id || '未派'}`,
       '',
+      ...postBlock,
       '## handoff_brief',
       `- background: ${brief.background || ''}`,
       `- constraints: ${(brief.constraints || []).join('；') || '无'}`,
@@ -295,6 +307,12 @@ export default function Collab() {
         <Space size={4} direction="vertical">
           <Text strong style={{ fontSize: 13 }}>{r.title}</Text>
           <Text type="secondary" code style={{ fontSize: 11 }}>{r.id}</Text>
+          {/* post × tool 双标（t-20261202-54432b④）：post=职能身份，ai=工具通道 */}
+          <Space size={4} wrap>
+            {r.post_name && <Tag color="geekblue" style={{ fontSize: 11 }}>post:{r.post_name}</Tag>}
+            {r.ai_id && <Tag style={{ fontSize: 11 }}>tool:{r.ai_id}</Tag>}
+            {!r.post_name && !r.ai_id && <Tag style={{ fontSize: 11 }}>未派</Tag>}
+          </Space>
           {blockedBy(r.id).length > 0 && (
             <Tooltip title={`依赖口径：前置任务 ${blockedBy(r.id).join('、')} 未 done，不能 claim`}>
               <Tag color="orange" style={{ fontSize: 11 }}>
@@ -668,6 +686,14 @@ export default function Collab() {
         <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
           以下为 handoff_brief 全文：粘贴给任意 AI 即可开工（含背景/约束/做/不做/验收）。
         </Paragraph>
+        {/* post × tool 双标（t-20261202-54432b④） */}
+        <Space size={6} style={{ marginBottom: 10 }} wrap>
+          <Text type="secondary" style={{ fontSize: 12 }}>身份/通道：</Text>
+          {briefTask?.post_name && <Tag color="geekblue">post:{briefTask.post_name}</Tag>}
+          {briefTask?.want_post && !briefTask?.post_name && <Tag color="geekblue">{briefTask.want_post}（未匹配）</Tag>}
+          {briefTask?.ai_id && <Tag>tool:{briefTask.ai_id}</Tag>}
+          {briefTask?.post_bound_tool && <Text type="secondary" style={{ fontSize: 11 }}>派单链路 want_post→{briefTask.post_bound_tool}</Text>}
+        </Space>
         <Card size="small" title="任务依赖（前置全 done 才解除；references 不算依赖）"
           style={{ marginBottom: 10 }} bodyStyle={{ padding: 10 }}>
           {(() => {

@@ -633,14 +633,19 @@ def collab_task_progress(task_id: str, ai_id: str = "", done_items: str = "",
 @mcp.tool
 def collab_task_register(title: str, capability: str = "", requirement: str = "",
                          brief_json: str = "", deadline: str = "",
-                         want_ai: str = "", importance: int = 0, urgency: int = 0,
+                         want_ai: str = "", want_post: str = "",
+                         importance: int = 0, urgency: int = 0,
                          parent_card: str = "") -> dict[str, Any]:
     """登记一条协作任务（写操作，复用 collab.task_create，不新造状态机）。
 
     用途：把「0 上下文可执行」的任务交给通道 AI：title=任务名；capability=能力标签
     （如 code/doc/research）；requirement=一句话要求；brief_json=交底包 JSON 字符串
     （{background,constraints[],do[],dont[],acceptance[],handoff_hint}）；
-    deadline=ISO 时间串；want_ai=指定承接通道（留空按能力+排序自动认领）。
+    deadline=ISO 时间串。
+    want_post=承接职能角色（mem.post.id，如 post:java-backend）——任务卡表达
+    「以什么身份干」（t-20261202-54432b）；want_ai=承接工具通道（ai_roster.id），
+    表达「用什么工具干」。派单解析 want_post→post.bound_tool→回退 want_ai→自动选；
+    回执附 post_block 角色前提块，可直接粘进转发话术。
     四象限（t-20261202-90f149）：importance/urgency（1-5）必填其一成对传入，
     缺省会走启发式初值并回 heuristics=true 提示复核；算分口径 cloud/owner/roi-model-20261202.md。
     任务树（t-20261202-a79486）：parent_card=父任务 id（分组卡 kind=group 或子任务），
@@ -664,6 +669,7 @@ def collab_task_register(title: str, capability: str = "", requirement: str = ""
             return {"ok": False, "error": "urgency 必须在 1-5"}
         return task_create(title=title, capability=capability, requirement=requirement,
                            brief=brief, deadline=deadline or None, want_ai=want_ai,
+                           want_post=want_post,
                            importance=importance, urgency=urgency,
                            parent_card=parent_card or None, user_id=user["id"])
     except Exception as e:

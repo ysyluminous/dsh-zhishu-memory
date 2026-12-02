@@ -467,18 +467,48 @@ def _heuristic_roi(title: str, kind: str, deadline: Any) -> tuple[int, int]:
     return imp, urg
 
 
+def role_preflight_block(post: dict[str, Any] | None) -> str:
+    """角色前提块（t-20261202-54432b③，54432b/4262c5 共用拼接口径）：
+    以职能角色 mem.post 为前提拼块（name/duties/rules_refs/context_pack_path/handover_doc_path），
+    工具通道只作绑定提示——不再拿工具名当角色。post 缺省返回空串（向后兼容）。"""
+    if not post:
+        return ""
+    refs = post.get("rules_refs") or []
+    ref_txt = "、".join(
+        (r.get("path") if isinstance(r, dict) else str(r)) for r in refs if r) or "无"
+    return "\n".join([
+        "## 角色前提（职能 post，身份以此为准；工具只决定通道）",
+        f"- post: {post.get('id') or ''}（{post.get('name') or ''}）",
+        f"- 职责: {post.get('duties') or '见交接包'}",
+        f"- 规则引用: {ref_txt}",
+        f"- 上下文包: {post.get('context_pack_path') or '无'}",
+        f"- 交接文档: {post.get('handover_doc_path') or '无'}",
+        f"- 绑定工具通道: {post.get('bound_tool') or '未绑定'}",
+    ])
+
+
 def task_create(title: str, kind: str = "task", capability: str = "",
 requirement: str = "", parent_card: str = "", brief: Any = None,
 deadline: Any = None, want_ai: str = "", want_model: str = "",
+want_post: str = "",
 importance: int = 0, urgency: int = 0,
 user_id: str | None = None) -> dict[str, Any]:
     """brief=交底包 {background,constraints[],do[],dont[],acceptance[],acceptance_check,handoff_hint,review_by}；
     deadline=ISO 时间串。让承接 AI 0 上下文也能开工、知道怎么验收、超时找谁。
+    want_post=承接职能角色（mem.post.id，如 post:java-backend）；want_ai=承接工具通道。
+    want_post 优先：dispatch 按 post.bound_tool 落通道；留空则沿用 want_ai/自动选。
     importance/urgency 缺省时按标题/截止启发式取初值（返回 heuristics=true 提示复核）。"""
     uid = user_id or DEFAULT_USER
     t = (title or "").strip()
     if not t:
         raise ValueError("title 不能为空")
+    wp = str(want_post or "").strip()
+    if wp:
+        prow = _one("select * from mem.post where user_id=%s and id=%s", (uid, wp))
+        if not prow:
+            raise ValueError(f"指定的职能角色不存在: {wp}")
+        if not prow["enabled"]:
+            raise ValueError(f"指定的职能角色已停用: {wp}")
     tid = "t-" + datetime.now().strftime("%Y%m%d") + "-" + secrets.token_hex(3)
     if importance and urgency:
         imp, urg, heuristics = int(importance), int(urgency), False
@@ -489,17 +519,23 @@ user_id: str | None = None) -> dict[str, Any]:
     _exec(
         """insert into mem.collab_task
              (id, user_id, title, kind, capability, requirement, parent_card, state, brief, deadline,
-              want_ai, want_model, importance, urgency, roi_score, quadrant)
-           values (%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s,%s,%s,%s,%s,%s,%s)""",
+              want_ai, want_model, want_post, importance, urgency, roi_score, quadrant)
+           values (%s,%s,%s,%s,%s,%s,%s,'pending',%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
         (tid, uid, t[:200], kind or "task", capability or "", requirement or "", parent_card or "",
          json.dumps(brief if isinstance(brief, dict) else {}, ensure_ascii=False), _parse_dt(deadline),
-         str(want_ai or "")[:60], str(want_model or "")[:200], imp, urg, roi, quad))
+         str(want_ai or "")[:60], str(want_model or "")[:200], wp[:60], imp, urg, roi, quad))
     _event("note", to_ai="", task_id=tid, payload={"title": t, "kind": kind or "task",
                                                    "roi": roi, "quadrant": quad}, user_id=uid)
     log.info("collab task created %s kind=%s roi=%.1f quadrant=%s heuristics=%s",
              tid, kind, roi, quad, heuristics)
+    # MCP 回执附带角色前提块（54432b③）：want_post 有值时以 post 拼块，供转发话术直接用。
+    post_block = ""
+    if wp:
+        prow = _one("select * from mem.post where user_id=%s and id=%s", (uid, wp))
+        post_block = role_preflight_block(prow)
     return {"ok": True, "id": tid, "roi_score": roi, "quadrant": quad,
-            "importance": imp, "urgency": urg, "heuristics": heuristics}
+            "importance": imp, "urgency": urg, "heuristics": heuristics,
+            "want_post": wp, "post_block": post_block}
 
 
 def task_list(state: str = "", limit: int = 100, sort: str = "roi",
@@ -543,7 +579,7 @@ def events_list(limit: int = 80, task_id: str = "",
 
 def dispatch(task_id: str, capability: str | None = None, ai_id: str | None = None,
              user_id: str | None = None, force: bool = False) -> dict[str, Any]:
-    """派单：显式 ai_id > 任务 want_ai（指定通道） > 按能力/顺序自动选。
+    """派单：显式 ai_id > want_post→post.bound_tool > 任务 want_ai > 按能力/顺序自动选。
 
     依赖前置校验（t-20261202-b2f346）：任一 depends-on 前置非 done → 拒绝派单并提示前置 id；
     force=true 应急旁路（留痕 run_log）。主流程语义不变，只加一道阻塞闸。
@@ -566,7 +602,15 @@ def dispatch(task_id: str, capability: str | None = None, ai_id: str | None = No
                  state_before=str(t.get("state") or ""),
                  note="force 旁路派单：前置未完成 " + ",".join(pending), user_id=uid)
     cap = t["capability"] if capability is None else capability
-    chosen = str((ai_id or "")).strip() or str(t.get("want_ai") or "").strip()
+    # 双轨解析（t-20261202-54432b）：显式 ai_id > want_post→post.bound_tool > want_ai > 自动选。
+    chosen = ""
+    wp = str(t.get("want_post") or "").strip()
+    if wp and not str(ai_id or "").strip():
+        prow = _one("select * from mem.post where user_id=%s and id=%s and enabled", (uid, wp))
+        if prow:
+            chosen = str(prow["bound_tool"] or "").strip()
+    if not chosen:
+        chosen = str((ai_id or "")).strip() or str(t.get("want_ai") or "").strip()
     if chosen:
         row = _one("select * from mem.ai_roster where user_id=%s and id=%s", (uid, chosen))
         if not row:
@@ -923,12 +967,17 @@ def tasks_detail(limit: int = 100, user_id: str | None = None) -> dict[str, Any]
     uid = user_id or DEFAULT_USER
     lim = max(1, min(int(limit), 500))
     rows = _rows(
-        """select t.*, l.event as last_event, l.ai_id as last_ai, l.model as last_model,
+        """select t.*, p.name as post_name, p.bound_tool as post_bound_tool,
+                  p.duties as post_duties, p.rules_refs as post_rules_refs,
+                  p.context_pack_path as post_context_pack_path,
+                  p.handover_doc_path as post_handover_doc_path,
+                  l.event as last_event, l.ai_id as last_ai, l.model as last_model,
                   l.vendor as last_vendor, l.tool as last_tool, l.via as last_via,
                   l.note as last_note, l.started_at as last_ts,
                   (select count(*) from mem.task_run_log r
                     where r.user_id=t.user_id and r.task_id=t.id) as run_count
            from mem.collab_task t
+           left join mem.post p on p.user_id=t.user_id and p.id=t.want_post
            left join lateral (
                select * from mem.task_run_log l
                 where l.user_id=t.user_id and l.task_id=t.id
@@ -1320,7 +1369,8 @@ def register_collab(mcp) -> None:  # noqa: ANN001
                 capability=str(body.get("capability", "")), requirement=str(body.get("requirement", "")),
                 parent_card=str(body.get("parent_card", "")), brief=body.get("brief"),
                 deadline=body.get("deadline"), want_ai=str(body.get("want_ai", "")),
-                want_model=str(body.get("want_model", "")), user_id=_uid(request)))
+                want_model=str(body.get("want_model", "")),
+                want_post=str(body.get("want_post", "")), user_id=_uid(request)))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
