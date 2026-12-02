@@ -595,40 +595,55 @@ def dispatch(task_id: str, capability: str | None = None, ai_id: str | None = No
     return {"ok": True, "id": task_id, "ai_id": ai["id"], "name": ai["name"], "attempt": nxt}
 
 
+def _raw_task_id(task_id: str) -> str:
+    """依赖边里的节点 id 形如 `task:t-xxx`，工具传入多为裸 `t-xxx`——统一成裸 id。"""
+    t = (task_id or "").strip()
+    return t[len("task:"):] if t.startswith("task:") else t
+
+
 def depends_on(task_id: str, user_id: str | None = None) -> dict[str, Any]:
     """任务依赖（口径 t-20261202-7169f3，执行 t-20261202-b2f346）。
 
     mem.edge relation='depends-on'：A depends-on B = B done 后才能 claim A；
     blocks 为反向展示（哪些卡依赖我）。并行=无边；done 才算解除，blocked/escalated 不算。
+    边里的节点 id 形如 `task:t-xxx`，这里裸/前缀两种写法都认。
     """
     uid = user_id or DEFAULT_USER
+    raw = _raw_task_id(task_id)
+    # 用 case 而不是 like：psycopg 会把 SQL 里的 % 当占位符。
+    norm = "case when strpos({c},'task:')=1 then substr({c},6) else {c} end"
     deps = _rows(
-        """select e.dst as dep_id, t.state, t.title
-             from mem.edge e
-             left join mem.collab_task t on t.user_id=e.user_id and t.id=e.dst
-            where e.user_id=%s and e.src=%s and e.relation='depends-on'
-            order by e.dst""",
-        (uid, task_id))
+        f"""select {norm.format(c='e.dst')} as dep_id, t.state, t.title
+              from mem.edge e
+              left join mem.collab_task t
+                     on t.user_id=e.user_id and t.id = {norm.format(c='e.dst')}
+             where e.user_id=%s and (e.src=%s or e.src=%s) and e.relation='depends-on'
+             order by e.dst""",
+        (uid, raw, "task:" + raw))
     blocks = _rows(
-        """select e.src as task_id, t.state, t.title
-             from mem.edge e
-             left join mem.collab_task t on t.user_id=e.user_id and t.id=e.src
-            where e.user_id=%s and e.dst=%s and e.relation='depends-on'
-            order by e.src""",
-        (uid, task_id))
+        f"""select {norm.format(c='e.src')} as task_id, t.state, t.title
+              from mem.edge e
+              left join mem.collab_task t
+                     on t.user_id=e.user_id and t.id = {norm.format(c='e.src')}
+             where e.user_id=%s and (e.dst=%s or e.dst=%s) and e.relation='depends-on'
+             order by e.src""",
+        (uid, raw, "task:" + raw))
     pending = [str(r["dep_id"]) for r in deps if str(r.get("state") or "") != "done"]
-    return {"task_id": task_id, "depends_on": deps, "blocks": blocks,
+    return {"task_id": raw, "depends_on": deps, "blocks": blocks,
             "pending": pending, "blocked": bool(pending)}
 
 
 def _pending_deps(task_id: str, uid: str) -> list[str]:
     """被依赖阻塞的前置 id 列表（一次 join 查询，t-20261202-b2f346）。"""
+    raw = _raw_task_id(task_id)
+    norm = "case when strpos(e.dst,'task:')=1 then substr(e.dst,6) else e.dst end"
     rows = _rows(
-        """select e.dst as dep_id from mem.edge e
-             left join mem.collab_task t on t.user_id=e.user_id and t.id=e.dst
-            where e.user_id=%s and e.src=%s and e.relation='depends-on'
-              and (t.state is null or t.state <> 'done')""",
-        (uid, task_id))
+        f"""select {norm} as dep_id from mem.edge e
+              left join mem.collab_task t
+                     on t.user_id=e.user_id and t.id = {norm}
+             where e.user_id=%s and (e.src=%s or e.src=%s) and e.relation='depends-on'
+               and (t.state is null or t.state <> 'done')""",
+        (uid, raw, "task:" + raw))
     return [str(r["dep_id"]) for r in rows]
 
 
