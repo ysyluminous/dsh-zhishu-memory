@@ -6880,7 +6880,8 @@ alter table mem.collab_event drop constraint if exists collab_event_type_ck;
 alter table mem.collab_event add constraint collab_event_type_ck
     check (type in ('dispatch','claim','heartbeat','handoff','timeout','reassign','sos','ack','ruling',
                     'rescue_start','rescue_done','escalate','note',
-                    'blocked','claim_forced','dispatch_forced','timeout_skip'));
+                    'blocked','claim_forced','dispatch_forced','timeout_skip',
+                     'audit_pass','audit_conditional_pass','audit_reject','review_missing'));
 
 create index if not exists idx_collab_event_ts on mem.collab_event (user_id, ts desc);
 create index if not exists idx_collab_event_task on mem.collab_event (task_id);
@@ -7431,7 +7432,8 @@ alter table mem.task_run_log drop constraint if exists task_run_log_event_ck;
 alter table mem.task_run_log add constraint task_run_log_event_ck
     check (event in ('claim','heartbeat','progress','finish','fail','timeout','handoff',
                      'reassign','escalate','import',
-                     'blocked','claim_forced','dispatch_forced','timeout_skip'));
+                     'blocked','claim_forced','dispatch_forced','timeout_skip',
+                     'audit_pass','audit_conditional_pass','audit_reject','review_missing'));
 
 create index if not exists idx_task_run_log_task on mem.task_run_log (user_id, task_id, id);
 create index if not exists idx_task_run_log_ai on mem.task_run_log (user_id, ai_id, started_at desc);
