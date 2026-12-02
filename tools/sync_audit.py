@@ -32,7 +32,7 @@ def main() -> None:
         with pg.cursor() as cur:
             cur.execute("select count(*) from mem.conv")
             pg_convs = cur.fetchone()[0]
-            cur.execute("select count(*), max(omni_id) from mem.conv_message")
+            cur.execute("select count(*), max(omni_id) from mem.conv_message_all")
             pg_msgs, pg_max = cur.fetchone()
             cur.execute("select cursor from mem.sync_state where name='msg'")
             row = cur.fetchone()

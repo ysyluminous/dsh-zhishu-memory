@@ -105,12 +105,12 @@ def overview(_: Request) -> JSONResponse:
         select
           (select count(*) from mem.conv) as convs,
           (select count(*) from mem.conv where id like %s) as dsh_convs,
-          (select count(*) from mem.conv_message) as messages,
+          (select count(*) from mem.conv_message_all) as messages,
           (select count(*) from mem.gate_log) as gates,
           (select count(*) from mem.ctx_trace) as ctx_traces,
           (select count(*) from mem.doc) as docs,
           (select count(*) from mem.quiz_bank) as quiz,
-          (select {_TS.format(col='max(created_at)')} from mem.conv_message) as last_msg,
+          (select {_TS.format(col='max(created_at)')} from mem.conv_message_all) as last_msg,
           (select {_TS.format(col='max(created_at)')} from mem.gate_log) as last_gate,
           (select count(*) from mem.idea) as ideas,
           (select count(*) from mem.todo) as todos
@@ -160,7 +160,7 @@ def conv_detail(request: Request) -> JSONResponse:
         f"""
         select seq, role, kind, {_TS.format(col='created_at')} as created_at,
                left(text, 4000) as text, (length(text) > 4000) as truncated
-        from mem.conv_message
+        from mem.conv_message_all
         where conversation_id = %s
         order by seq desc
         limit 60
@@ -273,7 +273,7 @@ def ctx_detail(request: Request) -> JSONResponse:
             f"""
             select seq, role, kind, {_TS.format(col='created_at')} as created_at,
                    left(text, 600) as text
-            from mem.conv_message
+            from mem.conv_message_all
             where conversation_id = %s
               and created_at <= (select created_at from mem.gate_log where id = %s) + interval '2 minutes'
             order by seq desc limit 6

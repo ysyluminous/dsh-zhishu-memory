@@ -48,6 +48,31 @@
 
 归属：协作指挥台（`/console/api/collab/*`）的 MCP 镜像面，只覆盖 list/claim/heartbeat/finish 四件套；创建/删除/派单/sweep 仍走 console API，不上 MCP 工具面。鉴权：user_id 走 API key（与 search/remember 同源），ai_id 调用方自报。help topic=`collab` 可按组查这四个。
 
+## 扩面·归档与作废（2026-12-02 用户授权，推翻旧边界）
+
+旧边界「创建/删除不上 MCP」部分作废，理由：这些操作此前只能 docker exec + python
+曲线完成（实测低效），用户 2026-12-02 明确授权扩面。本次上 MCP 的工具：
+
+| 工具 | 复用 | 边界 |
+|---|---|---|
+| `archive_move(before_days, batch, dry_run)` | `tools/archive_conv_message.py`（原子 CTE 分批搬迁+对账+hash 抽样） | dry_run 默认 True 只报数；幂等；恒等式不成立即停 |
+| `archive_rollback(days)` | 反向 CTE（原子） | 前置 omni_id 冲突检查，防热表主键撞；审计落 move-log |
+| `archive_status()` | 直查热/冷/视图计数 | 只读 |
+| `archive_log(limit)` | 读 `data/audit/move-log.jsonl` | 只读 |
+| `content_void(target, reason, hard)` | `service.doc_get` + `supersede.add` + `task_board.audit` + `mem.tombstone` 思路 | 软作废默认（检索面隐藏、原文按 id 可取）；hard=true 才物理 DELETE，且 reason 必须含「确认物理删除」防误调 |
+| `content_recover(target)` | `supersede.revive`（append-only 恢复登记） | 物理删的恢复不了 |
+
+配套改动：`app/supersede.py` 加 `revive()`（同名 id 最新记录为 revive 即恢复可见，append-only）；
+`help(topic='archive')` 可查全部六个；`capabilities()` 自动包含。
+
+第二卡（同批）：`collab_task_register`（复用 `collab.task_create`，只登记不派单）+
+`ask_register/ask_list/ask_detail`（复用 `asks.create_ask` 与台账查询，options 传 JSON 字符串）。
+help topic=`collab`/`ask` 可查。
+
+仍不上 MCP（边界保留）：派单 dispatch、sweep 超时清扫、批量改写、物理删除（hard 需
+服务端二次确认语义）、任务删除、lifecycle purge。写工具全部走 `@mcp.tool`，
+审计由 `McpAuditMiddleware` 自动留痕（actor/参数/结果）。
+
 ## 已从 MCP 下架（2026-11-19）
 
 `queue_add` / `queue_list` / `queue_update` / `queue_stats` / `prompt_list` / `prompt_get` / `prompt_upsert`：

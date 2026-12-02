@@ -918,10 +918,74 @@ _HELP_GUIDE: dict[str, Any] = {
             "example": 'collab_task_finish(task_id="t-...", ok=True, anchor="app/mcp_server.py:470", msg="...")',
             "notes": "写操作；失败路径复用 collab._fail_task，不新造状态机。",
         },
+        "collab_task_register": {
+            "when": "登记一条 0 上下文可执行的协作任务（写）：brief_json 交底包，deadline 可选。",
+            "example": 'collab_task_register(title="冷热分层联调", capability="code", brief_json="{\\"background\\":\\"...\\"}")',
+            "notes": "复用 collab.task_create；只登记不派单；删除任务不走这里。",
+        },
+        "archive_move": {
+            "when": "聊天原文冷热分层：>14 天原文原子搬进 back schema（dry_run=True 只报数不写库）。",
+            "example": 'archive_move(before_days=14, batch=5000, dry_run=False)',
+            "notes": "复用 tools/archive_conv_message.py：原子 CTE、分批对账、hash 抽样；恒等式不成立即停。幂等。",
+        },
+        "archive_rollback": {
+            "when": "冷→热回退：back 里 N 天前的行原子搬回热表（防 omni_id 冲突前置检查）。",
+            "example": 'archive_rollback(days=1)',
+        },
+        "archive_status": {
+            "when": "冷热现状：热/冷计数、视图总数、冷库时间范围、最近搬运批次。",
+        },
+        "archive_log": {
+            "when": "读归档审计 data/audit/move-log.jsonl 尾部（默认 20 条）。",
+        },
+        "content_void": {
+            "when": "作废一条记忆/文档：软作废默认（检索面隐藏+留痕）；hard=true 才物理删（需 reason 含「确认物理删除」）。",
+            "example": 'content_void(target="cloud/owner/xxx.md", reason="结论过期")',
+            "notes": "target 给 doc path；软作废后 doc_get 原文仍可取，content_recover 可恢复。",
+        },
+        "content_recover": {
+            "when": "恢复软作废的内容（沿 supersede 登记反查；物理删的恢复不了）。",
+            "example": 'content_recover(target="cloud/owner/xxx.md")',
+        },
+        "ask_register": {
+            "when": "登记一条请示（同 ask 五段式，options 传 JSON 字符串）：建台账+看板开卡。",
+            "example": 'ask_register(title="...", body="...", options_json="[{\\"key\\":\\"A\\",\\"label\\":\\"...\\",\\"pros\\":\\"...\\",\\"cons\\":\\"...\\"}]", recommend="推荐 A")',
+        },
+        "ask_list": {
+            "when": "请示台账列表（只读）：status 过滤 pending/answered/deferred/expired。",
+            "example": 'ask_list(status="pending", limit=20)',
+        },
+        "ask_detail": {
+            "when": "单条请示全文（只读）：ask_key 或 ask_id 给一个。",
+            "example": 'ask_detail(ask_key="ask-xxxx")',
+        },
+        "idea_list": {
+            "when": "开工先查挂着的思路：有匹配就沿用，不新开重复卡。status 过滤 open/executing/planned/done。",
+            "example": 'idea_list(status="open", limit=50)',
+            "notes": "只读；返回 id/status/decision，decision 里写已定口径。",
+        },
+        "idea_update": {
+            "when": "收尾把思路状态写回：拆分完标 executing、做完标 done，不攒到归档。",
+            "example": 'idea_update(idea_id="xxx", status="done")',
+            "notes": "写操作；status 用库里已有值，不乱造状态。",
+        },
+        "todo_list": {
+            "when": "开工先查挂着的待办：有匹配就沿用，不新开重复条目。status 过滤 pending/doing/done。",
+            "example": 'todo_list(status="pending", limit=100)',
+            "notes": "只读；owner 区分 ai/human。",
+        },
+        "todo_update": {
+            "when": "收尾把待办状态写回：做完标 done、拆出步骤标 doing，不攒到归档。",
+            "example": 'todo_update(todo_id="33", status="done")',
+            "notes": "写操作；title/detail/due_at/priority/project 只传要改的字段。",
+        },
     },
     "order": ["规则层（gate 无条件注入）", "search → conversation_hits",
               "conv_search (定位)", "conv_get (compact → 局部)",
-              "协作任务（collab_task_list → claim → heartbeat → finish）"],
+              "思路与待办（idea_list/todo_list 查在挂的 → 沿用不新开 → 收尾 idea_update/todo_update 写回）",
+              "协作任务（collab_task_list → claim → heartbeat → finish）",
+              "归档（archive_status → archive_move → archive_log）",
+              "请示（ask_list → ask_detail → ask_answer）"],
 }
 
 
@@ -937,7 +1001,15 @@ def help_text(topic: str = "") -> dict[str, Any]:
         "review": ["pending", "doc_history", "feedback", "review"],
         "rule": ["remember", "rule_set", "rule_list", "review"],
         "rules": ["remember", "rule_set", "rule_list", "review"],
-        "collab": ["collab_task_list", "collab_task_claim", "collab_task_heartbeat", "collab_task_finish"],
+        "collab": ["collab_task_list", "collab_task_claim", "collab_task_heartbeat",
+                   "collab_task_finish", "collab_task_register"],
+        "archive": ["archive_move", "archive_rollback", "archive_status", "archive_log",
+                    "content_void", "content_recover"],
+        "ask": ["ask_register", "ask_list", "ask_detail", "ask", "ask_pending",
+                "ask_answers", "ask_answer", "ask_ack", "ask_defer", "ask_window"],
+        "state": ["idea_list", "idea_update", "todo_list", "todo_update"],
+        "idea": ["idea_list", "idea_update"],
+        "todo": ["todo_list", "todo_update"],
     }
     names = aliases.get(key)
     if not names:
@@ -965,7 +1037,7 @@ def capabilities() -> dict[str, Any]:
             "rules": "remember(kind=rule|redline, priority, pin, project) → auto-review → gate injects unprompted",
         },
         "identity": "x-api-key；未开 REQUIRE_KEY 时落到 MEM_DEFAULT_USER",
-        "help": "help(topic='search'|'conversation'|'write'|'review'|'rule'|'collab')",
+        "help": "help(topic='search'|'conversation'|'write'|'review'|'rule'|'collab'|'state'|'idea'|'todo')",
     }
 
 # ---------------- 写入幂等键（2026-11-18 定） ----------------
@@ -1982,7 +2054,7 @@ def conv_get(conv_id: str, since: str = "", until: str = "", limit: int = 100,
                 raise ValueError("参数不合法")
             cur.execute(
                 f"""select
-                      (select count(*) from mem.conv_message where conversation_id=%s{extra})
+                      (select count(*) from mem.conv_message_all where conversation_id=%s{extra})
                     + (select count(*) from mem.live_event
                        where conversation_id=%s and reconciled_at is null{extra})""",
                 [conv_id, *args[1:], conv_id, *args[1:]],
@@ -1991,7 +2063,7 @@ def conv_get(conv_id: str, since: str = "", until: str = "", limit: int = 100,
             cur.execute(
                 f"""select seq,role,created_at,text,synced_at from (
                       select seq,role,created_at,text,synced_at,omni_id ord
-                      from mem.conv_message where conversation_id=%s{extra}
+                      from mem.conv_message_all where conversation_id=%s{extra}
                       union all
                       select seq,role,created_at,text,received_at as synced_at,id ord
                       from mem.live_event
@@ -2209,7 +2281,7 @@ def conv_search(keyword: str, conv_id: str = "", since: str = "", until: str = "
                            m.synced_at, c.source, c.title, c.updated_at, c.message_count
                       from (
                             select conversation_id, seq, role, created_at, text, synced_at
-                              from mem.conv_message
+                              from mem.conv_message_all
                             union all
                             select conversation_id, seq, role, created_at, text, received_at as synced_at
                               from mem.live_event where reconciled_at is null
@@ -2356,7 +2428,7 @@ def _attach_contexts(matches: list[dict[str, Any]], radius: int = 1,
             with c.cursor() as cur:
                 cur.execute(
                     """select seq, role, created_at, text, synced_at from (
-                          select seq, role, created_at, text, synced_at from mem.conv_message
+                          select seq, role, created_at, text, synced_at from mem.conv_message_all
                            where conversation_id=%s and seq = any(%s)
                           union all
                           select seq, role, created_at, text, received_at as synced_at

@@ -39,17 +39,52 @@ def _load() -> list[dict]:
     return out
 
 
+def _records() -> list[dict]:
+    return _load()
+
+
 def superseded_ids() -> set[str]:
-    """当前被 supersede 的 doc id 集合（检索时把这些隐藏）。"""
-    return {r.get("superseded_id") for r in _load() if r.get("superseded_id")}
+    """当前被 supersede 的 doc id 集合（检索时把这些隐藏）。
+
+    2026-12-02：支持 revive——同名 id 的最新记录是 revive 时视为已恢复可见
+    （append-only：revive 追加一条，不改旧记录）。
+    """
+    latest: dict[str, dict] = {}
+    for r in _records():
+        sid = r.get("superseded_id")
+        if sid:
+            latest[sid] = r          # 文件按时间追加，后写覆盖先写
+    return {sid for sid, r in latest.items() if r.get("action") != "revive"}
 
 
 def by(doc_id: str) -> str | None:
-    """某个 id 是被谁 supersede 的（没有则 None）。"""
-    for r in _load():
+    """某个 id 是被谁 supersede 的（最新记录；没有则 None；revive 过的返回 None）。"""
+    latest = None
+    for r in _records():
         if r.get("superseded_id") == doc_id:
-            return r.get("by_id")
-    return None
+            latest = r
+    if latest and latest.get("action") == "revive":
+        return None
+    return latest.get("by_id") if latest else None
+
+
+def revive(superseded_id: str, actor: str = "user") -> dict:
+    """恢复可见（append-only：追加 revive 记录，不动旧记录）。
+
+    用于 content_recover：软作废（supersede 登记）之后把文档放回检索面。
+    """
+    superseded_id = (superseded_id or "").strip()
+    if not superseded_id:
+        raise ValueError("superseded_id 不能为空")
+    if not by(superseded_id):
+        return {"ok": True, "skipped": True, "superseded_id": superseded_id,
+                "reason": "它本来就没被作废，无需恢复"}
+    rec = {"superseded_id": superseded_id, "by_id": "", "ts": _now(),
+           "actor": actor, "reason": "content_recover", "action": "revive"}
+    _PATH.parent.mkdir(parents=True, exist_ok=True)
+    with _PATH.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return {"ok": True, "skipped": False, **{k: rec[k] for k in ("ts", "actor")}, "revived": superseded_id}
 
 
 def add(superseded_id: str, by_id: str, reason: str = "", actor: str = "user") -> dict:

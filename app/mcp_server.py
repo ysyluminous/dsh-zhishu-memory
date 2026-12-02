@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import traceback
@@ -265,7 +266,7 @@ def whoami() -> dict[str, Any]:
 def help(topic: str = "") -> dict[str, Any]:
     """工具选型引导：不知道用 search / conv_search / conv_get 哪个时先调它。
 
-    topic 可选 search（会话检索链路）、conversation、write、review；留空返回全量。
+    topic 可选 search/conversation/write/review/rule/collab/archive/ask/state/idea/todo；留空返回全量。
     """
     try:
         return service.help_text(topic)
@@ -432,13 +433,21 @@ register_collab(mcp)
 register_org_supply(mcp)
 
 
+# 归档与作废面（t-20261202-7f6baa 后续，2026-12-02 用户授权）：
+# 聊天原文冷热分层（archive_move/rollback/status/log）+ 内容作废/恢复
+# （content_void/recover）。旧边界「创建不上 MCP」作废，理由见 docs/MCP-TOOL-AUDIT.md。
+from .archive_tools import register_archive_tools  # noqa: E402
+
+register_archive_tools(mcp)
+
 # 协作任务 MCP 工具（t-20261201-3722ba，2026-12-01 用户定）：
 # 让任意接了本 MCP 的 AI 一步看到待办任务、认领、续心跳、收口，不用手写 curl。
 # 复用 collab.py 现有 task_list/claim/heartbeat/finish，不新造状态机、不复制状态逻辑。
-# 边界：只暴露「列/认领/心跳/收口」四类；任务创建/删除仍走 console API，不在这里开写面。
+# 2026-12-02 扩面（用户授权）：加 collab_task_register（复用 task_create，只登记不派单）；
+# 派单 dispatch / 删除任务 / sweep 仍走 console API，不在这里开写面。
 # 鉴权口径：user_id 由 x-api-key 解析（_need_user）；ai_id 由调用方自报（执行 AI 自己的
 # id，如 paseo-pi），与 REST /console/api/collab/task/* 的 body 同名字段一致。
-from .collab import claim, finish, heartbeat, task_list  # noqa: E402
+from .collab import claim, finish, heartbeat, task_create, task_list  # noqa: E402
 
 
 @mcp.tool
@@ -506,6 +515,33 @@ def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str
     try:
         user = _need_user()
         return finish(task_id, ok=ok, anchor=anchor, msg=msg, ai_id=ai_id, user_id=user["id"])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_register(title: str, capability: str = "", requirement: str = "",
+                         brief_json: str = "", deadline: str = "",
+                         want_ai: str = "") -> dict[str, Any]:
+    """登记一条协作任务（写操作，复用 collab.task_create，不新造状态机）。
+
+    用途：把「0 上下文可执行」的任务交给通道 AI：title=任务名；capability=能力标签
+    （如 code/doc/research）；requirement=一句话要求；brief_json=交底包 JSON 字符串
+    （{background,constraints[],do[],dont[],acceptance[],handoff_hint}）；
+    deadline=ISO 时间串；want_ai=指定承接通道（留空按能力+排序自动认领）。
+    边界：只登记，不派单（派单是 dispatch，仍走 console/自动主控）；不删除任务。
+    鉴权：user_id 由 x-api-key 解析。
+    """
+    try:
+        user = _need_user()
+        brief: dict[str, Any] = {}
+        if brief_json.strip():
+            brief = json.loads(brief_json)
+            if not isinstance(brief, dict):
+                raise ValueError("brief_json 必须是 JSON 对象")
+        return task_create(title=title, capability=capability, requirement=requirement,
+                           brief=brief, deadline=deadline or None, want_ai=want_ai,
+                           user_id=user["id"])
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

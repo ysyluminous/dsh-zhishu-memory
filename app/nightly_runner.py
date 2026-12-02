@@ -2,7 +2,8 @@
 
 设计口径（2026-12-01 用户指令）：
 - 每跳顺序：① 体检（红线自检，不通立刻停并记事故）→ ② 接盘已拍板的请示 →
-  ③ 跑一条 AI 待办 → ④ 每 3 跳拆一条未拆的思路 → ⑤ 凌晨无活时做复盘。
+  ③ 跑一条 AI 待办 → ④ 每 3 跳拆一条未拆的思路 → ⑤ 每日一次聊天原文冷热分层归档 →
+  ⑥ 凌晨无活时做复盘。
 - 单槽串行：模型一次只喂一个任务，绝不并发；每任务 15 分钟硬超时。
 - 红线：绝不重启/改线上容器与模型；改动只落本地 dev/副本仓库，Pi 自带 AGENTS.md 红线。
 - 需要拍板的事一律走问卡（五段式），时段外自动顺延，早上由用户拍板。
@@ -298,6 +299,48 @@ def morning_summary() -> None:
     log_line("[早报] 收尾摘要已写 data/nightly/morning-" + today + ".md")
 
 
+def run_daily_archive(st: dict) -> None:
+    """每天一次：聊天原文冷热分层（14 天前原子搬进 back schema）。
+
+    - 只跑本机库：DSN 从 docker/.env 的 MEM_PG_PASSWORD 显式拼 127.0.0.1:41023，
+      绝不沿用 env/.env 的 MEM_DSN（可能指向远程库，脚本内部还会再做本机校验）。
+    - 幂等：热表已无 14 天前行时 moved=0 直接退出；每批前后 count(*) 对账 +
+      content_hash 抽样，恒等式不成立脚本以退出码 2 停止。
+    - 审计：data/audit/move-log.jsonl 逐批留痕。
+    """
+    last = st.get("last_archive_day") or ""
+    today = now_local().strftime("%Y-%m-%d")
+    if last == today:
+        return
+    dsn = ""
+    try:
+        for line in (ROOT / "docker" / ".env").read_text(encoding="utf-8-sig").splitlines():
+            if line.startswith("MEM_PG_PASSWORD="):
+                dsn = ("postgresql://postgres:" + line.split("=", 1)[1].strip()
+                       + "@127.0.0.1:41023/mem")
+                break
+    except OSError:
+        dsn = ""
+    if not dsn:
+        log_line("[归档] 找不到 docker/.env 的 MEM_PG_PASSWORD，本轮跳过（不影响其他步骤）")
+        return
+    try:
+        p = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "archive_conv_message.py"),
+             "--dsn", dsn, "--apply", "--before-days", "14", "--batch", "5000"],
+            cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=TASK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        log_line("[归档] 超时（>15min），下轮重试（幂等，不会重搬已搬的行）")
+        return
+    tail = [l for l in (p.stdout or "").splitlines() if l.strip()][-3:]
+    log_line("[归档] exit=" + str(p.returncode) + " " + " | ".join(tail))
+    if p.returncode != 0:
+        log_line(f"[归档] 失败：{(p.stderr or '')[-300:]}")
+        return
+    st["last_archive_day"] = today
+
+
 def tick() -> None:
     st = load_state()
     st["counter"] = int(st.get("counter", 0)) + 1
@@ -328,7 +371,11 @@ def tick() -> None:
             breakdown_idea(idea, st)
             save_state(st)
 
-    # ⑤ 凌晨无活 → 复盘轮换
+    # ⑤ 每日一次：聊天原文冷热分层（14 天前原子搬进 back schema）
+    run_daily_archive(st)
+    save_state(st)
+
+    # ⑥ 凌晨无活 → 复盘轮换
     t = now_local()
     idle = not todo and not row
     if idle and budget_left() and t.hour >= 3 and t.hour < 7:

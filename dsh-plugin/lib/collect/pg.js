@@ -231,13 +231,13 @@ export function readCounts(local, conversationIds) {
     // 老库里没有 live_event 时整条 SQL 会报错，退回只数 conv_message。
     const combined = `select conversation_id, sum(n)::int, sum(f)::int from (
   select conversation_id, 1 as n, case when omni_id <= ${OURS_FLOOR} then 1 else 0 end as f
-    from mem.conv_message where conversation_id in (${list})
+    from mem.conv_message_all where conversation_id in (${list})
   union all
   select conversation_id, 1, 0
     from mem.live_event where reconciled_at is null and conversation_id in (${list})
 ) u group by 1`
     const onlyConv = `select conversation_id, count(*)::int, count(*) filter (where omni_id <= ${OURS_FLOOR})::int
-  from mem.conv_message where conversation_id in (${list}) group by 1`
+  from mem.conv_message_all where conversation_id in (${list}) group by 1`
     let result = psql(local, combined)
     if (!result.ok) result = psql(local, onlyConv)
     if (!result.ok) return { ok: false, counts, foreign, error: shortError(result.stderr) }

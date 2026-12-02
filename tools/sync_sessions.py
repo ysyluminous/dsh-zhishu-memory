@@ -198,7 +198,7 @@ def main() -> int:
                     """select c.source, count(distinct c.id) as convs,
                               coalesce(sum(x.n),0) as msgs, max(c.updated_at)::timestamptz::text as last
                        from mem.conv c
-                       left join (select conversation_id, count(*) n from mem.conv_message group by 1) x
+                       left join (select conversation_id, count(*) n from mem.conv_message_all group by 1) x
                               on x.conversation_id = c.id
                        where c.source in ('pi','paseo')
                        group by c.source order by c.source"""

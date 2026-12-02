@@ -775,3 +775,80 @@ def register_asks_tools(mcp, need_user) -> None:  # noqa: ANN001
                 "priority_bands": ww.PRIORITY_BANDS,
                 "note": "时段：上午9:00-11:30 / 下午14:30-17:30 / 晚上19:00-22:00（Asia/Shanghai）"}
 
+    @mcp.tool
+    def ask_register(title: str, body: str, options_json: str, recommend: str,
+                     priority: str = "中", due_minutes: int = _DEFAULT_DUE_MINUTES,
+                     source: str = "", anchor: str = "") -> dict[str, Any]:
+        """登记一条请示（同 ask，五段式；MCP 直调版，options 传 JSON 字符串）。
+
+        与 ask 工具同链路：建 mem.ask 台账 + 看板「等你处理」开卡；
+        priority/due_minutes/source/anchor 同 ask。重复 title 会命中稳定 ask_key
+        去重（同一条请示不要重复发）。
+        """
+        user = need_user()
+        return create_ask(user["id"], {
+            "title": title, "body": body, "options": options_json, "recommend": recommend,
+            "priority": priority, "due_minutes": due_minutes, "source": source, "anchor": anchor,
+        }, "mcp")
+
+    @mcp.tool
+    def ask_list(status: str = "", limit: int = 50) -> dict[str, Any]:
+        """请示台账列表（只读）：status 过滤 pending/answered/deferred/expired，留空=全部。"""
+        user = need_user()
+        if status and status not in STATUS:
+            return {"ok": False, "error": f"status 只允许 {'/'.join(STATUS)}"}
+        lim = max(1, min(int(limit), 200))
+        where = ["user_id = %s"]
+        params: list[Any] = [user["id"]]
+        if status:
+            where.append("status = %s")
+            params.append(status)
+        wsql = " and ".join(where)
+        total = _one(f"select count(*) as n from mem.ask where {wsql}", tuple(params)) or {"n": 0}
+        rows = _rows(
+            f"""
+            select id, ask_key, title, priority, status, recommend,
+                   jsonb_array_length(options) as option_n,
+                   answer_key, left(answer_note, 120) as answer_note, answered_by,
+                   {_TS.format(col='answered_at')} as answered_at,
+                   {_TS.format(col='due_at')} as due_at,
+                   case when due_at < now() and status = 'pending' then true else false end as overdue,
+                   {_TS.format(col='created_at')} as created_at, card_id
+            from mem.ask
+            where {wsql}
+            order by (status = 'pending') desc, priority desc, created_at desc
+            limit %s
+            """,
+            (*params, lim),
+        )
+        return {"ok": True, "total": total["n"], "rows": rows}
+
+    @mcp.tool
+    def ask_detail(ask_key: str = "", ask_id: str = "") -> dict[str, Any]:
+        """单条请示全文（只读）：ask_key 或 ask_id 给一个。"""
+        user = need_user()
+        ident = (ask_key or ask_id or "").strip()
+        if not ident:
+            return {"ok": False, "error": "ask_key 或 ask_id 必填其一"}
+        row = _one(
+            f"""
+            select id, ask_key, title, body, options, recommend, priority, source, anchor,
+                   status, answer_key, answer_note, answered_by,
+                   {_TS.format(col='answered_at')} as answered_at,
+                   {_TS.format(col='due_at')} as due_at, {_TS.format(col='deferred_until')} as deferred_until,
+                   case when due_at < now() and status = 'pending' then true else false end as overdue,
+                   ai_read_at, result, card_id,
+                   {_TS.format(col='created_at')} as created_at,
+                   {_TS.format(col='updated_at')} as updated_at
+            from mem.ask
+            where user_id = %s
+              and (ask_key = %s or id::text = %s)
+            order by updated_at desc limit 1
+            """,
+            (user["id"], ident, ident),
+        )
+        if not row:
+            return {"ok": False, "error": f"请示不存在：{ident}"}
+        row["options"] = _opts_of(row)
+        return {"ok": True, "row": row}
+

@@ -53,7 +53,7 @@ def inventory(cur) -> dict:
                           count(*) filter (where reconciled_at is not null)
                    from mem.live_event""")
     pend, rec = cur.fetchone()
-    cur.execute("select count(*) from mem.conv_message")
+    cur.execute("select count(*) from mem.conv_message_all")
     msgs = cur.fetchone()[0]
     cur.execute("select count(*) from mem.doc")
     docs = cur.fetchone()[0]
