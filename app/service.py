@@ -964,6 +964,18 @@ _HELP_GUIDE: dict[str, Any] = {
             "when": "节点序列（只读）：按序步骤含执行者/门禁/状态/出处（source）。",
             "example": 'flow_nodes(flow_id="flow:multi-ai-nightly")',
         },
+        "test_report_save": {
+            "when": "保存测试报告（写）：cases/issues 传 JSON 数组；rebuild_required=true 需附 rebuild_reason。",
+            "example": 'test_report_save(task_id="t-...", kind="unit", cases="[{\\"name\\":\\"用例1\\",\\"verdict\\":\\"pass\\"}]")',
+        },
+        "test_report_get": {
+            "when": "读测试报告全文（只读）：按 task_id。",
+            "example": 'test_report_get(task_id="t-...")',
+        },
+        "test_report_list": {
+            "when": "列测试报告（只读）：按 task_id/verdict/manual_review 过滤。",
+            "example": 'test_report_list(manual_review="pending")',
+        },
         "handover_refresh": {
             "when": "生成/刷新交接包（写）：按岗位聚合（岗位档案/未结任务/待审/决策/时间线/来源圈定）写 mem.doc handover/<date>-<post>.md。",
             "example": 'handover_refresh(post="catpaw")',
@@ -1064,6 +1076,7 @@ def help_text(topic: str = "") -> dict[str, Any]:
                  "agent_post_update", "agent_post_disable"],
         "handover": ["handover_get", "handover_refresh"],
         "flow": ["flow_list", "flow_get", "flow_nodes"],
+        "test_report": ["test_report_save", "test_report_get", "test_report_list"],
         "ask": ["ask_register", "ask_list", "ask_detail", "ask", "ask_pending",
                 "ask_answers", "ask_answer", "ask_ack", "ask_defer", "ask_window"],
         "state": ["idea_list", "idea_update", "todo_list", "todo_update"],

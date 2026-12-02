@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import {
-  Alert, Button, Card, Input, InputNumber, Modal, Popconfirm, Row, Col,
-  Select, Space, Statistic, Switch, Table, Tag, Tooltip, Typography, message,
+  Alert, Button, Card, Descriptions, Empty, Input, InputNumber, Modal,
+  Popconfirm, Row, Col, Select, Space, Spin, Statistic, Switch, Table,
+  Tag, Tooltip, Typography, message,
 } from 'antd';
 import { api, useLoad } from '../api';
 
@@ -50,6 +51,100 @@ function Caps({ list }) {
   );
 }
 
+// ── 测试报告体（t-20261202-84c2b3）：用例表 + 重建横幅 + 人工复核 ──
+function TestReportBody({ taskId }) {
+  const { data, loading, error, reload } = useLoad(
+    () => api.collabTestReportGet({ task_id: taskId }), [taskId]);
+  const [reviewing, setReviewing] = useState(false);
+  const [reviewer, setReviewer] = useState('');
+  const [reviewNote, setReviewNote] = useState('');
+
+  if (loading) return <Spin />;
+  if (error) return <Alert type="error" showIcon message={`报告读取失败：${String(error.message || error)}`} />;
+  const reports = data?.reports || [];
+  if (!reports.length) {
+    return <Empty description="暂无测试报告（完工自检后由执行 AI 写入）" />;
+  }
+  const rep = reports[0];
+  const mr = rep.manual_review || {};
+  const cases = Array.isArray(rep.cases) ? rep.cases : [];
+
+  const doReview = async () => {
+    if (!reviewer.trim()) { message.warning('复核人必填'); return; }
+    setReviewing(true);
+    try {
+      await api.collabTestReportReview({ report_id: rep.id, reviewer, note: reviewNote });
+      message.success('人工复核已记录');
+      setReviewer(''); setReviewNote('');
+      reload();
+    } catch (e) { message.error(`复核失败：${e.message || e}`); }
+    finally { setReviewing(false); }
+  };
+
+  return (
+    <Space direction="vertical" size={10} style={{ width: '100%' }}>
+      {/* rebuild_required 醒目横幅 */}
+      {rep.rebuild_required && (
+        <Alert type="error" showIcon banner style={{ marginBottom: 0 }}
+          message="需重建生产 · 待人工批准"
+          description={`${rep.rebuild_reason || '前端产物/依赖/运行时变更需浏览器实测'}——AI 不得自行重建，需用户批准后执行。`} />
+      )}
+      <Descriptions size="small" column={2} bordered>
+        <Descriptions.Item label="类型">{rep.kind}</Descriptions.Item>
+        <Descriptions.Item label="环境">{rep.env || '—'}</Descriptions.Item>
+        <Descriptions.Item label="生成时间">{String(rep.created_at).replace('T', ' ').slice(0, 19)}</Descriptions.Item>
+        <Descriptions.Item label="人工复核">
+          <Tag color={mr.status === 'done' ? 'green' : 'orange'}>
+            {mr.status === 'done' ? `已复核（${mr.reviewer || ''}）` : '待人工复核'}
+          </Tag>
+        </Descriptions.Item>
+      </Descriptions>
+      <Card size="small" title={`用例（${cases.length}）`} type="inner">
+        <Table size="small" rowKey="name" pagination={false}
+          dataSource={cases}
+          columns={[
+            { title: '用例', dataIndex: 'name', width: 160 },
+            { title: '预期', dataIndex: 'expected', width: 140,
+              render: (v) => <Text style={{ fontSize: 11 }}>{v || '—'}</Text> },
+            { title: '实际', dataIndex: 'actual', width: 140,
+              render: (v) => <Text style={{ fontSize: 11 }}>{v || '—'}</Text> },
+            { title: '结论', dataIndex: 'verdict', width: 80,
+              render: (v) => <Tag color={v === 'pass' ? 'green' : v === 'fail' ? 'red' : 'default'}>{v}</Tag> },
+            { title: '证据', dataIndex: 'evidence', width: 200,
+              render: (v) => <Text code style={{ fontSize: 10 }}>{v || '—'}</Text> },
+          ]} />
+      </Card>
+      {rep.summary && <Card size="small" title="摘要" type="inner">
+        <Paragraph style={{ margin: 0 }}>{rep.summary}</Paragraph>
+      </Card>}
+      {rep.avoid_tips && <Card size="small" title="避坑" type="inner">
+        <Paragraph style={{ margin: 0 }}>{rep.avoid_tips}</Paragraph>
+      </Card>}
+      {/* 人工复核表单（仅人工可点） */}
+      <Card size="small" title="人工复核" type="inner"
+        extra={mr.status === 'done' ? <Tag color="green">已复核</Tag> : <Tag color="orange">待复核</Tag>}>
+        {mr.status === 'done' ? (
+          <Descriptions size="small" column={1}>
+            <Descriptions.Item label="复核人">{mr.reviewer || '—'}</Descriptions.Item>
+            <Descriptions.Item label="时间">{mr.at || '—'}</Descriptions.Item>
+            {mr.note && <Descriptions.Item label="备注">{mr.note}</Descriptions.Item>}
+          </Descriptions>
+        ) : (
+          <Space direction="vertical" style={{ width: '100%' }}>
+            <Input placeholder="复核人（人工）" value={reviewer}
+              onChange={(e) => setReviewer(e.target.value)} />
+            <Input.TextArea rows={2} placeholder="复核备注" value={reviewNote}
+              onChange={(e) => setReviewNote(e.target.value)} />
+            <Button type="primary" loading={reviewing} onClick={doReview}>
+              提交人工复核
+            </Button>
+          </Space>
+        )}
+      </Card>
+    </Space>
+  );
+}
+
 export default function Collab() {
   // ── 数据源 ──
   const ov = useLoad(api.collabOverview, []);
@@ -79,6 +174,18 @@ export default function Collab() {
   // ── T3：复制交底 + 执行日志 ──
   const [briefTask, setBriefTask] = useState(null);
   const [logTask, setLogTask] = useState(null);
+  const [reportTask, setReportTask] = useState(null);
+  const [reportFilter, setReportFilter] = useState('');
+  // 待复核/需重建筛选：按 test_report 拉匹配的 task_id 集合
+  const { data: filterReports } = useLoad(
+    () => reportFilter
+      ? api.collabTestReportGet({}).then((d) => (d?.reports || []).filter((r) =>
+          reportFilter === 'pending_review'
+            ? (r.manual_review?.status || 'pending') === 'pending'
+            : !!r.rebuild_required))
+      : Promise.resolve([]),
+    [reportFilter],
+  );
   const runLog = useLoad(() => api.collabRunLog({ task_id: logTask?.id || '' }), [logTask?.id]);
 
   const copyHandoff = async (t) => {
@@ -237,6 +344,7 @@ export default function Collab() {
           <Space size={4} wrap>
             <Button size="small" onClick={() => copyHandoff(r)}>复制交底</Button>
             <Button size="small" onClick={() => setLogTask(r)}>日志</Button>
+            <Button size="small" onClick={() => setReportTask(r)}>报告</Button>
             {canDispatch && <Button size="small" type="primary" onClick={() => dispatchTask(r.id)}>派单</Button>}
             {canRun && <Button size="small" type="primary" onClick={() => finishTask(r.id)}>完成</Button>}
             {canRun && <Popconfirm title="改派给下一个可用 AI？" okText="改派"
@@ -509,9 +617,24 @@ export default function Collab() {
             onChange={(e) => setNewTask({ ...newTask, want_model: e.target.value })} />
           <Button type="primary" loading={saving} onClick={createAndDispatch}>新建并派单</Button>
         </Space>}>
+        <Space style={{ marginBottom: 8 }} size={8}>
+          <Select style={{ width: 150 }} placeholder="报告筛选" allowClear
+            value={reportFilter || undefined}
+            onChange={(v) => setReportFilter(v || '')}
+            options={[{ value: 'pending_review', label: '待人工复核' },
+                      { value: 'rebuild', label: '需重建生产' }]} />
+          {reportFilter && <Text type="secondary" style={{ fontSize: 12 }}>
+            匹配 {(filterReports || []).length} 张卡
+          </Text>}
+        </Space>
         <Table size="small" rowKey="id" loading={tasks.loading}
           columns={taskCols}
-          dataSource={(tasks.data?.tasks || []).filter((t) => !onlyBlocked || blockedBy(t.id).length > 0)}
+          dataSource={(tasks.data?.tasks || []).filter((t) => {
+            if (onlyBlocked && blockedBy(t.id).length === 0) return false;
+            if (!reportFilter) return true;
+            const ids = new Set((filterReports || []).map((r) => r.task_id));
+            return ids.has(t.id);
+          })}
           pagination={false} scroll={{ x: 900 }} />
       </Card>
 
@@ -598,6 +721,13 @@ export default function Collab() {
         <Table size="small" rowKey="id" loading={runLog.loading}
           columns={runLogCols} dataSource={runLog.data?.logs || []}
           pagination={false} scroll={{ x: 1300 }} />
+      </Modal>
+
+      {/* ── 测试报告 Modal（t-20261202-84c2b3）── */}
+      <Modal open={!!reportTask} onCancel={() => setReportTask(null)}
+        title={`测试报告：${reportTask?.title || ''}`} width={920}
+        footer={<Button onClick={() => setReportTask(null)}>关闭</Button>}>
+        {reportTask && <TestReportBody taskId={reportTask.id} />}
       </Modal>
 
       {/* ── AI 编辑弹窗 ── */}

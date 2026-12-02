@@ -122,6 +122,10 @@ export const api = {
   collabTaskDeps: ({ task_id = '' } = {}) =>
     getJSON(`/console/api/collab/task-deps${qs({ task_id })}`),
   collabPostsBoard: () => getJSON('/console/api/collab/posts-board'),
+  collabTestReportGet: ({ task_id = '' } = {}) =>
+    getJSON(`/console/api/collab/test-report/get${qs({ task_id })}`),
+  collabTestReportSave: (payload) => postJSON('/console/api/collab/test-report/save', payload),
+  collabTestReportReview: (payload) => postJSON('/console/api/collab/test-report/review', payload),
   collabFlowsBoard: () => getJSON('/console/api/collab/flows-board'),
   collabFlowDetail: ({ flow_id = '' } = {}) =>
     getJSON(`/console/api/collab/flow-detail${qs({ flow_id })}`),

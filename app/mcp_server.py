@@ -457,6 +457,11 @@ from .flow_tools import register_flow_tools  # noqa: E402
 
 register_flow_tools(mcp)
 
+# 测试报告（t-20261202-22d80f）：test_report_save/get/list
+from .test_report_tools import register_test_report_tools  # noqa: E402
+
+register_test_report_tools(mcp)
+
 # 协作任务 MCP 工具（t-20261201-3722ba，2026-12-01 用户定）：
 # 让任意接了本 MCP 的 AI 一步看到待办任务、认领、续心跳、收口，不用手写 curl。
 # 复用 collab.py 现有 task_list/claim/heartbeat/finish，不新造状态机、不复制状态逻辑。

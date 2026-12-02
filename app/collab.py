@@ -1036,6 +1036,53 @@ def decision_timeline(task_id: str, user_id: str | None = None) -> dict[str, Any
     return {"ok": True, "task_id": task_id, "logs": rows}
 
 
+def test_report_save(task_id: str, kind: str = "unit", env: str = "",
+                      cases: Any = None, summary: str = "", issues: Any = None,
+                      avoid_tips: str = "", rebuild_required: bool = False,
+                      rebuild_reason: str = "",
+                      user_id: str | None = None) -> dict[str, Any]:
+    """保存测试报告（写）。cases/issues 为 JSON 数组。"""
+    import json as _json
+
+    uid = user_id or DEFAULT_USER
+    tid = (task_id or "").strip()
+    if not tid:
+        raise ValueError("task_id 不能为空")
+    if kind not in ("unit", "integration", "browser", "regression", "smoke"):
+        raise ValueError("kind 只能是 unit/integration/browser/regression/smoke")
+    if rebuild_required and not (rebuild_reason or "").strip():
+        raise ValueError("rebuild_required=true 需附 rebuild_reason")
+    cases_arr = cases if isinstance(cases, list) else []
+    issues_arr = issues if isinstance(issues, list) else []
+    _exec(
+        """insert into mem.test_report
+             (user_id, task_id, kind, env, cases, summary, issues, avoid_tips,
+              manual_review, rebuild_required, rebuild_reason)
+           values (%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,
+             '{"status":"pending"}'::jsonb, %s, %s)""",
+        (uid, tid, kind, env or "",
+         _json.dumps(cases_arr, ensure_ascii=False), summary or "",
+         _json.dumps(issues_arr, ensure_ascii=False), avoid_tips or "",
+         bool(rebuild_required), (rebuild_reason or "")[:500]),
+    )
+    return {"ok": True, "task_id": tid, "saved": True}
+
+
+def test_report_get(task_id: str = "", user_id: str | None = None) -> dict[str, Any]:
+    """测试报告全文（只读）。"""
+    uid = user_id or DEFAULT_USER
+    rows = _rows(
+        """select id, user_id, task_id, kind, env, cases, summary, issues,
+                  avoid_tips, manual_review, rebuild_required, rebuild_reason,
+                  created_at
+             from mem.test_report
+            where user_id=%s and (%s::text='' or task_id=%s)
+            order by id desc limit 20""",
+        (uid, (task_id or "").strip(), (task_id or "").strip()),
+    )
+    return {"ok": True, "reports": rows}
+
+
 def flows_board(user_id: str | None = None) -> dict[str, Any]:
     """流程聚合（只读，T-flow-page 用）：每个流程的全量节点+边+状态。"""
     uid = user_id or DEFAULT_USER
@@ -1347,6 +1394,42 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         return JSONResponse(decision_timeline(request.query_params.get("task_id", ""),
                                              user_id=_uid(request)))
 
+    def collab_test_report_get(request: Request) -> JSONResponse:
+        return JSONResponse(test_report_get(request.query_params.get("task_id", ""),
+                                          user_id=_uid(request)))
+
+    async def collab_test_report_save(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            return JSONResponse(test_report_save(
+                task_id=str(body.get("task_id", "")), kind=str(body.get("kind", "unit")),
+                env=str(body.get("env", "")), cases=body.get("cases"),
+                summary=str(body.get("summary", "")), issues=body.get("issues"),
+                avoid_tips=str(body.get("avoid_tips", "")),
+                rebuild_required=bool(body.get("rebuild_required", False)),
+                rebuild_reason=str(body.get("rebuild_reason", "")),
+                user_id=_uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def collab_test_report_review(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            rid = int(body.get("report_id", 0))
+            reviewer = str(body.get("reviewer", "")).strip()
+            note = str(body.get("note", "")).strip()
+            if not rid or not reviewer:
+                return JSONResponse({"ok": False, "error": "report_id 与 reviewer 必填"}, status_code=400)
+            _exec(
+                """update mem.test_report set manual_review=%s::jsonb
+                  where id=%s and user_id=%s""",
+                (json.dumps({"status": "done", "reviewer": reviewer[:60],
+                             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                             "note": note[:300]}, ensure_ascii=False), rid, _uid(request)))
+            return JSONResponse({"ok": True, "report_id": rid, "manual_review": "done"})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
     def collab_flows_board(request: Request) -> JSONResponse:
         return JSONResponse(flows_board(user_id=_uid(request)))
 
@@ -1388,6 +1471,9 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/collab/task-deps", methods=["GET"])(collab_task_deps_view)
     mcp.custom_route("/console/api/collab/decision/related", methods=["GET"])(collab_decision_related)
     mcp.custom_route("/console/api/collab/decision/timeline", methods=["GET"])(collab_decision_timeline)
+    mcp.custom_route("/console/api/collab/test-report/get", methods=["GET"])(collab_test_report_get)
+    mcp.custom_route("/console/api/collab/test-report/save", methods=["POST"])(collab_test_report_save)
+    mcp.custom_route("/console/api/collab/test-report/review", methods=["POST"])(collab_test_report_review)
     mcp.custom_route("/console/api/collab/flows-board", methods=["GET"])(collab_flows_board)
     mcp.custom_route("/console/api/collab/flow-detail", methods=["GET"])(collab_flow_detail)
     mcp.custom_route("/console/api/collab/posts-board", methods=["GET"])(collab_posts_board)
