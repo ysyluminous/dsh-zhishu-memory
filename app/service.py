@@ -2828,6 +2828,7 @@ def _gate_log(user_id: str, source: str, conversation_id: str, turn: int | None,
     hit_ids = [str(r.get("id")) for r in merged if r.get("id")]
     hit_scores = [round(float(r["score"]), 6) for r in merged
                   if isinstance(r.get("score"), (int, float))]
+    log_id = 0
     try:
         with _conn(MEM_DSN) as c:
             with c.cursor() as cur:
@@ -2848,9 +2849,21 @@ def _gate_log(user_id: str, source: str, conversation_id: str, turn: int | None,
                 )
                 row = cur.fetchone()
             c.commit()
-        return int(row[0]) if row else 0
+        log_id = int(row[0]) if row else 0
     except Exception:
-        return 0
+        log_id = 0
+    # 上下文遥测 v1（t-20261202-f1701c）：turn/end 订阅点。只读观测、零干预：
+    # record_turn 内部全量吞异常，失败不影响 gate 主路径；MEM_FLY_TELEMETRY=0 可停。
+    try:
+        from . import fly_telemetry as _fly
+        _fly.record_turn(user_id, source, conversation_id, turn, query,
+                         hit_count=len(merged), injected_chars=int(injected_chars),
+                         latency_ms=int(latency_ms), ok=bool(ok), error=(error or ""),
+                         stage_ms=stage_ms, slow=bool(slow),
+                         recall_mode=(recall_mode or ""), gate_log_id=log_id)
+    except Exception:
+        pass
+    return log_id
 
 
 def mark_gate_client_gone(log_id: int) -> bool:
