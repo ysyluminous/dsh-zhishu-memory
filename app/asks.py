@@ -78,7 +78,7 @@ def _jtext(value: Any) -> str:
     return json.dumps(value if value is not None else [], ensure_ascii=False)
 
 
-def _opts_of(row: dict[str, Any]) -> list[dict[str, Any]]:
+def _opts_of(row: dict[str, Any]) -> list[Any]:
     opts = row.get("options")
     if isinstance(opts, str):
         try:
@@ -86,6 +86,36 @@ def _opts_of(row: dict[str, Any]) -> list[dict[str, Any]]:
         except json.JSONDecodeError:
             return []
     return opts if isinstance(opts, list) else []
+
+
+# options 允许两种形态（t-20261202-404336）：
+#   ① 对象数组 [{key,label,pros,cons,desc}] —— 面板渲染用，key 取单字母；
+#   ② 字符串数组 ["甲","乙"] —— 早期/AI 建的请示，按 A/B/C… 映射成单字母。
+# 空/异常形态保底 ["A","B"]，避免文案出现「必填（）」这种空口径。
+def _keys_of(row: dict[str, Any]) -> list[str]:
+    keys: list[str] = []
+    for i, o in enumerate(_opts_of(row)):
+        if isinstance(o, dict):
+            k = str(o.get("key") or "").strip()[:1]
+            if k:
+                keys.append(k.upper())
+        elif o is not None and str(o).strip():
+            keys.append(chr(ord("A") + i))
+    return keys or ["A", "B"]
+
+
+def _opts_view(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """给前端的选项视图：字符串数组补 key/label，对象数组原样（保 key 单字母）。"""
+    out: list[dict[str, Any]] = []
+    for i, o in enumerate(_opts_of(row)):
+        if isinstance(o, dict):
+            d = dict(o)
+            d["key"] = str(d.get("key") or chr(ord("A") + i)).strip()[:1] or chr(ord("A") + i)
+            out.append(d)
+        elif o is not None and str(o).strip():
+            out.append({"key": chr(ord("A") + i), "label": str(o).strip(),
+                        "pros": "", "cons": "", "desc": ""})
+    return out
 
 
 # ── 入参清洗：五段式必须齐全（缺段直接拒，不给你补一条空代价的卡）──────────
@@ -251,19 +281,26 @@ def answer_ask(user: str, ident: str, answer_key: str, note: str, actor: str) ->
     if not ident:
         return {"ok": False, "error": "ask_key 或 id 必填"}
     ask = _one(
-        "select id, ask_key, title, options, status, card_id from mem.ask "
-        "where user_id = %s and (ask_key = %s or id::text = %s)",
+        "select id, ask_key, title, options, status, card_id, answer_key, answer_note "
+        "from mem.ask where user_id = %s and (ask_key = %s or id::text = %s)",
         (user, ident, ident),
     )
     if not ask:
         return {"ok": False, "error": f"请示不存在：{ident}"}
-    if ask["status"] not in ("pending", "deferred", "expired"):
-        return {"ok": False, "error": f"这条已是 {ask['status']}，不重复拍板"}
-    keys = [str(o.get("key")) for o in _opts_of(ask)]
+    answer_key = (answer_key or "").strip().upper()[:1]
     note = (note or "").strip()
     if len(note) > _NOTE_MAX:
         return {"ok": False, "error": f"批注超过 {_NOTE_MAX} 字"}
-    answer_key = (answer_key or "").strip().upper()[:1]
+    if ask["status"] not in ("pending", "deferred", "expired"):
+        # 改选（t-20261202-404336 回归路径③）：已拍过但选项/批注变了 → 允许改票并留痕；
+        # 完全相同的重复提交才拒（防抖）。
+        prev_key = str(ask.get("answer_key") or "")
+        prev_note = str(ask.get("answer_note") or "")
+        changed = (prev_key != answer_key) or (prev_note != note)
+        if ask["status"] == "answered" and prev_key and changed:
+            return _reanswer(user, ask, answer_key, note, actor)
+        return {"ok": False, "error": f"这条已是 {ask['status']}，不重复拍板"}
+    keys = _keys_of(ask)
     if not answer_key:
         # 只交批注（2026-12-01 用户报「只交批注提示 answer_key 必填」的死按钮）：
         # 不拍板、不改状态，批注追加进 result.notes，请示保持 pending，卡片留在原栏。
@@ -320,6 +357,44 @@ def answer_ask(user: str, ident: str, answer_key: str, note: str, actor: str) ->
         card = move_card(user, {"id": ask["card_id"], "col": "done"}, actor)
     log.info("请示拍板 %s -> %s by %s", ask["ask_key"], answer_key, actor)
     return {"ok": True, "row": row, "card": card}
+
+
+def _reanswer(user: str, ask: dict[str, Any], answer_key: str, note: str,
+              actor: str) -> dict[str, Any]:
+    """改选（t-20261202-404336 路径③）：已 answered 的请示换 option/改批注。
+
+    不重复拍板仍受防抖保护（选项与批注都没变才拒）；改选覆盖 answer 并留痕，
+    卡片保持在「完成」列。
+    """
+    keys = _keys_of(ask)
+    if answer_key not in keys:
+        return {"ok": False, "error": f"answer_key 只允许 {'/'.join(keys)}"}
+    prev = {"key": str(ask.get("answer_key") or ""), "note": str(ask.get("answer_note") or "")}
+    _exec(
+        """update mem.ask set
+             answer_key = %s::text, answer_note = %s::text, answered_by = %s::text,
+             answered_at = now(), updated_at = now(),
+             result = jsonb_set(result, '{answer}',
+               jsonb_build_object('key', %s::text, 'note', %s::text, 'actor', %s::text,
+                 'at', now()::text, 'changed_from',
+                 jsonb_build_object('key', %s::text, 'note', %s::text)))
+           where id = %s and user_id = %s""",
+        (answer_key, note, actor, answer_key, note, actor,
+         prev["key"], prev["note"], ask["id"], user),
+    )
+    row = _one(
+        f"""select id, ask_key, title, recommend, status, answer_key, answer_note, answered_by,
+                  {_TS.format(col='answered_at')} as answered_at, card_id
+           from mem.ask where id = %s""",
+        (ask["id"],),
+    )
+    audit(user_id=user, card_id=ask.get("card_id"), card_key=ask["ask_key"], action="answer_changed",
+          from_col="done", to_col="done", actor=actor, note=note[:400],
+          payload={"ask_key": ask["ask_key"], "ask_id": ask["id"], "answer_key": answer_key,
+                   "answer_note": note, "changed_from": prev,
+                   "title": (ask.get("title") or "")[:200]})
+    log.info("请示改选 %s：%s -> %s by %s", ask["ask_key"], prev["key"], answer_key, actor)
+    return {"ok": True, "reanswer": True, "changed_from": prev, "row": row}
 
 
 def ack_ask(user: str, ident: str, note: str) -> dict[str, Any]:
@@ -484,7 +559,7 @@ def answered_asks(user: str, limit: int = 20) -> list[dict[str, Any]]:
         (user, max(1, min(limit, 100))),
     )
     for r in rows:
-        r["options"] = _opts_of(r)
+        r["options"] = _opts_view(r)
     return rows
 
 
@@ -552,7 +627,7 @@ def asks_detail(request: Request) -> JSONResponse:
     )
     if not row:
         return JSONResponse({"ok": False, "error": f"请示不存在：{ident or f'card {card_id}'}"}, status_code=404)
-    row["options"] = _opts_of(row)
+    row["options"] = _opts_view(row)
     return JSONResponse({"ok": True, "row": row})
 
 
@@ -739,10 +814,12 @@ def register_asks_tools(mcp, need_user) -> None:  # noqa: ANN001
         return {"ok": True, "total": len(rows), "rows": rows}
 
     @mcp.tool
-    def ask_answer(ask_key: str, answer_key: str, answer_note: str = "") -> dict[str, Any]:
+    def ask_answer(ask_key: str, answer_key: str = "", answer_note: str = "") -> dict[str, Any]:
         """用户拍板（不打开面板时口头说一句也算）：answer_key 取 A/B/C/D，answer_note 是批注。
 
         拍板即入库：请示置 answered，看板卡移「完成」并留痕。已拍过的不重复拍。
+        answer_key 留空 + 写批注 = 只交批注（不拍板，请示保持 pending，批注进 result.notes）
+        ——与面板「只交批注」按钮同口径（t-20261202-404336）。
         """
         user = need_user()
         return answer_ask(user["id"], ask_key, answer_key, answer_note, "mcp")
@@ -849,6 +926,6 @@ def register_asks_tools(mcp, need_user) -> None:  # noqa: ANN001
         )
         if not row:
             return {"ok": False, "error": f"请示不存在：{ident}"}
-        row["options"] = _opts_of(row)
+        row["options"] = _opts_view(row)
         return {"ok": True, "row": row}
 
