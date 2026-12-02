@@ -43,7 +43,7 @@ services:
     build:
       context: ..
       dockerfile: docker/app.Dockerfile
-    image: zhishu-mem-app:20261202c
+    image: zhishu-mem-app:20261203a
     container_name: zhishu-mem-app
     restart: unless-stopped
     depends_on:
@@ -116,7 +116,7 @@ services:
     build:
       context: ..
       dockerfile: docker/panel.Dockerfile
-    image: zhishu-mem-panel:20261202a
+    image: zhishu-mem-panel:20261203a
     container_name: zhishu-mem-panel
     restart: unless-stopped
     depends_on:
