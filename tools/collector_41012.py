@@ -132,6 +132,46 @@ def disk_free_gb(drive: str = "D") -> float | None:
         return None
 
 
+def _restarts_has(started_at: str, code_sha: str) -> bool:
+    """restarts.log 里是否已有这次启动的登记（按 ISO 时刻或 code_sha 前 8 位认）。"""
+    try:
+        text = RESTARTS.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    iso = started_at.replace("Z", "").replace("T", " ")[:19]
+    if iso and iso in text:
+        return True
+    if code_sha and code_sha[:8] in text:
+        return True
+    return False
+
+
+def auto_register_restart(cf: dict, code_sha: str) -> str | None:
+    """发现新 start 且 restarts.log 无同刻登记 → 自动追加一行（2026-12-02 定）。
+
+    台账由机器写，人只补「原因」字段，不改时间与身份。
+    字段：auto=1 / source=lifecycle / code_sha / image_id / manifest_digest / StartedAt，
+    执行者 `auto(unattributed)`，原因留空占位。
+    """
+    if not cf.get("started_at"):
+        return None
+    if _restarts_has(cf["started_at"], code_sha):
+        return None
+    iso = cf["started_at"].replace("Z", "").replace("T", " ")[:19]
+    line = (
+        f"{iso}\t41012\tauto(unattributed)\t"
+        f"未登记重启（auto=1；source=lifecycle）code_sha={code_sha or 'unknown'} "
+        f"image_id={cf.get('image_id', '')} manifest={cf.get('manifest_digest', '')} "
+        f"started={cf['started_at']}\t原因="
+    )
+    try:
+        with RESTARTS.open("a", encoding="utf-8", newline="") as f:
+            f.write(line + "\r\n")
+        return line
+    except OSError:
+        return None
+
+
 def one_round() -> list[dict]:
     d = check_drift()
     h = health()
@@ -162,6 +202,14 @@ def one_round() -> list[dict]:
             "image_id": cf["image_id"],
             "manifest_digest": cf["manifest_digest"],
         })
+        # 2026-12-02 定：台账由机器写，人只补原因。发现新 start 且无登记 → 自动追加一行。
+        auto_line = auto_register_restart(cf, d.get("container_sha", ""))
+        if auto_line:
+            events.append({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+                "event": "restart-auto-registered",
+                "line": auto_line,
+            })
 
     events.append({
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
