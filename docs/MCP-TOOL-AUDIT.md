@@ -91,3 +91,26 @@ help topic=`collab`/`ask` 可查。
 1. 用 `logs/mcp-audit.jsonl` 统计 7 天工具调用；0 调用的个人效率工具再评估下架。
 2. 任何下架只动 `@mcp.tool` 暴露，不动 service/REST，避免数据/流程断链。
 3. 新增工具必须写进 `help`/`capabilities`，否则不算完成。
+
+## 扩面·任务卡模板 v1 与关联写侧（2026-12-02 t-20261202-34da4e）
+
+> 推翻旧 REDLINE『MCP 工具面只放检索/写入/治理』(`cloud/owner/20261119-ed5952bb.md`)。
+> 用户 2026-12-02 授权：创建/软删/归档/**关联**上 MCP。该旧红线已 supersede，
+> 本段为现行口径；`capabilities()` 与 `help(topic=write|collab)` 已同步。
+
+| 工具 | 类型 | 说明 |
+|---|---|---|
+| `rel_link(relation, src, dst, weight=1)` | 写 | 建实体关系边；relation 限 derives/plan/splits-to/governed-by；node_id 必须带 type: 前缀；重复建边只更新不新增 |
+| `rel_unlink(src, dst, relation="")` | 写 | 删边；relation 留空=删这对节点间所有 relation |
+| `rel_list(node_id="", relation="", limit=50)` | 只读 | 按 node（任一端）或 relation 列边 |
+| `mem_doc_list(kind="", path_prefix="", limit=50)` | 只读 | 按 kind / path 前缀确定性列举（补 search 之外的全量清单） |
+| `search(..., kind="")` | 只读 | 扩展：可选 doc.kind 过滤，只在 personal 侧生效；空=不过滤（向后兼容） |
+| `task_deps(task_id)` | 只读 | 依赖前置/后续 + 状态（t-20261202-b2f346） |
+
+任务卡模板 v1：`collab_task_register(brief_json=...)` 显式传 brief 时校验必填
+（task_id/type/priority/references/handoff_brief/acceptance），缺项拒并返回 missing；
+`collab_task_list` 返回固定字段集（不裸倒 brief_jsonb）；模板全文入库
+`projects/task-card-template-v1.md`，规则见 `cloud/owner/20261202-9de436bf.md`，
+交付写回规范见 `cloud/owner/20261202-43feaef7.md`。
+
+仍不上 MCP：dispatch / sweep / 批量改写 / 物理删除 / 任务删除 / lifecycle purge。

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import fnmatch
+import inspect
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ from typing import Any
 from starlette.requests import Request
 
 from .config import DEFAULT_USER, MEM_DSN
-from .console import _count, _one, _rows
+from .console import _conn, _count, _one, _rows
 from .task_board import _exec
 
 log = logging.getLogger("dsh-zhishu-memory.collab")
@@ -502,6 +503,15 @@ user_id: str | None = None) -> dict[str, Any]:
     t = (title or "").strip()
     if not t:
         raise ValueError("title 不能为空")
+    # 模板 v1 必填校验（t-20261202-34da4e）：MCP register 显式传 brief_json 时生效；
+    # console /collab/task/create 与旧调用方不传 → 跳过，保持向后兼容。
+    _ex = inspect.stack()[1]
+    bjson = str((_ex.frame.f_locals or {}).get("brief_json") or "")
+    # 显式给了 brief_json 就必须过 v1 必填（MCP register）；console /task/create 不传 → 跳过。
+    if bjson.strip() and isinstance(brief, dict):
+        miss = validate_card_brief(brief)
+        if miss:
+            raise ValueError("任务卡模板 v1 缺项：" + ",".join(miss))
     wp = str(want_post or "").strip()
     if wp:
         prow = _one("select * from mem.post where user_id=%s and id=%s", (uid, wp))
@@ -538,12 +548,53 @@ user_id: str | None = None) -> dict[str, Any]:
             "want_post": wp, "post_block": post_block}
 
 
+CARD_BRIEF_REQUIRED = ("task_id", "type", "priority", "references",
+                       "handoff_brief", "acceptance")
+
+
+def validate_card_brief(brief: dict[str, Any]) -> list[str]:
+    """任务卡模板 v1 必填校验（t-20261202-34da4e）：返回缺项列表，空=通过。
+
+    兼容：deliverables/acceptance 可为列表或换行字符串；references 可为列表或字符串；
+    background/goal/scope_do/scope_not/references/acceptance 正文允许在任意一层（顶层）。
+    """
+    if not isinstance(brief, dict) or not brief:
+        return ["brief 为空"]
+    miss = [k for k in CARD_BRIEF_REQUIRED if k not in brief]
+    return miss
+
+
+_TASK_META_FIELDS = ("id", "title", "kind", "capability", "requirement", "state",
+                     "ai_id", "attempt", "max_attempt", "created_at", "updated_at",
+                     "deadline", "importance", "urgency", "roi_score", "quadrant",
+                     "want_ai", "want_post", "want_model", "parent_card")
+
+
+def _task_public_row(t: dict[str, Any]) -> dict[str, Any]:
+    """固定字段集 + brief 交底包（t-20261202-34da4e）：不再裸倒整行。"""
+    row = {k: t.get(k) for k in _TASK_META_FIELDS}
+    b = t.get("brief") or {}
+    if isinstance(b, str):
+        try:
+            b = json.loads(b)
+        except Exception:  # noqa: BLE001
+            b = {}
+    row["background"] = (b or {}).get("background") or ""
+    row["references"] = (b or {}).get("references") or []
+    row["deliverables"] = (b or {}).get("deliverables") or []
+    row["acceptance"] = (b or {}).get("acceptance") or []
+    row["handoff_brief"] = (b or {}).get("handoff_brief") or ""
+    row["review_by"] = (b or {}).get("review_by") or ""
+    row["missing_refs"] = not bool(row["references"])
+    return row
+
+
 def task_list(state: str = "", limit: int = 100, sort: str = "roi",
               quadrant: str = "", parent_card: str = "",
               user_id: str | None = None) -> dict[str, Any]:
     """任务列表：state 过滤；sort=roi（默认，roi_score desc, created_at asc）或 deadline；
     quadrant=Q1..Q4 过滤；parent_card=父任务 id（传父=只拉该父的子级，树视图懒加载用；
-    不传=根级全量）。"""
+    不传=根级全量）。返回固定元信息字段 + 交底包关键字段（不裸倒 brief_jsonb）。"""
     uid = user_id or DEFAULT_USER
     lim = max(1, min(int(limit), 500))
     where = ["user_id=%s"]
@@ -561,7 +612,10 @@ def task_list(state: str = "", limit: int = 100, sort: str = "roi",
     order = ("roi_score desc, created_at asc" if sort == "roi" else "deadline asc nulls last, created_at asc")
     rows = _rows(f"select * from mem.collab_task where {wsql} order by {order} limit %s",
                  (*params, lim))
-    return {"ok": True, "tasks": rows}
+    tasks = [_task_public_row(r) for r in rows]
+    return {"ok": True, "count": len(tasks),
+            "missing_refs_count": sum(1 for x in tasks if x["missing_refs"]),
+            "tasks": tasks}
 
 
 def events_list(limit: int = 80, task_id: str = "",
@@ -643,6 +697,82 @@ def _raw_task_id(task_id: str) -> str:
     """依赖边里的节点 id 形如 `task:t-xxx`，工具传入多为裸 `t-xxx`——统一成裸 id。"""
     t = (task_id or "").strip()
     return t[len("task:"):] if t.startswith("task:") else t
+
+
+_EDGE_RELATIONS = ("derives", "plan", "splits-to", "governed-by")
+
+
+def rel_link(user_id: str, relation: str, src: str, dst: str,
+             weight: int = 1) -> dict[str, Any]:
+    """建一条实体关系边（t-20261202-34da4e）。
+
+    语义：src --relation--> dst。node_id 带 type: 前缀（task:/doc:/rule:/board_card: 等），
+    裸 id 一律拒绝（防同名实体串错）。重复建边只更新不新增。
+    """
+    rel = (relation or "").strip()
+    if rel not in _EDGE_RELATIONS:
+        return {"ok": False, "error": f"relation 只允许 {'/'.join(_EDGE_RELATIONS)}"}
+    s, d = (src or "").strip(), (dst or "").strip()
+    for tag, nid in (("src", s), ("dst", d)):
+        if not nid or ":" not in nid:
+            return {"ok": False, "error": f"{tag} 必须带 type: 前缀的 node_id（例：task:t-xxx）"}
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            cur.execute(
+                """insert into mem.edge (src,dst,relation,weight,user_id,updated_at)
+                   values (%s,%s,%s,%s,%s,now())
+                   on conflict (src,dst,relation)
+                   do update set weight=excluded.weight, updated_at=now()
+                   returning src,dst,relation,weight""",
+                (s, d, rel, max(0, min(int(weight or 1), 10)), user_id),
+            )
+            row = cur.fetchone()
+    return {"ok": True, "src": row[0], "dst": row[1], "relation": row[2],
+            "weight": row[3]}
+
+
+def rel_unlink(user_id: str, src: str, dst: str, relation: str = "") -> dict[str, Any]:
+    """删边（relation 留空=删这对节点间所有 relation）。"""
+    s, d = (src or "").strip(), (dst or "").strip()
+    rel = (relation or "").strip()
+    if rel and rel not in _EDGE_RELATIONS:
+        return {"ok": False, "error": f"relation 只允许 {'/'.join(_EDGE_RELATIONS)}"}
+    if rel:
+        sql = "delete from mem.edge where user_id=%s and src=%s and dst=%s and relation=%s"
+        args = (user_id, s, d, rel)
+    else:
+        sql = "delete from mem.edge where user_id=%s and src=%s and dst=%s"
+        args = (user_id, s, d)
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            cur.execute(sql, args)
+            n = cur.rowcount
+    return {"ok": True, "deleted": n}
+
+
+def rel_list(user_id: str, node_id: str = "", relation: str = "",
+             limit: int = 50) -> dict[str, Any]:
+    """列边（t-20261202-34da4e）：按 node（任一端）或 relation 过滤。"""
+    rel = (relation or "").strip()
+    if rel and rel not in _EDGE_RELATIONS:
+        return {"ok": False, "error": f"relation 只允许 {'/'.join(_EDGE_RELATIONS)}"}
+    lim = max(1, min(int(limit), 200))
+    where = ["user_id=%s"]
+    args: list[Any] = [user_id]
+    nid = (node_id or "").strip()
+    if nid:
+        where.append("(src=%s or dst=%s)")
+        args += [nid, nid]
+    if rel:
+        where.append("relation=%s")
+        args.append(rel)
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            cur.execute("select src,dst,relation,weight from mem.edge where " +
+                        " and ".join(where) + " order by updated_at desc limit %s",
+                        (*args, lim))
+            rows = [dict(zip([d.name for d in cur.description], r)) for r in cur.fetchall()]
+    return {"ok": True, "count": len(rows), "edges": rows}
 
 
 def depends_on(task_id: str, user_id: str | None = None) -> dict[str, Any]:

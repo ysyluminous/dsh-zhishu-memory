@@ -487,6 +487,7 @@ def _personal_rows(
     weights: list[float] | None = None,
     include_pending: bool = False,
     include_history: bool = False,
+    kind: str = "",
 ) -> list[dict[str, Any]]:
     # 版本管理 B 档（2026-11-29 用户定）：默认只出最新——被接替的旧条照旧不出现；
     # 显式 include_history=true 才把旧条放回来（历史要查得到，口径见 app/doc_version.py）。
@@ -507,6 +508,8 @@ def _personal_rows(
     score_doc = (
         f"({score_doc}) * (case when title ~* %(meta_re)s then %(meta_pen)s else 1.0 end)"
     )
+    # kind 过滤（t-20261202-34da4e）：只在 personal 文档侧生效，空=不过滤（向后兼容）。
+    kind_sql = " and kind = %(kind)s" if kind else ""
     terms = [str(params.get(f"t{i}", "")) for i in range(n_terms)]
     rows: list[dict[str, Any]] = []
     cur.execute(
@@ -515,7 +518,7 @@ def _personal_rows(
             where user_id = %(uid)s and ({match_doc})
               and (%(incl_pending)s or path not like '%%/pending/%%')
               and path not like '%%/rejected/%%'
-              {sup_filter}
+              {sup_filter}{kind_sql}
             order by score desc, updated_at desc limit %(lim)s""",
         params,
     )
@@ -571,7 +574,7 @@ def _personal_rows(
 
 
 def search_personal(query: str, user_id: str, limit: int = 10, include_pending: bool = False,
-                    include_history: bool = False) -> list[dict[str, Any]]:
+                    include_history: bool = False, kind: str = "") -> list[dict[str, Any]]:
     """个人检索：gram 模式按 IDF 加权覆盖度召回 + 加权排序；legacy 模式保持原行为。
 
     user_id 过滤是 SQL 硬条件，检索结果不会跨用户（隔离用例见 tests/test_search_isolation.py）。
@@ -587,6 +590,7 @@ def search_personal(query: str, user_id: str, limit: int = 10, include_pending: 
         "lim": limit,
         "q": q,
         "qpat": _like(q),  # 整条 query 的转义 like 模式，供引用惩罚使用
+        "kind": (kind or "").strip(),
     }
     for i, term in enumerate(terms):
         params[f"p{i}"] = _like(term)
@@ -597,18 +601,18 @@ def search_personal(query: str, user_id: str, limit: int = 10, include_pending: 
             weights = _idf_weights(cur, user_id, len(terms), params) if gram_mode else None
             first_op = "cover" if gram_mode else "and"
             out = _personal_rows(cur, params, len(terms), limit, first_op, weights, include_pending,
-                                 include_history)
+                                 include_history, kind)
             if gram_mode and len(out) < 3 and len(terms) > 1:
                 # 召回不足时补一轮 OR 并合并（漏召回比排错更严重，宁可多给候选再精排）
                 extra = _personal_rows(cur, params, len(terms), limit, "or", weights, include_pending,
-                                       include_history)
+                                       include_history, kind)
                 seen = {r.get("id") for r in out}
                 out += [r for r in extra if r.get("id") not in seen]
                 out.sort(key=lambda x: (x.get("score") or 0.0, x.get("date") or ""), reverse=True)
                 out = out[:limit]
             if not out and len(terms) > 1:
                 out = _personal_rows(cur, params, len(terms), limit, "or", weights, include_pending,
-                                     include_history)
+                                     include_history, kind)
     return out
 
 
@@ -708,19 +712,21 @@ def _search_rule_results(user_id: str, query: str,
 
 
 def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", include_pending: bool = False,
-           include_conversations: bool = True, include_history: bool = False) -> dict[str, Any]:
+           include_conversations: bool = True, include_history: bool = False,
+           kind: str = "") -> dict[str, Any]:
     # 2026-11-30：与 gate 同一套查询清洗（只洗查询，不洗正文；剥前剥后留证）。
     _strip_info = _query_clean.strip(query or "")
     _query_clean.log_strip(_strip_info, "search", "", None)
     query = _strip_info["clean"]
     scope = (scope or "auto").lower()
     limit = max(1, min(limit, 50))
+    kf = (kind or "").strip()
     if scope == "personal":
-        results = search_personal(query, user_id, limit, include_pending, include_history)
+        results = search_personal(query, user_id, limit, include_pending, include_history, kf)
     elif scope == "public":
         results = search_public(query, limit)
     else:
-        personal = search_personal(query, user_id, limit, include_pending, include_history)
+        personal = search_personal(query, user_id, limit, include_pending, include_history, kf)
         public = search_public(query, limit)
         results = (personal + public)[:limit]
 
@@ -755,6 +761,7 @@ def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", inclu
     return {
         "query": query,
         "scope": scope,
+        "kind_filter": kf,
         "include_history": bool(include_history),
         "results": results,
         "count": len(results),
@@ -769,6 +776,38 @@ def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", inclu
             "要看历史旧条用 include_history=true。",
         ],
     }
+
+
+def doc_list(user_id: str, kind: str = "", path_prefix: str = "", limit: int = 50,
+             include_pending: bool = False) -> dict[str, Any]:
+    """按 kind / path 前缀列文档（t-20261202-34da4e）：补 search 之外的确定性列举。
+
+    空条件=全部（按 updated_at desc）；path_prefix 用 like，% 由 _like 转义。
+    待审区默认不含，要显式 include_pending=True。
+    """
+    where = ["user_id=%s"]
+    args: list[Any] = [user_id]
+    k = (kind or "").strip()
+    if k:
+        where.append("kind=%s")
+        args.append(k)
+    p = (path_prefix or "").strip()
+    if p:
+        # 前缀语义：转义通配符后只补尾 %（_like 会再包一层，这里直接拼）。
+        esc = p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where.append("path like %s")
+        args.append(esc + "%")
+    if not include_pending:
+        where.append("path not like '%%/pending/%%'")
+    lim = max(1, min(int(limit), 200))
+    sql = ("select path,kind,title,left(body,200) as snippet,updated_at "
+           "from mem.doc where " + " and ".join(where) +
+           " order by updated_at desc limit %s")
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            cur.execute(sql, (*args, lim))
+            rows = [dict(zip([d.name for d in cur.description], r)) for r in cur.fetchall()]
+    return {"ok": True, "kind": k, "path_prefix": p, "count": len(rows), "docs": rows}
 
 
 def doc_get(user_id: str, doc_id: str, max_chars: int = 20000) -> dict[str, Any]:
@@ -907,6 +946,29 @@ _HELP_GUIDE: dict[str, Any] = {
             "when": "开工前立刻认领任务（原子防重：已被认领/进行中会被拒，不覆盖；depends-on 前置非 done 会被拒）。",
             "example": 'collab_task_claim(task_id="t-...", ai_id="catpaw", via="mcp", model="longcat-2.5")',
             "notes": "写操作；传 via/model/vendor/tool 让 run_log 回答「哪个模型/哪个AI/什么时间/执行方式」。前置未 done 时返回「前置未完成：<tid>」并记 blocked 行；force=true 应急旁路（记 claim_forced）。",
+        },
+        "rel_link": {
+            "when": "建实体关系边（写）：src --relation--> dst；重复建边只更新不新增。",
+            "example": 'rel_link(relation="plan", src="doc:projects/task-card-template-v1.md", dst="task:t-20261202-xxxx")',
+            "notes": "relation 限 derives/plan/splits-to/governed-by；node_id 必须带 type: 前缀，裸 id 拒绝。",
+        },
+        "rel_unlink": {
+            "when": "删实体关系边（写）：relation 留空=删这对节点间所有 relation。",
+            "example": 'rel_unlink(src="doc:x.md", dst="task:t-xxx", relation="plan")',
+        },
+        "rel_list": {
+            "when": "列实体关系边（只读）：按 node（任一端）或 relation 过滤。",
+            "example": 'rel_list(node_id="task:t-xxx", relation="derives")',
+        },
+        "mem_doc_list": {
+            "when": "按 kind / path 前缀列文档（只读）：补 search 之外的确定性列举。",
+            "example": 'mem_doc_list(kind="note", path_prefix="projects/idea-", limit=20)',
+            "notes": "待审区默认不含；path_prefix 是前缀语义（自动转义 %/_）。",
+        },
+        "search": {
+            "when": "不知道在哪先全局检索；kind 可选按 doc.kind 过滤（rule/redline/note/...）。",
+            "example": 'search(query="表治理", kind="rule")',
+            "notes": "kind 只在 personal 侧生效；留空=不过滤（向后兼容）；返回含 kind_filter 回显。",
         },
         "task_deps": {
             "when": "开工前看依赖：前置（depends-on，全部 done 才可认领）与后续（blocks）及状态。",
@@ -1063,7 +1125,10 @@ def help_text(topic: str = "") -> dict[str, Any]:
     aliases = {
         "search": ["search", "conv_search", "conv_list", "conv_get", "doc_get"],
         "conversation": ["search", "conv_search", "conv_list", "conv_get", "doc_get"],
-        "write": ["remember", "pending"],
+        "write": ["remember", "pending",
+                  # 任务卡模板 v1（t-20261202-34da4e）：写卡时按此模板必填
+                  "rel_link", "rel_unlink", "rel_list", "mem_doc_list",
+                  "task_deps", "collab_task_register"],
         "review": ["pending", "doc_history", "feedback", "review"],
         "rule": ["remember", "rule_set", "rule_list", "review"],
         "rules": ["remember", "rule_set", "rule_list", "review"],
@@ -1086,12 +1151,23 @@ def help_text(topic: str = "") -> dict[str, Any]:
     names = aliases.get(key)
     if not names:
         return {"ok": False, "error": f"未知 topic：{topic}", "topics": sorted(aliases)}
-    return {
+    out = {
         "ok": True,
         "topic": key,
         "tools": {name: _HELP_GUIDE["tools"].get(name, {}) for name in names},
         "order": _HELP_GUIDE["order"],
     }
+    # 任务卡模板 v1（t-20261202-34da4e）：help(topic=write) 附模板必填与写回四件套口径。
+    if key == "write":
+        out["card_template_v1"] = {
+            "doc": "projects/task-card-template-v1.md",
+            "required": ["task_id", "type", "priority", "references",
+                         "handoff_brief", "acceptance"],
+            "rule": "cloud/owner/20261202-9de436bf.md",
+            "delivery_rule": "cloud/owner/20261202-43feaef7.md",
+            "write_back_4": ["执行日志≥3条", "产出入库+references边", "决策请示入mem.ask", "DDL同步install/init.sql"],
+        }
+    return out
 
 
 def capabilities() -> dict[str, Any]:

@@ -189,22 +189,74 @@ def _need_user() -> dict[str, str]:
 
 @mcp.tool
 def search(query: str, limit: int = 10, scope: str = "auto", include_pending: bool = False,
-           include_conversations: bool = True, include_history: bool = False) -> dict[str, Any]:
+           include_conversations: bool = True, include_history: bool = False,
+           kind: str = "") -> dict[str, Any]:
     """Search personal memory (scope=personal), public CMS/X (scope=public), or both (auto).
 
     v1 review-gated: 默认只搜「已通过审核」的正式区；待审区要显式 include_pending=True 才看得到。
     返回 results（type=doc|conversation）与 conversation_hits（消息级命中，带 session/seq/at/anchor）。
     版本管理（2026-11-29 B 档，用户定「先查最新」）：默认只出最新一版，命中项带
     is_current / superseded_by / newer / versions；要看被接替的旧条传 include_history=True。
+    kind（t-20261202-34da4e）：可选按 doc.kind 过滤（rule/redline/note/event/...），只在 personal 侧生效；留空=不过滤。
     """
     try:
         user = _need_user()
         return service.search(query, user["id"], limit=limit, scope=scope,
                               include_pending=include_pending,
                               include_conversations=include_conversations,
-                              include_history=include_history)
+                              include_history=include_history, kind=kind)
     except Exception as e:
         return {"error": str(e), "results": []}
+
+
+@mcp.tool
+def mem_doc_list(kind: str = "", path_prefix: str = "", limit: int = 50,
+                 include_pending: bool = False) -> dict[str, Any]:
+    """列文档（只读，t-20261202-34da4e）：按 kind / path 前缀确定性列举，补 search 之外的「全量清单」。
+
+    kind 空=全部；path_prefix 如 `projects/idea-`；待审区默认不含，要显式 include_pending=true。
+    返回 {ok, count, docs:[{path,kind,title,snippet,updated_at}]}。
+    """
+    try:
+        user = _need_user()
+        return _doc_list_fn(user["id"], kind=kind, path_prefix=path_prefix,
+                        limit=limit, include_pending=include_pending)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def rel_link(relation: str, src: str, dst: str, weight: int = 1) -> dict[str, Any]:
+    """建实体关系边（写，t-20261202-34da4e）：src --relation--> dst。
+
+    relation 限 derives/plan/splits-to/governed-by；node_id 必须带 type: 前缀
+    （task:/doc:/rule:/board_card: 等）。重复建边只更新 weight/时间，不新增行。
+    """
+    try:
+        user = _need_user()
+        return _rel_link_svc(user["id"], relation, src, dst, weight)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def rel_unlink(src: str, dst: str, relation: str = "") -> dict[str, Any]:
+    """删实体关系边（写，t-20261202-34da4e）：relation 留空=删这对节点间所有 relation。"""
+    try:
+        user = _need_user()
+        return _rel_unlink_svc(user["id"], src, dst, relation)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def rel_list(node_id: str = "", relation: str = "", limit: int = 50) -> dict[str, Any]:
+    """列实体关系边（只读，t-20261202-34da4e）：按 node（任一端）或 relation 过滤。"""
+    try:
+        user = _need_user()
+        return _rel_list_svc(user["id"], node_id=node_id, relation=relation, limit=limit)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 
 
 @mcp.tool
@@ -469,7 +521,12 @@ register_test_report_tools(mcp)
 # 派单 dispatch / 删除任务 / sweep 仍走 console API，不在这里开写面。
 # 鉴权口径：user_id 由 x-api-key 解析（_need_user）；ai_id 由调用方自报（执行 AI 自己的
 # id，如 paseo-pi），与 REST /console/api/collab/task/* 的 body 同名字段一致。
-from .collab import claim, depends_on, finish, heartbeat, progress, task_create, task_list  # noqa: E402
+from .collab import (claim, depends_on, finish, heartbeat, progress,
+                     rel_link as _rel_link_svc, rel_list as _rel_list_svc,
+                     rel_unlink as _rel_unlink_svc,
+                     task_create, task_list, validate_card_brief)  # noqa: E402
+_doc_list_fn = service.doc_list
+_search_svc = service.search
 
 
 @mcp.tool
@@ -660,6 +717,11 @@ def collab_task_register(title: str, capability: str = "", requirement: str = ""
             brief = json.loads(brief_json)
             if not isinstance(brief, dict):
                 raise ValueError("brief_json 必须是 JSON 对象")
+            # 模板 v1 必填（t-20261202-34da4e）：缺哪项就拒并指出，不静默放行。
+            miss = validate_card_brief(brief)
+            if miss:
+                return {"ok": False, "error": "任务卡模板 v1 缺项：" + ",".join(miss),
+                        "missing": miss}
         if (importance and not urgency) or (urgency and not importance):
             return {"ok": False,
                     "error": "importance/urgency 必须成对传入（1-5）；缺省请两个都不传（走启发式）"}

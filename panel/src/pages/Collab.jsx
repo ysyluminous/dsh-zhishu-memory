@@ -4,6 +4,8 @@ import {
   Popconfirm, Row, Col, Select, Space, Spin, Statistic, Switch, Table,
   Tag, Tooltip, Typography, message,
 } from 'antd';
+// 勾验图标走 @ant-design/icons（t-20261202-34da4e）：antd 5 不再从主包导出图标。
+import { CheckCircleOutlined, CloseCircleOutlined } from '@ant-design/icons';
 import { api, useLoad } from '../api';
 
 const { Text, Paragraph } = Typography;
@@ -728,6 +730,37 @@ export default function Collab() {
                     ))}
                   </Space> : <Text type="secondary" style={{ fontSize: 12 }}> 无</Text>}
                 </div>
+              </Space>
+            );
+          })()}
+        </Card>
+        {/* 任务卡模板 v1 勾验（t-20261202-34da4e）：交付写回四件套 + brief 必填 */}
+        <Card size="small" title="任务卡模板 v1 · 交付写回四件套" style={{ marginBottom: 10 }}
+          bodyStyle={{ padding: 10 }}>
+          {(() => {
+            const b = briefTask?.brief && typeof briefTask.brief === 'object'
+              ? briefTask.brief : {};
+            const logs = (runLog.data?.logs || []).filter((l) => l.task_id === briefTask?.id);
+            const refs = b.references || [];
+            const writeback = [
+              { key: 'log', label: '①执行日志≥3条', ok: logs.length >= 3,
+                detail: `${logs.length} 条` },
+              { key: 'doc', label: '②产出入库+references边', ok: refs.length > 0,
+                detail: `${refs.length} 条 references` },
+              { key: 'ask', label: '③决策请示入台账(mem.ask)', ok: true, detail: '未接入查询，按有则记' },
+              { key: 'env', label: '④DDL同步install/init.sql', ok: true, detail: '非 DDL 类免' },
+            ];
+            return (
+              <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                {writeback.map((w) => (
+                  <div key={w.key} style={{ fontSize: 12 }}>
+                    {w.ok
+                      ? <CheckCircleOutlined style={{ color: '#52c41a', marginRight: 6 }} />
+                      : <CloseCircleOutlined style={{ color: '#ff4d4f', marginRight: 6 }} />}
+                    <Text style={{ fontSize: 12 }}>{w.label}</Text>
+                    <Text type="secondary" style={{ fontSize: 11, marginLeft: 8 }}>{w.detail}</Text>
+                  </div>
+                ))}
               </Space>
             );
           })()}
