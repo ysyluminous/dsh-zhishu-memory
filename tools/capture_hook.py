@@ -20,7 +20,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-INGEST = os.getenv("MEM_INGEST_URL", "http://127.0.0.1:8770/ingest")
+INGEST = os.getenv("MEM_INGEST_URL", "http://127.0.0.1:41012/ingest")
 TIMEOUT = float(os.getenv("MEM_INGEST_TIMEOUT", "6"))
 LOG = Path(os.path.expanduser("~")) / ".ai-native-capture" / "errors.log"
 

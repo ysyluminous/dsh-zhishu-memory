@@ -11,6 +11,9 @@
      规则与逐批核对都在 tools/archive_live_event.py 里，本脚本只调用它；
   2) 只 VACUUM (ANALYZE)，不 VACUUM FULL、不 TRUNCATE、不 DROP——空间回收靠归档；
   3) 任何一步失败：写一条 outcome=fail 的日志并退出码非 0，不静默。
+  4) 投影优先（2026-12-02 t-20261202-5c8341）：先把 live_event 里 reconciled_at is null
+     的行投影进 conv_message（tools/backfill_conv_message.py --apply），再归档。
+     不加这一步，归档会把「已对账但未投影」的行当候选搬走，而 conv_message 永远停在旧水位。
 """
 from __future__ import annotations
 
@@ -112,12 +115,33 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="只巡检，不写库")
     ap.add_argument("--no-archive", action="store_true", help="跳过归档")
+    ap.add_argument("--no-reconcile", action="store_true", help="跳过 live_event→conv_message 投影")
     ap.add_argument("--older-days", type=int, default=7)
     args = ap.parse_args()
 
     t0 = time.time()
     entry = {"ts": datetime.now().astimezone().isoformat(timespec="seconds"),
              "dry_run": args.dry_run, "outcome": "ok"}
+
+    # ① 先把未对账事件投影进 conv_message。顺序不能颠倒：archive 只搬「已对账」的行，
+    #    若先归档，未投影的事件会被当候选搬进 archive，conv_message 的水位就再也追不上。
+    if not args.dry_run and not args.no_reconcile:
+        cmd = [sys.executable, str(REPO / "tools" / "backfill_conv_message.py"), "--apply"]
+        p = subprocess.run(cmd, cwd=str(REPO), capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+        tail = [l for l in (p.stdout or "").splitlines() if l.strip()]
+        entry["reconcile_exit"] = p.returncode
+        entry["reconcile_tail"] = tail[-1:] or []
+        # 投影失败不许继续归档：否则未投影数据被搬走就不可逆了
+        if p.returncode != 0:
+            entry["outcome"] = "fail"
+            entry["reconcile_stderr"] = (p.stderr or "")[-400:]
+            LOG.parent.mkdir(parents=True, exist_ok=True)
+            with LOG.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
+            print(json.dumps(entry, ensure_ascii=False, indent=2, default=str))
+            print("[LOG] " + str(LOG))
+            return 1
 
     if not args.dry_run and not args.no_archive:
         cmd = [sys.executable, str(REPO / "tools" / "archive_live_event.py"), "--apply",
