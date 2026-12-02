@@ -524,7 +524,9 @@ register_test_report_tools(mcp)
 from .collab import (claim, depends_on, finish, heartbeat, progress,
                      rel_link as _rel_link_svc, rel_list as _rel_list_svc,
                      rel_unlink as _rel_unlink_svc,
-                     task_create, task_list, validate_card_brief)  # noqa: E402
+                     task_create, task_list, task_update as _task_update_svc,
+                     tasks_detail as _tasks_detail_svc,
+                     validate_card_brief)  # noqa: E402
 _doc_list_fn = service.doc_list
 _search_svc = service.search
 
@@ -734,6 +736,35 @@ def collab_task_register(title: str, capability: str = "", requirement: str = ""
                            want_post=want_post,
                            importance=importance, urgency=urgency,
                            parent_card=parent_card or None, user_id=user["id"])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_update(task_id: str, importance: int = 0, urgency: int = 0,
+                       deadline: str = "", title: str = "", note: str = "") -> dict[str, Any]:
+    """修改任务元信息（写，t-20261202-892b04）：importance/urgency 改完立即重算
+    roi_score/quadrant 并刷 updated_at，两列表顺序即时反映。0/空=不改该项。"""
+    try:
+        user = _need_user()
+        return _task_update_svc(task_id,
+                                importance=int(importance) if importance else None,
+                                urgency=int(urgency) if urgency else None,
+                                deadline=deadline or None, title=title, note=note,
+                                ai_id=str(user["id"]), user_id=user["id"])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_tasks_detail(limit: int = 100, sort: str = "roi",
+                        state: str = "") -> dict[str, Any]:
+    """任务列表+最近执行摘要（只读，t-20261202-892b04）：sort=roi（默认）/updated/deadline。"""
+    try:
+        user = _need_user()
+        if sort not in ("roi", "updated", "deadline"):
+            return {"ok": False, "error": "sort 只能是 roi/updated/deadline"}
+        return _tasks_detail_svc(limit=limit, user_id=user["id"], sort=sort, state=state)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

@@ -508,6 +508,9 @@ def _personal_rows(
     score_doc = (
         f"({score_doc}) * (case when title ~* %(meta_re)s then %(meta_pen)s else 1.0 end)"
     )
+    # path/id trigram 权重（t-20261202-4beec3②）：path 与 query 的相似度入分——
+    # 用 id 串/路径片段搜时相关 doc 靠它浮上来；中文 query 与 ascii path 的 trigram≈0，不扰常规排序。
+    score_doc = f"({score_doc}) + similarity(lower(path), lower(%(q)s)) * 1.0"
     # kind 过滤（t-20261202-34da4e）：只在 personal 文档侧生效，空=不过滤（向后兼容）。
     kind_sql = " and kind = %(kind)s" if kind else ""
     terms = [str(params.get(f"t{i}", "")) for i in range(n_terms)]
@@ -571,6 +574,91 @@ def _personal_rows(
         })
     rows.sort(key=lambda x: (x.get("score") or 0.0, x.get("date") or ""), reverse=True)
     return rows[:limit]
+
+
+# ---------------------------------------------------------------------------
+# exact-id / path 精确检索（t-20261202-4beec3 · idea dc3ef6b0）
+# 实测反例（2026-11-21 技术副总与审计双口径）：cloud/owner/20261119-b5b48495.md
+# 按主题能召回（排第 6），但用 id 串 b5b48495 搜 → 命中里没有它。
+# 缺的是「按 id/path 精确检索」通道，而非文档未入检索。做法：
+#   ① 预过滤：query 里的 path 片段 / id 串（≥8 位且含数字的 hex，纯字母 hex 词
+#      如 decade/deface 不算 id）→ mem.doc.path ILIKE 直查，命中即置顶；
+#   ② 索引加权：mem.doc.path 建 gin_trgm_ops 索引 + 排序层加 similarity(path, query)
+#      权重——path/id 类 query 即便没走预过滤也能浮上来（中文 query 的 trigram≈0，不扰常规排序）。
+# 约束：只加检索通道、不动写入链路；失败吞异常（精确通道是增强，不拖死主检索）。
+# ---------------------------------------------------------------------------
+_EXACT_PATH_TOKEN_RE = re.compile(r"[\w\-./]*\.(?:md|json|py|sql)|[\w\-]+/[\w\-./]+")
+_EXACT_HEX_RE = re.compile(r"\b[0-9a-f]{8,40}\b")
+
+
+def _exact_tokens(q: str) -> list[str]:
+    """从 query 里取 id 串 / path 片段候选（去重、封顶 4 个）。"""
+    tokens: list[str] = []
+    for m in _EXACT_PATH_TOKEN_RE.finditer(q):
+        t = m.group(0)
+        if len(t) >= 6:
+            tokens.append(t)
+    for m in _EXACT_HEX_RE.finditer(q):
+        t = m.group(0)
+        if any(ch.isdigit() for ch in t):
+            tokens.append(t)
+    return list(dict.fromkeys(tokens))[:4]
+
+
+def _exact_id_path_hits(query: str, user_id: str, limit: int = 3,
+                        include_pending: bool = False,
+                        include_history: bool = False) -> list[dict[str, Any]]:
+    """query 里的 id 串/path 片段 → path ILIKE 预过滤，命中置顶（exact_path > exact_id）。"""
+    q = (query or "").strip()
+    tokens = _exact_tokens(q)
+    if not tokens:
+        return []
+    sup_filter = "" if include_history else _visibility.hidden_param()
+    out: list[dict[str, Any]] = []
+    try:
+        with _conn(MEM_DSN) as c:
+            with c.cursor() as cur:
+                for t in tokens:
+                    pat = "%" + t.replace("_", r"\_").replace("%", r"\%") + "%"
+                    mode = "exact_path" if ("/" in t or t.lower().endswith((".md", ".json", ".py", ".sql"))) else "exact_id"
+                    cur.execute(
+                        f"""select path, kind, title, body, updated_at,
+                                   similarity(lower(path), lower(%(tok)s)) as sim
+                            from mem.doc
+                            where user_id = %(uid)s and path ilike %(pat)s
+                              and (%(incl_pending)s or path not like '%%/pending/%%')
+                              and path not like '%%/rejected/%%'
+                              {sup_filter}
+                            order by sim desc, updated_at desc
+                            limit %(lim)s""",
+                        _visibility.with_hidden({
+                            "uid": user_id, "tok": t, "pat": pat,
+                            "incl_pending": bool(include_pending), "lim": limit,
+                        }),
+                    )
+                    for row in cur.fetchall():
+                        at = row[4].isoformat() if row[4] else None
+                        out.append({
+                            "scope": "personal", "type": "doc", "source": "mem.doc",
+                            "kind": row[1], "id": row[0], "title": row[2] or "",
+                            "snippet": _snippet(row[3]), "date": at, "at": at,
+                            "last_synced_at": at,
+                            "anchor": _anchor("mem.doc", row[0], at=at),
+                            "meta": _is_meta_note(row[2] or "", row[0] or ""),
+                            "match": {"via": mode, "token": t, "path_sim": round(float(row[5]), 4)},
+                            "score": 99999.0, "exact": True, "recall_mode": mode,
+                        })
+    except Exception:
+        return []
+    # 多 token 命中同一条时去重（保第一个=最高 sim），再按 exact_path 优先稳定排序
+    seen: set[str] = set()
+    dedup = []
+    for r in sorted(out, key=lambda x: (0 if x["recall_mode"] == "exact_path" else 1,
+                                        -(x["match"]["path_sim"])), ):
+        if r["id"] not in seen:
+            seen.add(r["id"])
+            dedup.append(r)
+    return dedup[:limit]
 
 
 def search_personal(query: str, user_id: str, limit: int = 10, include_pending: bool = False,
@@ -737,6 +825,20 @@ def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", inclu
             results, rule_items = _search_rule_results(user_id, query, results)
         except Exception:
             rule_items = []
+
+    # exact-id / path 精确通道（t-20261202-4beec3）：命中即置顶——
+    # 拼在规则层之后（规则契约 WO-F2 只保证规则在普通文档前，不与精确命中抢首位），
+    # 并从常规结果里去掉同 id 重复项。失败吞异常，不影响主检索。
+    if scope != "public":
+        try:
+            _exact = _exact_id_path_hits(query, user_id, limit=3,
+                                         include_pending=include_pending,
+                                         include_history=include_history)
+            if _exact:
+                _seen = {h["id"] for h in _exact}
+                results = [*_exact, *(r for r in results if r.get("id") not in _seen)]
+        except Exception:
+            pass
 
     # P0（2026-11-19）：文档/会话元数据常常只沾到 query 里的一两个词，
     # 真正「聊过这件事」的会话在 13 万条消息里。单独给一栏会话命中，
@@ -970,6 +1072,15 @@ _HELP_GUIDE: dict[str, Any] = {
             "example": 'search(query="表治理", kind="rule")',
             "notes": "kind 只在 personal 侧生效；留空=不过滤（向后兼容）；返回含 kind_filter 回显。",
         },
+        "collab_task_update": {
+            "when": "改任务 importance/urgency（写）：改完立即重算 roi_score/quadrant 并刷 updated_at，两列表顺序即时反映。",
+            "example": 'collab_task_update(task_id="t-...", importance=5, urgency=4)',
+            "notes": "0/空=不改该项；importance/urgency 必须 1..5；可同时改 deadline/title。",
+        },
+        "collab_tasks_detail": {
+            "when": "任务列表+最近执行摘要（只读）：sort=roi（默认）/updated/deadline，口径同 task_list。",
+            "example": 'collab_tasks_detail(limit=50, sort="roi")',
+        },
         "task_deps": {
             "when": "开工前看依赖：前置（depends-on，全部 done 才可认领）与后续（blocks）及状态。",
             "example": 'task_deps(task_id="t-20261202-xxxx")',
@@ -1134,6 +1245,7 @@ def help_text(topic: str = "") -> dict[str, Any]:
         "rules": ["remember", "rule_set", "rule_list", "review"],
         "collab": ["collab_task_list", "collab_task_claim", "collab_task_heartbeat",
                    "collab_task_progress", "collab_task_finish", "collab_task_register",
+                   "collab_task_update", "collab_tasks_detail",
                    "run_log_list"],
         "archive": ["archive_move", "archive_rollback", "archive_status", "archive_log",
                     "content_void", "content_recover"],
@@ -2886,6 +2998,15 @@ def select_recall(query: str, user_id: str, limit: int = 5,
         item = dict(state_hits[0])
         item["recall_mode"] = "state"
         picked.append(item)
+    # exact-id / path 精确命中置顶（t-20261202-4beec3）：gate 召回与 search 同口径；
+    # 失败吞异常，不影响 gate 主路径。
+    try:
+        _exact = _exact_id_path_hits(q, user_id, limit=3, include_pending=include_pending)
+        if _exact:
+            _seen = {h["id"] for h in _exact}
+            picked = [*_exact, *(r for r in picked if r.get("id") not in _seen)]
+    except Exception:
+        pass
     return picked
 
 

@@ -12,7 +12,8 @@ alter table mem.task_run_log add constraint task_run_log_event_ck
     check (event in ('claim','heartbeat','progress','finish','fail','timeout','handoff',
                      'reassign','escalate','import',
                      'blocked','claim_forced','dispatch_forced','timeout_skip',
-                     'audit_pass','audit_conditional_pass','audit_reject','review_missing'));
+                     'audit_pass','audit_conditional_pass','audit_reject','review_missing',
+                     'task_update'));
 
 -- 事件流同步扩展（blocked 等事件进 collab_event）。
 alter table mem.collab_event drop constraint if exists collab_event_type_ck;
@@ -20,7 +21,8 @@ alter table mem.collab_event add constraint collab_event_type_ck
     check (type in ('dispatch','claim','heartbeat','handoff','timeout','reassign','sos','ack',
                     'ruling','rescue_start','rescue_done','escalate','note',
                     'blocked','claim_forced','dispatch_forced','timeout_skip',
-                     'audit_pass','audit_conditional_pass','audit_reject','review_missing'));
+                     'audit_pass','audit_conditional_pass','audit_reject','review_missing',
+                     'task_update'));
 
 commit;
 

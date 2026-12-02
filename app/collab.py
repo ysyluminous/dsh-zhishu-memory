@@ -1088,16 +1088,30 @@ def probe_report(rows: Any, user_id: str | None = None) -> dict[str, Any]:
 
 # ── 路由注册 ─────────────────────────────────────────────────────────────────
 
-def tasks_detail(limit: int = 100, user_id: str | None = None) -> dict[str, Any]:
+def tasks_detail(limit: int = 100, user_id: str | None = None,
+                 sort: str = "roi", state: str = "") -> dict[str, Any]:
     """任务列表 + 每任务最近执行摘要（T3 面板聚合，只读）。
 
     每个任务附 last_run（run_log 最新一行：event/ai/model/vendor/via/ts/note），
     供面板展示「模型/最近执行」列与复制交底入口。
+    sort（t-20261202-892b04）：roi（默认，roi_score desc, created_at asc）|
+    updated（updated_at desc）| deadline（deadline asc nulls last）。与 task_list 口径一致。
+    state 可过滤。
     """
     uid = user_id or DEFAULT_USER
     lim = max(1, min(int(limit), 500))
+    order = {
+        "roi": "t.roi_score desc, t.created_at asc",
+        "updated": "t.updated_at desc",
+        "deadline": "t.deadline asc nulls last, t.created_at asc",
+    }.get(sort, "t.roi_score desc, t.created_at asc")
+    where = "t.user_id=%s"
+    params: list[Any] = [uid]
+    if state:
+        where += " and t.state=%s"
+        params.append(state)
     rows = _rows(
-        """select t.*, p.name as post_name, p.bound_tool as post_bound_tool,
+        f"""select t.*, p.name as post_name, p.bound_tool as post_bound_tool,
                   p.duties as post_duties, p.rules_refs as post_rules_refs,
                   p.context_pack_path as post_context_pack_path,
                   p.handover_doc_path as post_handover_doc_path,
@@ -1113,11 +1127,55 @@ def tasks_detail(limit: int = 100, user_id: str | None = None) -> dict[str, Any]
                 where l.user_id=t.user_id and l.task_id=t.id
                 order by l.id desc limit 1
            ) l on true
-           where t.user_id=%s
-           order by t.updated_at desc limit %s""",
-        (uid, lim),
+           where {where}
+           order by {order} limit %s""",
+        (*params, lim),
     )
-    return {"ok": True, "tasks": rows}
+    return {"ok": True, "sort": sort, "state": state, "count": len(rows), "tasks": rows}
+
+
+def task_update(task_id: str, importance: int | None = None, urgency: int | None = None,
+                deadline: Any = None, title: str = "", note: str = "",
+                ai_id: str = "", user_id: str | None = None) -> dict[str, Any]:
+    """修改任务元信息（t-20261202-892b04）：任一 importance/urgency 写入即重算
+    roi_score/quadrant 并刷 updated_at，两列表顺序即时反映。校验 imp/urg 1..5。
+
+    不阻塞既有写入路径；只改显式传入的字段（None/空=不改）。
+    """
+    uid = user_id or DEFAULT_USER
+    t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
+    if not t:
+        raise ValueError(f"任务 {task_id} 不存在")
+    imp = t["importance"]
+    urg = t["urgency"]
+    if importance is not None:
+        if not (1 <= int(importance) <= 5):
+            raise ValueError("importance 必须在 1..5")
+        imp = int(importance)
+    if urgency is not None:
+        if not (1 <= int(urgency) <= 5):
+            raise ValueError("urgency 必须在 1..5")
+        urg = int(urgency)
+    roi, quad = _roi_calc(imp, urg)
+    ttl = (title or "").strip() or None
+    dl = _parse_dt(deadline) if deadline else None
+    _exec(
+        """update mem.collab_task
+              set importance=%s, urgency=%s, roi_score=%s, quadrant=%s,
+                  deadline=coalesce(%s, deadline),
+                  title=coalesce(%s, title),
+                  updated_at=now()
+            where user_id=%s and id=%s""",
+        (imp, urg, roi, quad, dl, ttl, uid, task_id),
+    )
+    _run_log(task_id, "task_update", ai_id=ai_id or str(t.get("ai_id") or ""),
+             state_before=str(t.get("state") or ""), state_after=str(t.get("state") or ""),
+             note=note or f"imp={imp} urg={urg} → roi={roi} {quad}", user_id=uid)
+    _event("task_update", from_ai=ai_id, task_id=task_id,
+           payload={"importance": imp, "urgency": urg, "roi_score": roi, "quadrant": quad},
+           user_id=uid)
+    return {"ok": True, "id": task_id, "importance": imp, "urgency": urg,
+            "roi_score": roi, "quadrant": quad, "heuristics": False}
 
 
 def decision_related(doc_path: str, user_id: str | None = None) -> dict[str, Any]:
@@ -1569,7 +1627,26 @@ def register_collab(mcp) -> None:  # noqa: ANN001
             lim = int(request.query_params.get("limit", "100"))
         except ValueError:
             lim = 100
-        return JSONResponse(tasks_detail(limit=lim, user_id=_uid(request)))
+        return JSONResponse(tasks_detail(limit=lim, user_id=_uid(request),
+                                         sort=request.query_params.get("sort", "roi"),
+                                         state=request.query_params.get("state", "")))
+
+    async def collab_task_update(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            imp = body.get("importance")
+            urg = body.get("urgency")
+            return JSONResponse(task_update(
+                str(body.get("id", "")),
+                importance=int(imp) if imp not in (None, "") else None,
+                urgency=int(urg) if urg not in (None, "") else None,
+                deadline=body.get("deadline") or None,
+                title=str(body.get("title", "")),
+                note=str(body.get("note", "")),
+                ai_id=str(body.get("ai_id", "")),
+                user_id=_uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
     def collab_run_log(request: Request) -> JSONResponse:
         return JSONResponse(run_log_stream(request.query_params.get("task_id", ""),
@@ -1662,6 +1739,7 @@ def register_collab(mcp) -> None:  # noqa: ANN001
 
     mcp.custom_route("/console/api/collab/tasks", methods=["GET"])(collab_tasks)
     mcp.custom_route("/console/api/collab/tasks-detail", methods=["GET"])(collab_tasks_detail)
+    mcp.custom_route("/console/api/collab/task/update", methods=["POST"])(collab_task_update)
     mcp.custom_route("/console/api/collab/run-log", methods=["GET"])(collab_run_log)
     mcp.custom_route("/console/api/collab/task-deps", methods=["GET"])(collab_task_deps_view)
     mcp.custom_route("/console/api/collab/decision/related", methods=["GET"])(collab_decision_related)
