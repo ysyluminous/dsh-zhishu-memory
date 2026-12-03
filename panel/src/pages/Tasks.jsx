@@ -463,10 +463,11 @@ export default function Tasks() {
     setPages({}); // 换排序回到第一页，避免停在第 N 页看到空列
   }, [sortBy]);
 
-  // 顶部快速录入
+  // 快速录入（t-20261202-001876：默认不再展开，改为「新增」按钮 + 模态框）
   const [quick, setQuick] = useState('idea');
   const [quickTitle, setQuickTitle] = useState('');
   const [quickContent, setQuickContent] = useState('');
+  const [addOpen, setAddOpen] = useState(false);
   const [acceptOpen, setAcceptOpen] = useState(false);
   const [acceptForm, setAcceptForm] = useState({ title: '', criteria: '' });
   const [rejectOpen, setRejectOpen] = useState(false);
@@ -541,6 +542,7 @@ export default function Tasks() {
       if (cfg.criteria) payload.accept_criteria = cfg.criteria;
       await api.taskCreate(payload);
       message.success(cfg.help);
+      setAddOpen(false);
       setQuickTitle('');
       setQuickContent('');
       // 录思路留在我的台；录待办/决策切到对应视图 immediate 可见
@@ -802,7 +804,7 @@ export default function Tasks() {
         </div>
         {info.total === 0 ? (
           <div style={{ ...metaStyle, padding: '12px 2px' }}>
-            {st === 'pending' ? '还没记思路。用上面「快速记一条」写一句。' : `${stateLabel('idea', st)}：空`}
+            {st === 'pending' ? '还没记思路。用右上「+ 新增」写一句。' : `${stateLabel('idea', st)}：空`}
           </div>
         ) : info.slice.map((r) => card(r, 'idea'))}
         {pager(`${key}:${st}`, info, true)}
@@ -847,6 +849,7 @@ export default function Tasks() {
           <span style={metaStyle}>完成栏近 7 天</span>
           <Switch size="small" checked={recentDone} onChange={setRecentDone} />
           <Button size="small" onClick={reload} loading={loading}>刷新</Button>
+          <Button size="small" type="primary" onClick={() => setAddOpen(true)}>+ 新增</Button>
         </Space>
       </div>
 
@@ -871,37 +874,7 @@ export default function Tasks() {
 
       {view === 'tree' && <TaskTree />}
 
-      {/* 我的台：醒目快速录入条 */}
-      {view === 'me' && (
-        <div style={{
-          marginTop: 14, padding: 14, border: `1px solid ${PRI}`, borderRadius: 10,
-          background: CARD, boxShadow: '0 2px 12px rgba(0,0,0,.06)',
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10, flexWrap: 'wrap' }}>
-            <Text strong style={{ fontSize: 15 }}>快速记一条</Text>
-            <Segmented size="small" value={quick} onChange={setQuick}
-              options={Object.entries(QUICK).map(([value, c]) => ({ value, label: c.label }))} />
-            <span style={metaStyle}>{QUICK[quick].help}</span>
-          </div>
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-            <Input size="large" value={quickTitle} onChange={(e) => setQuickTitle(e.target.value)}
-              onPressEnter={quickAdd} maxLength={200}
-              placeholder={quick === 'idea' ? '一句话标题：例：把 6 批授权并成一次拍板' : quick === 'todo' ? '一句话标题：例：查清 502 上游并给修复方案' : '一句话标题：例：外部还要不要访问这三站？'} />
-            <Button size="large" type="primary" loading={saving} onClick={quickAdd}>上看板</Button>
-          </div>
-          <Input.TextArea
-            value={quickContent}
-            onChange={(e) => setQuickContent(e.target.value)}
-            maxLength={4000}
-            autoSize={{ minRows: 2, maxRows: 6 }}
-            placeholder="可选：详细内容写这里（背景、来龙去脉、验收口径、AI 要做什么）。标题只写一句；长文本不要塞进标题。"
-            style={{ marginTop: 10 }}
-          />
-          <div style={{ ...metaStyle, marginTop: 8 }}>
-            标题最多 200 字，内容最多 4000 字；录完立刻上看板，不写库以外的任何东西；AI 下次接入看板时接走执行（当前没有后台守护进程自动跑）。
-          </div>
-        </div>
-      )}
+      {/* 快速录入已改为「新增」按钮 + 模态框（t-20261202-001876）：打开看板不再默认展开录入区 */}
 
       {/* 我的台：一屏三列 思路 / 决策 / 验收，每列最多 8 条 */}
       {view === 'me' && (
@@ -949,6 +922,25 @@ export default function Tasks() {
           <TextArea placeholder={'验收标准，一行一条：\n服务 200、无报错\n改动写进结果说明'}
             autoSize={{ minRows: 3, maxRows: 6 }} value={acceptForm.criteria}
             onChange={(e) => setAcceptForm({ ...acceptForm, criteria: e.target.value })} />
+        </Space>
+      </Modal>
+
+      {/* 新增一条：类型（思路/待办/决策）+ 标题必填（t-20261202-001876） */}
+      <Modal title="新增一条" open={addOpen} onCancel={() => setAddOpen(false)}
+        onOk={quickAdd} okText="保存上看板" confirmLoading={saving}>
+        <Space direction="vertical" style={{ width: '100%' }} size={10}>
+          <Segmented value={quick} onChange={setQuick}
+            options={Object.entries(QUICK).map(([value, c]) => ({ value, label: c.label }))} />
+          <span style={metaStyle}>{QUICK[quick].help}</span>
+          <Input placeholder={quick === 'idea' ? '一句话标题（必填）：例：把 6 批授权并成一次拍板' : quick === 'todo' ? '一句话标题（必填）：例：查清 502 上游并给修复方案' : '一句话标题（必填）：例：外部还要不要访问这三站？'}
+            value={quickTitle} maxLength={200}
+            onChange={(e) => setQuickTitle(e.target.value)} onPressEnter={quickAdd} />
+          <TextArea placeholder="可选：详细内容写这里（背景、来龙去脉、验收口径、AI 要做什么）。标题只写一句；长文本不要塞进标题。"
+            maxLength={4000} autoSize={{ minRows: 3, maxRows: 8 }}
+            value={quickContent} onChange={(e) => setQuickContent(e.target.value)} />
+          <div style={metaStyle}>
+            思路→我的台「思路」列；待办→AI 台「运行中」；决策→我的台「决策」列。保存后列表自动刷新。
+          </div>
         </Space>
       </Modal>
 
