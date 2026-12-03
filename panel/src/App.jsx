@@ -16,6 +16,7 @@ import {
   BankOutlined,
   ThunderboltOutlined,
   SolutionOutlined,
+  ScheduleOutlined,
   DeleteOutlined,
   FolderOpenOutlined,
 } from '@ant-design/icons';
@@ -33,6 +34,7 @@ import Agents from './pages/Agents';
 import Collab from './pages/Collab';
 import PostBoard from './pages/PostBoard';
 import Flows from './pages/Flows';
+import Schedule from './pages/Schedule';
 import AgentOrch from './pages/AgentOrch';
 import ItemsDocs from './pages/ItemsDocs';
 import Org from './pages/Org';
@@ -67,6 +69,7 @@ const PAGES = [
     ] },
   { key: 'trash', icon: <DeleteOutlined />, label: '回收站', el: <Trash /> },
   { key: 'plans', icon: <SolutionOutlined />, label: '方案', el: <Plans /> },
+  { key: 'schedule', icon: <ScheduleOutlined />, label: '计划列表', el: <Schedule /> },
   { key: 'presets', icon: <AppstoreOutlined />, label: '预设', el: <Presets /> },
   { key: 'gate', icon: <SafetyOutlined />, label: '门控', el: <Gate /> },
   { key: 'mcp', icon: <ApiOutlined />, label: 'MCP 服务', el: <Mcp /> },
