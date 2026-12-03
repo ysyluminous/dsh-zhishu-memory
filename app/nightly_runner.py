@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -361,6 +362,34 @@ def run_daily_archive(st: dict) -> None:
     st["last_archive_day"] = today
 
 
+def run_nightly_audit(st: dict) -> None:
+    """每天一次：六项对账，产出 data/audit/audit-<date>.json，差异自动进 issues（t-20261202-1d298a）。
+
+    只读业务库；唯一写动作是 issues 条目追加（ensure_issue），不批量回填、不改业务数据。
+    与归档同触发点（同一跳内先归档后对账），失败不影响其他步骤。
+    """
+    last = st.get("last_audit_day") or ""
+    today = now_local().strftime("%Y-%m-%d")
+    if last == today:
+        return
+    try:
+        p = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "nightly_audit.py")],
+            cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=300)
+    except Exception as exc:  # noqa: BLE001
+        log_line(f"[对账] 失败：{type(exc).__name__}: {str(exc)[:150]}")
+        return
+    m = re.search(r'"diff_count":\s*(\d+)', p.stdout or "")
+    n = int(m.group(1)) if m else -1
+    path = NIGHTLY.parent / "audit" / f"audit-{today}.json"
+    log_line(f"[对账] exit={p.returncode} diff={n} → {path}")
+    if p.returncode != 0:
+        log_line(f"[对账] 失败：{(p.stderr or '')[-300:]}")
+        return
+    st["last_audit_day"] = today
+
+
 def tick() -> None:
     st = load_state()
     st["counter"] = int(st.get("counter", 0)) + 1
@@ -400,6 +429,8 @@ def tick() -> None:
 
     # ⑤ 每日一次：聊天原文冷热分层（14 天前原子搬进 back schema）
     run_daily_archive(st)
+    # ⑤b 每日一次：六项对账（t-20261202-1d298a），差异自动进 issues
+    run_nightly_audit(st)
     save_state(st)
 
     # ⑥ 凌晨无活 → 复盘轮换
