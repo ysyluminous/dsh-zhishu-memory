@@ -524,6 +524,7 @@ register_test_report_tools(mcp)
 from .collab import (claim, depends_on, finish, heartbeat, progress,
                      rel_link as _rel_link_svc, rel_list as _rel_list_svc,
                      rel_unlink as _rel_unlink_svc,
+                     review_reject as _review_reject_svc,
                      task_create, task_list, task_update as _task_update_svc,
                      tasks_detail as _tasks_detail_svc,
                      validate_card_brief)  # noqa: E402
@@ -638,6 +639,24 @@ def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str
         return finish(task_id, ok=ok, anchor=anchor, msg=msg, ai_id=ai_id, user_id=user["id"],
                       via=via, run_id=run_id, done_items=d, undone_items=u,
                       acceptance_result=acc)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_review_reject(task_id: str, reviewer_ai: str, reason: str,
+                              evidence: str = "", via: str = "mcp") -> dict[str, Any]:
+    """验收打回（写操作）：独立验收方判卡不通过 → 写 audit_reject + 生成修复子卡。
+
+    用途：验收方（roster role=reviewer，ai_id 必须 ≠ 执行方）复核后判定不达标时调用。
+    动作：① run_log 记 audit_reject；② 生成 parent_card=被验收卡的修复子卡；
+    ③ 原卡置 escalated（done 也会被打回，杜绝自验自结）。同一验收方重复打回会幂等返回既有子卡。
+    鉴权：user_id 由 x-api-key 解析。
+    """
+    try:
+        user = _need_user()
+        return _review_reject_svc(task_id, reviewer_ai=reviewer_ai, reason=reason,
+                                  evidence=evidence, user_id=user["id"], via=via)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -840,19 +859,23 @@ async def http_whoami(request: Request) -> JSONResponse:
 
 
 @mcp.tool
-def idea_add(title: str, body: str = "", priority: int = 2, parent_id: str = "") -> dict[str, Any]:
-    """Record an idea for the current user (status=open)."""
+def idea_add(title: str, body: str = "", priority: int = 2, parent_id: str = "",
+             source_ai: str = "", task_id: str = "", run_log_ref: str = "") -> dict[str, Any]:
+    """Record an idea (status=open). 思路沉淀闭环：source_ai/task_id/run_log_ref
+    标记来源（ai/任务卡/执行记录 seq）；body ≤200 字；重复仅 trgm 提示不硬拦。"""
     try:
-        return service.idea_add(_need_user()["id"], title, body, priority, parent_id)
+        return service.idea_add(_need_user()["id"], title, body, priority, parent_id,
+                               source_ai, task_id, run_log_ref)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
 
 @mcp.tool
-def idea_list(status: str = "", limit: int = 50) -> dict[str, Any]:
-    """List ideas, optionally by status (open/planning/planned/executing/review/done)."""
+def idea_list(status: str = "", limit: int = 50, task_id: str = "",
+              source_ai: str = "") -> dict[str, Any]:
+    """List ideas, optionally by status / task_id / source_ai (思路沉淀闭环)。"""
     try:
-        return service.idea_list(_need_user()["id"], status, limit)
+        return service.idea_list(_need_user()["id"], status, limit, task_id, source_ai)
     except Exception as e:
         return {"error": str(e), "ideas": []}
 

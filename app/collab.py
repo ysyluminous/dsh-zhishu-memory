@@ -635,13 +635,33 @@ def dispatch(task_id: str, capability: str | None = None, ai_id: str | None = No
              user_id: str | None = None, force: bool = False) -> dict[str, Any]:
     """派单：显式 ai_id > want_post→post.bound_tool > 任务 want_ai > 按能力/顺序自动选。
 
+    重复派单防线（t-20261203-f68264）：run_log 已有 finish 痕迹（任意时间）或近 24h
+    progress/heartbeat 痕迹 → 拒绝派单并返回既有证据摘要（blocked 留痕，
+    fail_code=duplicate_dispatch）；force=true 应急旁路（dispatch_forced 留痕）。
     依赖前置校验（t-20261202-b2f346）：任一 depends-on 前置非 done → 拒绝派单并提示前置 id；
-    force=true 应急旁路（留痕 run_log）。主流程语义不变，只加一道阻塞闸。
+    force=true 应急旁路（留痕 run_log）。主流程语义不变，只加两道阻塞闸。
     """
     uid = user_id or DEFAULT_USER
     t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
     if not t:
         raise ValueError(f"任务 {task_id} 不存在")
+    # 闸一：重复派单防线（t-20261203-f68264）——先看执行痕迹，再看依赖。
+    ev = _recent_evidence(task_id, uid)
+    if ev["count"]:
+        if not force:
+            msg = ("派单被拒：该卡已有执行痕迹（finish 或近 24h progress/heartbeat），"
+                   "疑似重复派单；先核对既有交付再决定，确需重派用 force=true 并留痕。")
+            _run_log(task_id, "blocked", ai_id=str(t.get("ai_id") or ""),
+                     state_before=str(t.get("state") or ""), state_after=str(t.get("state") or ""),
+                     note=msg, user_id=uid)
+            _event("blocked", from_ai="dispatcher", task_id=task_id,
+                   payload={"fail_code": "duplicate_dispatch",
+                            "evidence": ev["rows"][:5]}, user_id=uid)
+            return {"ok": False, "fail_code": "duplicate_dispatch", "error": msg,
+                    "evidence": ev["rows"]}
+        _run_log(task_id, "dispatch_forced", ai_id=str(t.get("ai_id") or ""),
+                 state_before=str(t.get("state") or ""),
+                 note=f"force 旁路：已有执行痕迹 {ev['count']} 条仍重派", user_id=uid)
     pending = _pending_deps(task_id, uid)
     if pending and not force:
         msg = "前置未完成：" + ",".join(pending)
@@ -807,6 +827,37 @@ def depends_on(task_id: str, user_id: str | None = None) -> dict[str, Any]:
             "pending": pending, "blocked": bool(pending)}
 
 
+def _recent_evidence(task_id: str, uid: str) -> dict[str, Any]:
+    """重复派单防线证据摘要（t-20261203-f68264）：finish 痕迹（任意时间）+
+    近 24h progress/heartbeat 痕迹。事故靶子 t-20261203-2154a0：交付报告+2×progress
+    后 state 停 dispatched 被重复派单——派单方在动手前必须先看这份摘要。"""
+    rows = _rows(
+        """select seq, event, ai_id, started_at, note, anchor
+             from mem.task_run_log
+            where user_id=%s and task_id=%s
+              and (event='finish'
+                   or (event in ('progress','heartbeat')
+                       and started_at > now() - interval '24 hours'))
+            order by started_at desc, seq desc
+            limit 10""",
+        (uid, task_id))
+    clean = [{"seq": int(r.get("seq") or 0), "event": str(r.get("event") or ""),
+              "ai_id": str(r.get("ai_id") or ""),
+              "started_at": str(r.get("started_at") or ""),
+              "note": str(r.get("note") or "")[:200],
+              "anchor": str(r.get("anchor") or "")[:200]} for r in rows]
+    return {"count": len(clean), "rows": clean}
+
+
+def _has_run_event(task_id: str, uid: str, events: tuple[str, ...]) -> bool:
+    """run_log 是否存在指定事件（finish 写回校验用，t-20261203-f68264）。"""
+    slots = ",".join(["%s"] * len(events))
+    return bool(_one(
+        f"""select 1 as hit from mem.task_run_log
+             where user_id=%s and task_id=%s and event in ({slots}) limit 1""",
+        (uid, task_id, *events)))
+
+
 def _pending_deps(task_id: str, uid: str) -> list[str]:
     """被依赖阻塞的前置 id 列表（一次 join 查询，t-20261202-b2f346）。"""
     raw = _raw_task_id(task_id)
@@ -951,10 +1002,14 @@ def _fail_task(t: dict[str, Any], code: str, msg: str,
 def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
            ai_id: str = "", user_id: str | None = None, via: str = "",
            done_items: Any = None, undone_items: Any = None,
-           acceptance_result: Any = None, run_id: str = "") -> dict[str, Any]:
+           acceptance_result: Any = None, run_id: str = "",
+           force: bool = False) -> dict[str, Any]:
     """收口任务：ok=True 原子置 done 并写 run_log finish 行（携带验收结构）。
 
     归属校验：任务须处于 claimed/running；若指定 ai_id 必须与任务归属一致。
+    写回校验（t-20261203-f68264）：run_log 缺 claim 或 progress 记录 → 拒绝置 done
+    （报错带 fail_code=missing_progress 与补写路径；blocked 留痕）；force=true 人工代收口
+    旁路（finish 行 note 前缀标记）。历史旧卡不回溯补写——补 progress 即可过闸。
     ok=False 走 _fail_task（handoff 失败路径，写 fail/reassign 日志）。
     """
     uid = user_id or DEFAULT_USER
@@ -968,7 +1023,24 @@ def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
         raise ValueError(f"归属校验失败：任务 {task_id} 由 {owner} 执行，{aid} 不能收口")
     if ok and cur_state not in ("claimed", "running"):
         raise ValueError(f"任务 {task_id} 当前状态={cur_state or '未知'}，不能置 done")
+    forced_note = ""
     if ok:
+        # 写回校验（t-20261203-f68264）：每次动作必须成对写 state+run_log，
+        # finish 是终态动作，必须有 claim（谁在做）+ progress（做过什么）两行佐证。
+        missing = [e for e in ("claim", "progress")
+                   if not _has_run_event(task_id, uid, (e,))]
+        if missing:
+            if not force:
+                guide = ("补写路径：状态 claimed/running 时先调 progress(task_id, "
+                         "done_items=[...], note='补写过程') 再 finish；从未 claim 的先 claim "
+                         "再补；历史旧卡不回溯补写。人工代收口确需跳过用 force=true 并在 msg 说明。")
+                _run_log(task_id, "blocked", ai_id=aid or owner,
+                         state_before=cur_state, state_after=cur_state,
+                         note="finish 被拒：缺 " + ",".join(missing) + " 记录", user_id=uid)
+                raise ValueError(
+                    f"[fail_code=missing_progress] 任务 {task_id} 缺 {'/'.join(missing)} "
+                    f"记录，不能置 done。{guide}")
+            forced_note = f"force 跳过写回校验（缺 {'/'.join(missing)}）；"
         n = _exec(
             """update mem.collab_task set state='done', finished_at=now(), anchor=%s,
                 fail_code='', fail_msg='', updated_at=now()
@@ -981,7 +1053,7 @@ def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
         acc = acceptance_result if acceptance_result is not None else \
             {"passed": True, "evidence": (anchor or "")[:300]}
         _run_log(task_id, "finish", ai_id=aid or owner, state_before=cur_state,
-                 state_after="done", anchor=anchor, note=msg,
+                 state_after="done", anchor=anchor, note=forced_note + (msg or ""),
                  done_items=done_items, undone_items=undone_items,
                  acceptance=acc, run_id=run_id, ended=True, user_id=uid)
         _event("note", from_ai=aid or t["ai_id"], task_id=task_id,
@@ -1056,6 +1128,67 @@ def timeout_sweep(user_id: str | None = None) -> dict[str, Any]:
     if n:
         log.warning("collab timeout_sweep: %d task(s) timed out", n)
     return {"ok": True, "timed_out": n}
+
+
+def review_reject(task_id: str, reviewer_ai: str, reason: str, evidence: str = "",
+                  user_id: str | None = None, via: str = "mcp") -> dict[str, Any]:
+    """验收打回（t-20261202-cf9ae0）：独立验收方判不通过 → 留痕 + 生成修复子卡。
+
+    独立性硬校验（rule cloud/owner/20261202-9796ccfe）：reviewer_ai 必须 ≠ 卡执行方 ai_id。
+    动作三件：
+      ① run_log 记 audit_reject（state_after=escalated，附 reason/evidence）；
+      ② 生成修复子卡：parent_card=被验收卡，标题带【验收打回】，brief 写回原因与证据；
+      ③ 原卡置 escalated——**done 也会被打回**，杜绝「自验自结」留在终态。
+    幂等：同一验收方对同一卡重复打回时，若已存在未完成的打回子卡则直接返回它，不重复建卡。
+    """
+    uid = user_id or DEFAULT_USER
+    t = _one("select * from mem.collab_task where user_id=%s and id=%s", (uid, task_id))
+    if not t:
+        raise ValueError(f"任务 {task_id} 不存在")
+    rev = (reviewer_ai or "").strip()
+    if not rev:
+        raise ValueError("reviewer_ai 不能为空")
+    owner = str(t.get("ai_id") or "")
+    if rev == owner:
+        raise ValueError(f"独立性校验失败：验收方 {rev} 与执行方相同（rule 9796ccfe）")
+    # 幂等：已有未完成的打回子卡 → 直接返回
+    dup = _one(
+        """select id from mem.collab_task
+            where user_id=%s and parent_card=%s and title like '【验收打回】%%'
+              and state not in ('done','archived')
+            order by id desc limit 1""", (uid, task_id))
+    if dup:
+        return {"ok": True, "skipped": True, "card_id": dup["id"], "reason": "打回子卡已存在"}
+    brief = {
+        "background": f"验收方 {rev} 对卡 {task_id} 判定不通过（reason: {reason}）。",
+        "constraints": ["按验收报告逐条补齐", "不改执行侧状态机"],
+        "do": ["按 evidence 修复验收报告列出的不达标项", "修复后重新提交验收"],
+        "dont": ["不要自验自结"],
+        "acceptance": ["原验收报告的不达标项全部补齐", "验收方复核通过"],
+        "acceptance_check": f"对照验收报告 {task_id} 的不达标项逐条复现",
+        "review_by": rev,
+    }
+    sub = task_create(
+        title=f"【验收打回】{t.get('title') or task_id}",
+        kind=str(t.get("kind") or "task"),
+        capability=str(t.get("capability") or ""),
+        parent_card=task_id,
+        brief=brief,
+        importance=int(t.get("importance") or 0),
+        urgency=int(t.get("urgency") or 0),
+        user_id=uid)
+    sub_id = str((sub or {}).get("id") or "")
+    _run_log(task_id, "audit_reject", ai_id=rev,
+             state_before=str(t.get("state") or ""), state_after="escalated",
+             note=(reason or "")[:300], anchor=(evidence or "")[:300],
+             via=via, user_id=uid)
+    _exec("""update mem.collab_task set state='escalated', fail_code='review_reject',
+            fail_msg=%s, updated_at=now()
+            where user_id=%s and id=%s""", ((reason or "")[:300], uid, task_id))
+    _event("audit_reject", from_ai=rev, task_id=task_id,
+           payload={"reason": (reason or "")[:300], "sub_card": sub_id}, user_id=uid)
+    return {"ok": True, "card_id": task_id, "sub_card": sub_id,
+            "state": "escalated", "reviewer": rev}
 
 
 def probe_report(rows: Any, user_id: str | None = None) -> dict[str, Any]:
@@ -1425,6 +1558,97 @@ def test_report_get(task_id: str = "", user_id: str | None = None) -> dict[str, 
     return {"ok": True, "reports": rows}
 
 
+def agent_coverage(user_id: str | None = None) -> dict[str, Any]:
+    """智能体编排台：全局规则 vs 各 AI 覆盖比对（红绿）。
+
+    全局规则 = preset_registry kind=rule（强制规则）+ ai_roster rules_refs 引用的 cloud/owner 规则。
+    各 AI 覆盖 = 其 rules_refs 实际引用的规则数。
+    覆盖数 < 全局数 → 红（缺口）；= 全局数 → 绿。
+    """
+    uid = user_id or DEFAULT_USER
+    # 全局规则：preset kind=rule + 各 AI rules_refs 去重
+    global_rules = _rows(
+        "select key, note from mem.preset_registry where kind='rule' order by key", ())
+    global_rule_keys = {r["key"] for r in global_rules} | set()
+    # 各 AI rules_refs 引用的 cloud/owner 规则 path
+    ai_rows = _rows(
+        """select id, name, role, rules_refs from mem.ai_roster
+          where user_id=%s and enabled order by id""", (uid,))
+    # 收集所有 cloud/owner 规则 path（全局）
+    all_cloud_rules = set()
+    for a in ai_rows:
+        refs = a.get("rules_refs") or []
+        if isinstance(refs, str):
+            import json as _json
+            try: refs = _json.loads(refs)
+            except: refs = []
+        for r in refs:
+            p = r.get("path", "") if isinstance(r, dict) else str(r)
+            if p.startswith("cloud/owner/"):
+                all_cloud_rules.add(p)
+    global_set = global_rule_keys | all_cloud_rules
+    agents = []
+    for a in ai_rows:
+        refs = a.get("rules_refs") or []
+        if isinstance(refs, str):
+            import json as _json
+            try: refs = _json.loads(refs)
+            except: refs = []
+        ai_paths = {r.get("path", "") if isinstance(r, dict) else str(r) for r in refs}
+        ai_paths = {p for p in ai_paths if p}
+        covered = ai_paths & global_set
+        missing = global_set - ai_paths
+        agents.append({
+            "id": a["id"], "name": a["name"], "role": a["role"],
+            "global_count": len(global_set),
+            "covered_count": len(covered),
+            "missing_count": len(missing),
+            "covered": sorted(covered),
+            "missing": sorted(missing),
+            "status": "green" if not missing else "red",
+        })
+    return {"ok": True, "global_rules": sorted(global_set),
+            "global_count": len(global_set), "agents": agents}
+
+
+def agent_coverage_fill(agent_id: str, dry_run: bool = True,
+                        user_id: str | None = None) -> dict[str, Any]:
+    """一键增量补齐：把全局规则写入该 AI 的 rules_refs（dry_run 先预览）。"""
+    uid = user_id or DEFAULT_USER
+    cov = agent_coverage(uid)
+    agent = next((a for a in cov["agents"] if a["id"] == agent_id), None)
+    if not agent:
+        return {"ok": False, "error": f"agent not found: {agent_id}"}
+    if not agent["missing"]:
+        return {"ok": True, "dry_run": dry_run, "filled": 0, "note": "已全覆盖，无需补齐"}
+    # 查当前 rules_refs
+    row = _one("select rules_refs from mem.ai_roster where user_id=%s and id=%s",
+               (uid, agent_id))
+    import json as _json
+    try:
+        refs = _json.loads(row["rules_refs"]) if row and row["rules_refs"] else []
+    except Exception:
+        refs = []
+    if isinstance(refs, str):
+        refs = []
+    existing_paths = {r.get("path", "") if isinstance(r, dict) else str(r) for r in refs}
+    # 构造补齐条目
+    fill_items = []
+    for p in agent["missing"]:
+        if p not in existing_paths:
+            fill_items.append({"path": p, "note": "全局规则增量补齐"})
+    if dry_run:
+        return {"ok": True, "dry_run": True, "agent_id": agent_id,
+                "to_fill": len(fill_items), "items": fill_items}
+    # 写入
+    new_refs = refs + fill_items
+    from .task_board import _exec
+    _exec("update mem.ai_roster set rules_refs=%s::jsonb, updated_at=now() where user_id=%s and id=%s",
+          (_json.dumps(new_refs, ensure_ascii=False), uid, agent_id))
+    return {"ok": True, "dry_run": False, "agent_id": agent_id,
+            "filled": len(fill_items), "note": "已补齐，复验变绿"}
+
+
 def flows_board(user_id: str | None = None) -> dict[str, Any]:
     """流程聚合（只读，T-flow-page 用）：每个流程的全量节点+边+状态。"""
     uid = user_id or DEFAULT_USER
@@ -1693,6 +1917,16 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
+    async def collab_review_reject(request: Request) -> JSONResponse:
+        body = await request.json()
+        try:
+            return JSONResponse(review_reject(
+                str(body.get("id", "")), str(body.get("reviewer_ai", "")),
+                str(body.get("reason", "")), str(body.get("evidence", "")),
+                user_id=_uid(request), via="panel"))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
     async def collab_handoff(request: Request) -> JSONResponse:
         body = await request.json()
         try:
@@ -1797,6 +2031,18 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
+    async def collab_agent_coverage_fill(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            return JSONResponse(agent_coverage_fill(
+                agent_id=str(body.get("agent_id", "")),
+                dry_run=bool(body.get("dry_run", True)), user_id=_uid(request)))
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    def collab_agent_coverage(request: Request) -> JSONResponse:
+        return JSONResponse(agent_coverage(user_id=_uid(request)))
+
     def collab_flows_board(request: Request) -> JSONResponse:
         return JSONResponse(flows_board(user_id=_uid(request)))
 
@@ -1843,6 +2089,8 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/collab/test-report/get", methods=["GET"])(collab_test_report_get)
     mcp.custom_route("/console/api/collab/test-report/save", methods=["POST"])(collab_test_report_save)
     mcp.custom_route("/console/api/collab/test-report/review", methods=["POST"])(collab_test_report_review)
+    mcp.custom_route("/console/api/collab/agent-coverage", methods=["GET"])(collab_agent_coverage)
+    mcp.custom_route("/console/api/collab/agent-coverage/fill", methods=["POST"])(collab_agent_coverage_fill)
     mcp.custom_route("/console/api/collab/flows-board", methods=["GET"])(collab_flows_board)
     mcp.custom_route("/console/api/collab/flow-detail", methods=["GET"])(collab_flow_detail)
     mcp.custom_route("/console/api/collab/posts-board", methods=["GET"])(collab_posts_board)
@@ -1853,6 +2101,7 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/collab/task/deps", methods=["GET"])(collab_task_deps)
     mcp.custom_route("/console/api/collab/task/heartbeat", methods=["POST"])(collab_heartbeat)
     mcp.custom_route("/console/api/collab/task/finish", methods=["POST"])(collab_finish)
+    mcp.custom_route("/console/api/collab/task/review-reject", methods=["POST"])(collab_review_reject)
     mcp.custom_route("/console/api/collab/task/handoff", methods=["POST"])(collab_handoff)
     mcp.custom_route("/console/api/collab/sweep", methods=["POST"])(collab_sweep)
     mcp.custom_route("/console/api/collab/events", methods=["GET"])(collab_events)
