@@ -55,7 +55,13 @@ const PAGES = [
   { key: 'task-center', icon: <ProjectOutlined />, label: '任务中心', el: <TaskCenter /> },
   { key: 'convs', icon: <MessageOutlined />, label: '会话', el: <Convs /> },
   { key: 'ctx', icon: <BranchesOutlined />, label: '上下文', el: <Ctx /> },
-  { key: 'docs', icon: <FileTextOutlined />, label: '记忆', el: <Docs /> },
+  // 「知识」大类（plan bb2551 两级化）：记忆 / 题库 / 方案 三个子项，不再把题库埋在记忆页内。
+  { key: 'docs', icon: <FileTextOutlined />, label: '知识', el: <Docs />,
+    children: [
+      { key: 'docs-mem', label: '记忆' },
+      { key: 'quiz', label: '题库' },
+      { key: 'plans', label: '方案' },
+    ] },
   { key: 'trash', icon: <DeleteOutlined />, label: '回收站', el: <Trash /> },
   { key: 'plans', icon: <SolutionOutlined />, label: '方案', el: <Plans /> },
   { key: 'presets', icon: <AppstoreOutlined />, label: '预设', el: <Presets /> },
@@ -94,7 +100,11 @@ export default function App() {
   const auth = useLoad(api.authStatus, []);
   const { data, error, reload, loading } = useLoad(api.overview);
   const current = useMemo(() => {
-    const baseKey = page.startsWith('tasks-') ? 'tasks' : page;
+    // tasks-* / docs-* 的子页归并到父级（子项只做导航高亮，页面本体由父组件承载）。
+    const baseKey = page.startsWith('tasks-') || page.startsWith('docs-')
+      ? page.split('-')[0]
+      : page;
+    // quiz 已提升为「知识」组一级子项，页面就是 Quiz。
     return PAGES.find((p) => p.key === baseKey) || PAGES[0];
   }, [page]);
 

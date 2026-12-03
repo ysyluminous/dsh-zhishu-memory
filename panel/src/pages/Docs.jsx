@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { Alert, Table, Input, Drawer, Tag, Space, Typography, Select, Spin, Empty, Tabs, Switch, Button, Modal, Card } from 'antd';
 import { useLoad, api } from '../api';
-import Quiz from './Quiz';
 import EntityText from '../components/EntityText';
 import RefDetailModal from '../components/RefDetailModal';
 
@@ -295,13 +294,11 @@ function DocsTable() {
 }
 
 export default function Docs() {
+  // 题库已提升为「知识」组一级子项（t-20261202-ae5142 / plan bb2551），不再作为本页 Tab，避免双入口。
   return (
     <Tabs
       defaultActiveKey="blocks"
-      items={[
-        { key: 'blocks', label: '记忆块', children: <DocsTable /> },
-        { key: 'quiz', label: '题库', children: <Quiz /> },
-      ]}
+      items={[{ key: 'blocks', label: '记忆块', children: <DocsTable /> }]}
     />
   );
 }
