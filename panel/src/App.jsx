@@ -214,7 +214,17 @@ export default function App() {
         />
       )}
       <Layout>
-        <Sider width={150} theme={dark ? 'dark' : 'light'} style={{ borderRight: '1px solid var(--ant-color-border)' }}>
+        {/* 左侧菜单常驻：右侧内容再长也不随滚动消失（t-20261202-4887ea）。
+            sticky + 独立滚动区，窄屏仍是固定 150 宽、不溢出。 */}
+        <Sider
+          width={150}
+          theme={dark ? 'dark' : 'light'}
+          style={{
+            borderRight: '1px solid var(--ant-color-border)',
+            position: 'sticky', top: 0, alignSelf: 'flex-start',
+            height: '100vh', overflowY: 'auto', zIndex: 10,
+          }}
+        >
           <Menu
             mode="inline"
             selectedKeys={[page.startsWith('tasks-') ? page : page]}
