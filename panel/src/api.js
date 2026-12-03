@@ -43,8 +43,8 @@ try { localStorage.removeItem('zhishu.reviewToken'); } catch { /* 隐私模式�
 
 export const api = {
   overview: () => getJSON('/console/api/overview'),
-  convs: ({ q = '', limit = 20, offset = 0 } = {}) =>
-    getJSON(`/console/api/convs${qs({ q, limit, offset })}`),
+  convs: ({ q = '', limit = 20, offset = 0, group = 0, source = '' } = {}) =>
+    getJSON(`/console/api/convs${qs({ q, limit, offset, group, source })}`),
   conv: (id) => getJSON(`/console/api/conv${qs({ id })}`),
   // 版本管理 B 档（2026-11-29）：默认只出最新一版，include_history=1 才把被接替的旧条放回来。
   docs: ({ q = '', kind = '', limit = 20, offset = 0, include_history = 0, aggregate = 0 } = {}) =>

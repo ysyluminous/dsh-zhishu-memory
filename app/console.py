@@ -180,14 +180,36 @@ def overview(_: Request) -> JSONResponse:
 
 # ── 视图一：会话 ─────────────────────────────────────────────────────────────
 def convs(request: Request) -> JSONResponse:
+    # group=1：按 source 聚合（t-20261202-2b36ec AI 台会话总览用）。
+    # 只读 mem.conv 既有数据做聚合，不新造采集链路；last_at 同时给展示串与 epoch（前端算状态/停摆）。
+    if (request.query_params.get("group") or "").strip() in ("1", "true"):
+        rows = _rows(
+            f"""
+            select source, count(*) as count,
+                   {_TS.format(col='max(updated_at)')} as last_at,
+                   extract(epoch from max(updated_at)) as last_epoch,
+                   (array_remove(array_agg(model order by updated_at desc nulls last), null))[1] as model
+            from mem.conv
+            group by source
+            order by max(updated_at) desc nulls last
+            """,
+        )
+        return JSONResponse({"ok": True, "total": len(rows), "rows": rows})
     like = _like(request)
-    where = "(id like %s or coalesce(title,'') like %s)"
-    params = (like, like)
-    total = _count(f"select count(*) as n from mem.conv where {where}", params)
+    # source 过滤（t-20261202-2b36ec 会话明细按工具筛）。
+    src = (request.query_params.get("source") or "").strip()
+    conds = ["(id like %s or coalesce(title,'') like %s)"]
+    params: list = [like, like]
+    if src:
+        conds.append("source = %s")
+        params.append(src)
+    where = " and ".join(conds)
+    total = _count(f"select count(*) as n from mem.conv where {where}", tuple(params))
     rows = _rows(
         f"""
         select id, source, title, message_count, model,
-               {_TS.format(col='updated_at')} as updated_at
+               {_TS.format(col='updated_at')} as updated_at,
+               extract(epoch from updated_at) as updated_epoch
         from mem.conv
         where {where}
         order by updated_at desc

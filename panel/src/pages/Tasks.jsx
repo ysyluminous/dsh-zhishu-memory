@@ -4,6 +4,7 @@ import {
   Radio, Segmented, Select, Space, Spin, Switch, Tag, Typography, message,
 } from 'antd';
 import { useLoad, api } from '../api';
+import SessionsPanel from './SessionsPanel';
 
 const { Text, Paragraph, Title } = Typography;
 const { TextArea } = Input;
@@ -909,6 +910,13 @@ export default function Tasks() {
           </div>
           <div style={{ ...metaStyle, marginTop: 10 }}>
             这一栏的卡归 AI 推进，你在这里只看不拍板。拖动只改栏位，每次写都留痕到 mem.task_event。
+          </div>
+          {/* 多工具会话总览（t-20261202-2b36ec）：mem.conv 聚合 + ai_roster 名册，只读既有数据 */}
+          <div style={{
+            marginTop: 16, background: CARD, border: `1px solid ${LINE}`,
+            borderRadius: 8, padding: 14,
+          }}>
+            <SessionsPanel />
           </div>
         </div>
       )}
