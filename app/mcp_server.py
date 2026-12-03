@@ -704,7 +704,7 @@ def collab_task_register(title: str, capability: str = "", requirement: str = ""
     want_post=承接职能角色（mem.post.id，如 post:java-backend）——任务卡表达
     「以什么身份干」（t-20261202-54432b）；want_ai=承接工具通道（ai_roster.id），
     表达「用什么工具干」。派单解析 want_post→post.bound_tool→回退 want_ai→自动选；
-    回执附 post_block 角色前提块，可直接粘进转发话术。
+    回执附角色前提块（协议 v1：身份声明→清场→重载→自检），可直接粘进转发话术。
     四象限（t-20261202-90f149）：importance/urgency（1-5）必填其一成对传入，
     缺省会走启发式初值并回 heuristics=true 提示复核；算分口径 cloud/owner/roi-model-20261202.md。
     任务树（t-20261202-a79486）：parent_card=父任务 id（分组卡 kind=group 或子任务），

@@ -192,23 +192,40 @@ export default function Collab() {
 
   const copyHandoff = async (t) => {
     const brief = t.brief || {};
-    // 角色前提块（t-20261202-54432b③）：以职能 post 为身份，工具通道只作绑定提示。
-    const postBlock = t.post_name ? [
-      '## 角色前提（职能 post，身份以此为准；工具只决定通道）',
-      `- post: ${t.want_post || ''}（${t.post_name}）`,
-      `- 职责: ${t.post_duties || '见交接包'}`,
-      `- 规则引用: ${(t.post_rules_refs || []).map((r) => (typeof r === 'object' ? r.path : r)).join('、') || '无'}`,
-      `- 上下文包: ${t.post_context_pack_path || '无'}`,
-      `- 交接文档: ${t.post_handover_doc_path || '无'}`,
-      `- 绑定工具通道: ${t.post_bound_tool || '未绑定'}`,
+    // 角色前提块（协议 v1：身份声明→清场→重载→自检）
+    const postName = t.post_name || '';
+    const wantAi = t.want_ai || t.ai_id || '';
+    const premiseBlock = postName ? [
+      '## 角色前提块',
+      `【身份声明】id=${wantAi || '未指定'}｜name=${postName}｜post_title=${t.want_post || postName}｜role=${t.post_role || 'worker'}`,
+      '【清场】新开 AI 会话（清 AI 侧上下文；不碰用户数据）',
+      '【重载】',
+      `- rules_refs：${(t.post_rules_refs || []).map((r) => (typeof r === 'object' ? r.path : r)).join('、') || '无'}`,
+      `- context_pack_path：${t.post_context_pack_path || '无'}`,
+      `- handover_doc_path：${t.post_handover_doc_path || '无'}`,
+      `【自检】role=${t.post_role || 'worker'} 确认无误 → 才 claim`,
       '',
-    ] : [];
+    ] : wantAi ? [
+      '## 角色前提块',
+      `【身份声明】id=${wantAi}｜name=${wantAi}｜post_title=执行｜role=worker`,
+      '【清场】新开 AI 会话（清 AI 侧上下文；不碰用户数据）',
+      '【重载】rules_refs/context_pack_path/handover_doc_path 见任务卡交底',
+      '【自检】role=worker 确认无误 → 才 claim',
+      '',
+    ] : [
+      '## 角色前提块',
+      '【身份声明】id=未指定｜name=通用执行｜post_title=执行｜role=worker',
+      '【清场】新开 AI 会话（清 AI 侧上下文；不碰用户数据）',
+      '【重载】按任务卡交底拉取规则与记忆',
+      '【自检】role=worker 确认无误 → 才 claim',
+      '',
+    ];
     const handoff = [
+      ...premiseBlock,
       `# ${t.title}`,
       `任务号: ${t.id}`,
       `状态: ${t.state} / 承接 AI: ${t.ai_id || '未派'}`,
       '',
-      ...postBlock,
       '## handoff_brief',
       `- background: ${brief.background || ''}`,
       `- constraints: ${(brief.constraints || []).join('；') || '无'}`,

@@ -1158,7 +1158,7 @@ _HELP_GUIDE: dict[str, Any] = {
             "example": 'run_log_list(task_id="t-...", limit=100)',
         },
         "collab_task_register": {
-            "when": "登记一条 0 上下文可执行的协作任务（写）：brief_json 交底包，deadline 可选；importance/urgency（1-5）成对传则直接算分，缺省走启发式（回 heuristics=true 提示复核）。",
+            "when": "登记一条 0 上下文可执行的协作任务（写）：brief_json 交底包，deadline 可选；importance/urgency（1-5）成对传则直接算分，缺省走启发式（回 heuristics=true 提示复核）。回执附角色前提块（协议 v1：身份声明→清场→重载→自检）。",
             "example": 'collab_task_register(title="冷热分层联调", capability="code", importance=5, urgency=4)',
             "notes": "复用 collab.task_create；只登记不派单；删除任务不走这里；缺参成对或都不传。",
         },
