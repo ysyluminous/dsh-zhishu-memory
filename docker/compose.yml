@@ -43,7 +43,7 @@ services:
     build:
       context: ..
       dockerfile: docker/app.Dockerfile
-    image: zhishu-mem-app:20261203a
+    image: zhishu-mem-app:20261203b
     container_name: zhishu-mem-app
     restart: unless-stopped
     depends_on:
@@ -77,7 +77,7 @@ services:
       # 台账与 /health 要能自报「我是哪个容器、哪版镜像」（2026-11-27 定）。
       # 改 tag 时这两行要一起改，启动台账和 /health 就跟着对。
       MEM_CONTAINER_NAME: zhishu-mem-app
-      MEM_IMAGE_TAG: zhishu-mem-app:20261203a
+      MEM_IMAGE_TAG: zhishu-mem-app:20261203b
       DSH_ENV: ${DSH_ENV:-prod}
       TZ: Asia/Shanghai
     ports:
@@ -116,7 +116,7 @@ services:
     build:
       context: ..
       dockerfile: docker/panel.Dockerfile
-    image: zhishu-mem-panel:20261203a
+    image: zhishu-mem-panel:20261203b
     container_name: zhishu-mem-panel
     restart: unless-stopped
     depends_on:
