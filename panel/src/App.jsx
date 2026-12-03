@@ -42,31 +42,23 @@ import SkillLibrary from './pages/SkillLibrary';
 import Presets from './pages/Presets';
 import Trash from './pages/Trash';
 import Plans from './pages/Plans';
+import Quiz from './pages/Quiz';
 import Login from './pages/Login';
+import { NAV_GROUPS, PAGE_META, PAGE_TO_NAV, NAV_TO_GROUP, NAV_TO_PAGE } from './menu';
 import { useTheme } from './theme';
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
+// 页面本体（平铺）：路由/hash 与页面渲染都按 key 查这里；菜单分组见 menu.jsx。
 const PAGES = [
   { key: 'overview', icon: <DashboardOutlined />, label: '概览', el: <Overview /> },
-      { key: 'tasks', icon: <ProjectOutlined />, label: '任务看板', el: <Tasks />,
-    children: [
-      { key: 'tasks-me', label: '我的台' },
-      { key: 'tasks-ai', label: 'AI 台' },
-      // 「任务树」点击直达独立任务中心（含领取按钮），见 onMenu。
-      { key: 'tasks-tree', label: '任务树' },
-    ] },
+  { key: 'tasks', icon: <ProjectOutlined />, label: '任务看板', el: <Tasks /> },
   { key: 'task-center', icon: <ProjectOutlined />, label: '任务中心', el: <TaskCenter /> },
   { key: 'convs', icon: <MessageOutlined />, label: '会话', el: <Convs /> },
   { key: 'ctx', icon: <BranchesOutlined />, label: '上下文', el: <Ctx /> },
-  // 「知识」大类（plan bb2551 两级化）：记忆 / 题库 / 方案 三个子项，不再把题库埋在记忆页内。
-  { key: 'docs', icon: <FileTextOutlined />, label: '知识', el: <Docs />,
-    children: [
-      { key: 'docs-mem', label: '记忆' },
-      { key: 'quiz', label: '题库' },
-      { key: 'plans', label: '方案' },
-    ] },
+  { key: 'docs', icon: <FileTextOutlined />, label: '记忆', el: <Docs /> },
+  { key: 'quiz', icon: <FileTextOutlined />, label: '题库', el: <Quiz /> },
   { key: 'trash', icon: <DeleteOutlined />, label: '回收站', el: <Trash /> },
   { key: 'plans', icon: <SolutionOutlined />, label: '方案', el: <Plans /> },
   { key: 'schedule', icon: <ScheduleOutlined />, label: '计划列表', el: <Schedule /> },
@@ -96,8 +88,8 @@ const readHash = () => {
   const raw = String(location.hash || '').replace(/^#\/?/, '');
   if (PAGE_KEYS.includes(raw)) return raw;
   if (raw === 'tasks-tree') return 'task-center';
-  // 子页：tasks-me / tasks-ai（返回完整 key 供菜单高亮）
-  if (raw.startsWith('tasks-')) return raw;
+  // 导航子项 key（tasks-me / docs-mem …）：合法则直接用，供菜单高亮
+  if (raw in NAV_TO_PAGE) return raw;
   return 'overview';
 };
 const isEmbed = () => new URLSearchParams(location.search).get('embed') === '1';
@@ -109,17 +101,54 @@ export default function App() {
   // 登录状态先查：未登录时只渲染登录页，连侧栏都不给（侧栏本身不含数据，少给一份可用界面）。
   const auth = useLoad(api.authStatus, []);
   const { data, error, reload, loading } = useLoad(api.overview);
+  // 页面 key → 归并到 PAGES 里的页面（子项 tasks-me/docs-mem → 父页面）。
+  const pageKeyOf = (key) => (NAV_TO_PAGE[key] || key);
   const current = useMemo(() => {
-    // tasks-* / docs-* 的子页归并到父级（子项只做导航高亮，页面本体由父组件承载）。
-    const baseKey = page.startsWith('tasks-') || page.startsWith('docs-')
-      ? page.split('-')[0]
-      : page;
-    // quiz 已提升为「知识」组一级子项，页面就是 Quiz。
+    const baseKey = pageKeyOf(page);
     return PAGES.find((p) => p.key === baseKey) || PAGES[0];
   }, [page]);
 
-  // 点菜单「任务树」→ 直达独立任务中心（t-20261203-fcc859）。
-  const onMenu = (key) => setPage(key === 'tasks-tree' ? 'task-center' : key);
+  // 展开态：localStorage 持久化；首次进入默认展开「当前页所在大类」，其余折叠。
+  const [openKeys, setOpenKeys] = useState(() => {
+    let stored = null;
+    try { stored = JSON.parse(localStorage.getItem('zhishu.nav.open') || 'null'); } catch { /* 忽略 */ }
+    if (Array.isArray(stored)) return stored.filter((k) => typeof k === 'string');
+    const g = NAV_TO_GROUP[PAGE_TO_NAV[readHash()] || ''] || NAV_TO_GROUP[readHash()];
+    return g ? [g] : [];
+  });
+
+  // 菜单：大类点击=折叠/展开（记 localStorage）；子项点击=跳转（t-20261202-6a0d47）。
+  const onMenu = (key) => {
+    if (key.startsWith('g-')) {
+      setOpenKeys((cur) => {
+        const next = cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key];
+        try { localStorage.setItem('zhishu.nav.open', JSON.stringify(next)); } catch { /* 忽略 */ }
+        return next;
+      });
+      return;
+    }
+    const target = NAV_TO_PAGE[key] || key;
+    setPage(target);
+    const g = NAV_TO_GROUP[key];
+    if (g) setOpenKeys((cur) => {
+      if (cur.includes(g)) return cur;
+      const next = [...cur, g];
+      try { localStorage.setItem('zhishu.nav.open', JSON.stringify(next)); } catch { /* 忽略 */ }
+      return next;
+    });
+  };
+
+  // 菜单项：大类 + 子项（图标按目标页面取）
+  const menuItems = NAV_GROUPS.map((g) => ({
+    key: g.key,
+    icon: g.icon,
+    label: g.label,
+    children: g.children.map((c) => ({
+      key: c.key,
+      label: c.label,
+      icon: (PAGE_META[c.page || c.key] || {}).icon,
+    })),
+  }));
 
   useEffect(() => {
     const onHash = () => setPage(readHash());
@@ -227,13 +256,11 @@ export default function App() {
         >
           <Menu
             mode="inline"
-            selectedKeys={[page.startsWith('tasks-') ? page : page]}
-            defaultOpenKeys={page.startsWith('tasks-') ? ['tasks'] : []}
+            selectedKeys={[PAGE_TO_NAV[page] || page]}
+            openKeys={openKeys}
             onClick={(e) => onMenu(e.key)}
             style={{ borderInlineEnd: 'none' }}
-            items={PAGES.map(({ key, icon, label, children }) => children
-              ? { key, icon, label, children: children.map((c) => ({ key: c.key, label: c.label })) }
-              : { key, icon, label })}
+            items={menuItems}
           />
         </Sider>
         <Content style={{ padding: 16, minWidth: 0 }}>
