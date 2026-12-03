@@ -115,8 +115,8 @@ export const api = {
   // 第二批：协作任务 / 事件流 / 派单 / 探针上报（脚本走 x-review-token）
   collabTasks: ({ state = '', limit = 100, sort = 'roi', quadrant = '', parent_card = '' } = {}) =>
     getJSON(`/console/api/collab/tasks${qs({ state, limit, sort, quadrant, parent_card })}`),
-  collabTasksDetail: ({ limit = 100 } = {}) =>
-    getJSON(`/console/api/collab/tasks-detail${qs({ limit })}`),
+  collabTasksDetail: ({ limit = 100, state = '', sort = 'roi' } = {}) =>
+    getJSON(`/console/api/collab/tasks-detail${qs({ limit, state, sort })}`),
   collabRunLog: ({ task_id = '' } = {}) =>
     getJSON(`/console/api/collab/run-log${qs({ task_id })}`),
   // 任务依赖视图（t-69d70a）：全量依赖图 / 单卡前置后续
@@ -128,6 +128,8 @@ export const api = {
     getJSON(`/console/api/collab/test-report/get${qs({ task_id })}`),
   collabTestReportSave: (payload) => postJSON('/console/api/collab/test-report/save', payload),
   collabTestReportReview: (payload) => postJSON('/console/api/collab/test-report/review', payload),
+  collabAgentCoverage: () => getJSON('/console/api/collab/agent-coverage'),
+  collabAgentCoverageFill: (payload) => postJSON('/console/api/collab/agent-coverage/fill', payload),
   collabFlowsBoard: () => getJSON('/console/api/collab/flows-board'),
   collabFlowDetail: ({ flow_id = '' } = {}) =>
     getJSON(`/console/api/collab/flow-detail${qs({ flow_id })}`),

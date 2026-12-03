@@ -212,7 +212,8 @@ function AskPanel({ ask, busy, onSubmit }) {
 }
 
 // ── 任务树视图（t-20261202-4a7f66）：parent_card 逐层懒加载 + 面包屑 + 子树进度 + 阻塞标记 ──
-function TaskTree() {
+// t-20261203-d39b62：加 export 供任务中心独立页复用，实现不重造
+export function TaskTree() {
   const [roots, setRoots] = useState(null);
   const [expanded, setExpanded] = useState({});   // parent_id -> children[]
   const [crumb, setCrumb] = useState([]);          // 祖先链
