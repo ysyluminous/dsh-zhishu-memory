@@ -17,6 +17,7 @@ import {
   ThunderboltOutlined,
   SolutionOutlined,
   DeleteOutlined,
+  FolderOpenOutlined,
 } from '@ant-design/icons';
 import { useLoad, api } from './api';
 import Overview from './pages/Overview';
@@ -33,6 +34,7 @@ import Collab from './pages/Collab';
 import PostBoard from './pages/PostBoard';
 import Flows from './pages/Flows';
 import AgentOrch from './pages/AgentOrch';
+import ItemsDocs from './pages/ItemsDocs';
 import Org from './pages/Org';
 import SkillLibrary from './pages/SkillLibrary';
 import Presets from './pages/Presets';
@@ -46,10 +48,11 @@ const { Text } = Typography;
 
 const PAGES = [
   { key: 'overview', icon: <DashboardOutlined />, label: '概览', el: <Overview /> },
-  { key: 'tasks', icon: <ProjectOutlined />, label: '任务看板', el: <Tasks />,
+      { key: 'tasks', icon: <ProjectOutlined />, label: '任务看板', el: <Tasks />,
     children: [
       { key: 'tasks-me', label: '我的台' },
       { key: 'tasks-ai', label: 'AI 台' },
+      // 「任务树」点击直达独立任务中心（含领取按钮），见 onMenu。
       { key: 'tasks-tree', label: '任务树' },
     ] },
   { key: 'task-center', icon: <ProjectOutlined />, label: '任务中心', el: <TaskCenter /> },
@@ -73,6 +76,7 @@ const PAGES = [
   { key: 'posts', icon: <IdcardOutlined />, label: '岗位', el: <PostBoard /> },
   { key: 'flows', icon: <BranchesOutlined />, label: '流程', el: <Flows /> },
   { key: 'orch', icon: <TeamOutlined />, label: '智能体编排台', el: <AgentOrch /> },
+  { key: 'itemsdocs', icon: <FolderOpenOutlined />, label: '事项/文档', el: <ItemsDocs /> },
   { key: 'org', icon: <BankOutlined />, label: '组织与模型', el: <Org /> },
   { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
 ];
@@ -82,11 +86,14 @@ export const PAGE_KEYS = PAGES.map((p) => p.key);
 
 // 支持 #overview / #compat / #tasks-me 这种 hash 路由：DSH 面板用 iframe 嵌这一页，
 // 并且用 hash 指定要打开哪个页签（旧的 /console?embed=1#compat 就是这么用的）。
-// 子页格式：#tasks-me / #tasks-ai / #tasks-tree（任务看板三个子页）。
+// 子页格式：#tasks-me / #tasks-ai（任务看板两个子页）。
+// #tasks-tree 已收口到独立「任务中心」(#task-center)——用户访问的就是这个 hash，
+// 若继续走看板的树 tab 会看不到领取按钮（t-20261203-fcc859）。
 const readHash = () => {
   const raw = String(location.hash || '').replace(/^#\/?/, '');
   if (PAGE_KEYS.includes(raw)) return raw;
-  // 子页：tasks-me / tasks-ai / tasks-tree（返回完整 key 供菜单高亮）
+  if (raw === 'tasks-tree') return 'task-center';
+  // 子页：tasks-me / tasks-ai（返回完整 key 供菜单高亮）
   if (raw.startsWith('tasks-')) return raw;
   return 'overview';
 };
@@ -108,6 +115,9 @@ export default function App() {
     return PAGES.find((p) => p.key === baseKey) || PAGES[0];
   }, [page]);
 
+  // 点菜单「任务树」→ 直达独立任务中心（t-20261203-fcc859）。
+  const onMenu = (key) => setPage(key === 'tasks-tree' ? 'task-center' : key);
+
   useEffect(() => {
     const onHash = () => setPage(readHash());
     window.addEventListener('hashchange', onHash);
@@ -115,7 +125,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const want = `#${page}`;
+    // tasks-tree 收口到独立页，URL 归一为 #task-center（用户收藏的旧 hash 直接可用）。
+    const want = page === 'task-center' && String(location.hash || '') === '#tasks-tree'
+      ? '#task-center'
+      : `#${page}`;
     if (location.hash !== want) history.replaceState(null, '', want);
   }, [page]);
 
@@ -203,7 +216,7 @@ export default function App() {
             mode="inline"
             selectedKeys={[page.startsWith('tasks-') ? page : page]}
             defaultOpenKeys={page.startsWith('tasks-') ? ['tasks'] : []}
-            onClick={(e) => setPage(e.key)}
+            onClick={(e) => onMenu(e.key)}
             style={{ borderInlineEnd: 'none' }}
             items={PAGES.map(({ key, icon, label, children }) => children
               ? { key, icon, label, children: children.map((c) => ({ key: c.key, label: c.label })) }
