@@ -47,8 +47,8 @@ export const api = {
     getJSON(`/console/api/convs${qs({ q, limit, offset, group, source })}`),
   conv: (id) => getJSON(`/console/api/conv${qs({ id })}`),
   // 版本管理 B 档（2026-11-29）：默认只出最新一版，include_history=1 才把被接替的旧条放回来。
-  docs: ({ q = '', kind = '', limit = 20, offset = 0, include_history = 0, aggregate = 0 } = {}) =>
-    getJSON(`/console/api/docs${qs({ q, kind, limit, offset, include_history, aggregate })}`),
+  docs: ({ q = '', kind = '', limit = 20, offset = 0, include_history = 0, aggregate = 0, path_prefix = '' } = {}) =>
+    getJSON(`/console/api/docs${qs({ q, kind, limit, offset, include_history, aggregate, path_prefix })}`),
   doc: (path) => getJSON(`/console/api/doc${qs({ path })}`),
   docVersions: (path) => getJSON(`/console/api/doc/versions${qs({ path })}`),
   docDiff: (a, b) => getJSON(`/console/api/doc/diff${qs({ a, b })}`),
@@ -59,6 +59,12 @@ export const api = {
     getJSON(`/console/api/ctx${qs({ limit, offset, conversation_id })}`),
   ctxDetail: (id) => getJSON(`/console/api/ctx/detail${qs({ id })}`),
   mcp: () => getJSON('/console/api/mcp'),
+  // 回收站（t-20261202-a8ddbf）：候选扫描 / 软删 / 还原 / 彻底删除（二次确认 + 审计留痕）
+  trashScan: ({ kind = 'all', keep_days = 7, limit = 500 } = {}) =>
+    getJSON(`/console/api/trash/scan${qs({ kind, keep_days, limit })}`),
+  trashSoft: (payload) => postJSON('/console/api/trash/soft', payload),
+  trashRestore: (payload) => postJSON('/console/api/trash/restore', payload),
+  trashHard: (payload) => postJSON('/console/api/trash/hard', payload),
   // API Key 页面管理（2026-12-01 用户定：key 只能在页面生成，新 key 存明文供眼睛查看）。
   keys: () => getJSON('/console/api/keys'),
   keysCreate: (payload) => postJSON('/console/api/keys', payload),
@@ -135,6 +141,9 @@ export const api = {
     getJSON(`/console/api/collab/flow-detail${qs({ flow_id })}`),
   collabDecisionRelated: ({ path = '' } = {}) =>
     getJSON(`/console/api/collab/decision/related${qs({ path })}`),
+  // 历史 AI 方案列表（t-20261202-29eace 面板「方案」页）
+  collabPlans: ({ q = '', limit = 50 } = {}) =>
+    getJSON(`/console/api/collab/plans${qs({ q, limit })}`),
   collabDecisionTimeline: ({ task_id = '' } = {}) =>
     getJSON(`/console/api/collab/decision/timeline${qs({ task_id })}`),
   // 跨实体摘要（t-20261202-029fb5 面板穿透）：task/doc/rule/idea/agent/ask/run

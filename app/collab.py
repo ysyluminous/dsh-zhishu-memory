@@ -1334,6 +1334,50 @@ def decision_related(doc_path: str, user_id: str | None = None) -> dict[str, Any
             "related": cats}
 
 
+def plans_list(q: str = "", limit: int = 50, user_id: str | None = None) -> dict[str, Any]:
+    """历史 AI 方案列表（只读，面板「方案」页 t-20261202-29eace）。
+
+    数据源：mem.doc 中 path 以 projects/ 开头的方案类文档（含 idea→plan→doc 的产物）。
+    每条附「来源」：idea（谁想出来的，经 edge relation='plan' 反查）、
+    任务（implements）、文档（references）、规则（governed-by）。
+    纯读，不新造数据。
+    """
+    uid = user_id or DEFAULT_USER
+    lim = max(1, min(int(limit), 200))
+    docs = _rows(
+        """select path, kind, title, updated_at
+             from mem.doc
+            where user_id=%s and path like 'projects/%%'
+              and (%s = '' or title ilike %s or path ilike %s)
+            order by updated_at desc limit %s""",
+        (uid, (q or "").strip(), f"%{q or ''}%", f"%{q or ''}%", lim))
+    out = []
+    for d in docs:
+        p = d["path"]
+        srcs = _rows(
+            """select src, relation, dst from mem.edge
+                where user_id=%s and src=%s
+                  and relation in ('implements','references','governed-by','derives')
+                order by relation, dst""", (uid, p))
+        ideas = [r["src"] for r in _rows(
+            """select src from mem.edge
+                where user_id=%s and dst=%s and relation='plan' and src like 'idea:%%'""",
+            (uid, p))]
+        out.append({
+            "path": p, "kind": d["kind"], "title": d["title"],
+            "updated_at": (d["updated_at"].isoformat() if d.get("updated_at") else None),
+            "sources": {
+                "ideas": ideas,
+                "tasks": [r["dst"] for r in srcs if r["relation"] == "implements"],
+                "docs": [r["dst"] for r in srcs if r["relation"] == "references"],
+                "rules": [r["dst"] for r in srcs if r["relation"] == "governed-by"],
+                "derives": [r["dst"] for r in srcs if r["relation"] == "derives"],
+            },
+        })
+    total = _count("select count(*) from mem.doc where user_id=%s and path like 'projects/%%'", (uid,))
+    return {"ok": True, "total": total, "count": len(out), "plans": out}
+
+
 def task_deps_map(user_id: str | None = None) -> dict[str, Any]:
     """全量任务依赖图（只读，t-69d70a 面板依赖视图用）。
 
@@ -1982,6 +2026,14 @@ def register_collab(mcp) -> None:  # noqa: ANN001
             return JSONResponse(task_deps(tid, user_id=_uid(request)))
         return JSONResponse(task_deps_map(user_id=_uid(request)))
 
+    def collab_plans(request: Request) -> JSONResponse:
+        q = request.query_params.get("q", "")
+        try:
+            lim = int(request.query_params.get("limit", "50"))
+        except ValueError:
+            lim = 50
+        return JSONResponse(plans_list(q=q, limit=lim, user_id=_uid(request)))
+
     def collab_decision_related(request: Request) -> JSONResponse:
         return JSONResponse(decision_related(request.query_params.get("path", ""),
                                             user_id=_uid(request)))
@@ -2084,6 +2136,7 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/collab/run-log", methods=["GET"])(collab_run_log)
     mcp.custom_route("/console/api/collab/task-deps", methods=["GET"])(collab_task_deps_view)
     mcp.custom_route("/console/api/collab/decision/related", methods=["GET"])(collab_decision_related)
+    mcp.custom_route("/console/api/collab/plans", methods=["GET"])(collab_plans)
     mcp.custom_route("/console/api/collab/decision/timeline", methods=["GET"])(collab_decision_timeline)
     mcp.custom_route("/console/api/collab/entity", methods=["GET"])(collab_entity_brief)
     mcp.custom_route("/console/api/collab/test-report/get", methods=["GET"])(collab_test_report_get)

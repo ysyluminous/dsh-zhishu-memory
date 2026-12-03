@@ -15,10 +15,13 @@ import {
   IdcardOutlined,
   BankOutlined,
   ThunderboltOutlined,
+  SolutionOutlined,
+  DeleteOutlined,
 } from '@ant-design/icons';
 import { useLoad, api } from './api';
 import Overview from './pages/Overview';
 import Tasks from './pages/Tasks';
+import TaskCenter from './pages/TaskCenter';
 import Convs from './pages/Convs';
 import Docs from './pages/Docs';
 import Gate from './pages/Gate';
@@ -29,9 +32,12 @@ import Agents from './pages/Agents';
 import Collab from './pages/Collab';
 import PostBoard from './pages/PostBoard';
 import Flows from './pages/Flows';
+import AgentOrch from './pages/AgentOrch';
 import Org from './pages/Org';
 import SkillLibrary from './pages/SkillLibrary';
 import Presets from './pages/Presets';
+import Trash from './pages/Trash';
+import Plans from './pages/Plans';
 import Login from './pages/Login';
 import { useTheme } from './theme';
 
@@ -40,10 +46,18 @@ const { Text } = Typography;
 
 const PAGES = [
   { key: 'overview', icon: <DashboardOutlined />, label: '概览', el: <Overview /> },
-  { key: 'tasks', icon: <ProjectOutlined />, label: '任务看板', el: <Tasks /> },
+  { key: 'tasks', icon: <ProjectOutlined />, label: '任务看板', el: <Tasks />,
+    children: [
+      { key: 'tasks-me', label: '我的台' },
+      { key: 'tasks-ai', label: 'AI 台' },
+      { key: 'tasks-tree', label: '任务树' },
+    ] },
+  { key: 'task-center', icon: <ProjectOutlined />, label: '任务中心', el: <TaskCenter /> },
   { key: 'convs', icon: <MessageOutlined />, label: '会话', el: <Convs /> },
   { key: 'ctx', icon: <BranchesOutlined />, label: '上下文', el: <Ctx /> },
   { key: 'docs', icon: <FileTextOutlined />, label: '记忆', el: <Docs /> },
+  { key: 'trash', icon: <DeleteOutlined />, label: '回收站', el: <Trash /> },
+  { key: 'plans', icon: <SolutionOutlined />, label: '方案', el: <Plans /> },
   { key: 'presets', icon: <AppstoreOutlined />, label: '预设', el: <Presets /> },
   { key: 'gate', icon: <SafetyOutlined />, label: '门控', el: <Gate /> },
   { key: 'mcp', icon: <ApiOutlined />, label: 'MCP 服务', el: <Mcp /> },
@@ -52,6 +66,7 @@ const PAGES = [
   { key: 'collab', icon: <TeamOutlined />, label: '协作指挥台', el: <Collab /> },
   { key: 'posts', icon: <IdcardOutlined />, label: '岗位', el: <PostBoard /> },
   { key: 'flows', icon: <BranchesOutlined />, label: '流程', el: <Flows /> },
+  { key: 'orch', icon: <TeamOutlined />, label: '智能体编排台', el: <AgentOrch /> },
   { key: 'org', icon: <BankOutlined />, label: '组织与模型', el: <Org /> },
   { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
 ];
@@ -59,11 +74,15 @@ const PAGES = [
 // 导出给 #overview 架构大盘做「后端 route → 真实页面」归一化（t-20261202-9941f8）。
 export const PAGE_KEYS = PAGES.map((p) => p.key);
 
-// 支持 #overview / #compat 这种 hash 路由：DSH 面板用 iframe 嵌这一页，
+// 支持 #overview / #compat / #tasks-me 这种 hash 路由：DSH 面板用 iframe 嵌这一页，
 // 并且用 hash 指定要打开哪个页签（旧的 /console?embed=1#compat 就是这么用的）。
+// 子页格式：#tasks-me / #tasks-ai / #tasks-tree（任务看板三个子页）。
 const readHash = () => {
   const raw = String(location.hash || '').replace(/^#\/?/, '');
-  return PAGE_KEYS.includes(raw) ? raw : 'overview';
+  if (PAGE_KEYS.includes(raw)) return raw;
+  // 子页：tasks-me / tasks-ai / tasks-tree（返回完整 key 供菜单高亮）
+  if (raw.startsWith('tasks-')) return raw;
+  return 'overview';
 };
 const isEmbed = () => new URLSearchParams(location.search).get('embed') === '1';
 
@@ -74,7 +93,10 @@ export default function App() {
   // 登录状态先查：未登录时只渲染登录页，连侧栏都不给（侧栏本身不含数据，少给一份可用界面）。
   const auth = useLoad(api.authStatus, []);
   const { data, error, reload, loading } = useLoad(api.overview);
-  const current = useMemo(() => PAGES.find((p) => p.key === page) || PAGES[0], [page]);
+  const current = useMemo(() => {
+    const baseKey = page.startsWith('tasks-') ? 'tasks' : page;
+    return PAGES.find((p) => p.key === baseKey) || PAGES[0];
+  }, [page]);
 
   useEffect(() => {
     const onHash = () => setPage(readHash());
@@ -169,10 +191,13 @@ export default function App() {
         <Sider width={150} theme={dark ? 'dark' : 'light'} style={{ borderRight: '1px solid var(--ant-color-border)' }}>
           <Menu
             mode="inline"
-            selectedKeys={[page]}
+            selectedKeys={[page.startsWith('tasks-') ? page : page]}
+            defaultOpenKeys={page.startsWith('tasks-') ? ['tasks'] : []}
             onClick={(e) => setPage(e.key)}
             style={{ borderInlineEnd: 'none' }}
-            items={PAGES.map(({ key, icon, label }) => ({ key, icon, label }))}
+            items={PAGES.map(({ key, icon, label, children }) => children
+              ? { key, icon, label, children: children.map((c) => ({ key: c.key, label: c.label })) }
+              : { key, icon, label })}
           />
         </Sider>
         <Content style={{ padding: 16, minWidth: 0 }}>
