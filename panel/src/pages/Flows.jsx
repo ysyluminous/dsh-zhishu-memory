@@ -12,6 +12,45 @@ export default function Flows() {
   const board = useLoad(api.collabFlowsBoard, []);
   const depsMap = useLoad(api.collabTaskDepsMap, {});
   const [detail, setDetail] = useState(null);
+  const [runtime, setRuntime] = useState(null);   // 运行态（t-20261202-d1a8ef）
+  const [editModal, setEditModal] = useState(null); // 增量编辑（节点/连线全量替换）
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+
+  const openRuntime = async (f) => {
+    try {
+      const r = await api.collabFlowRuntime({ flow_id: f.id });
+      setRuntime(r);
+    } catch { setRuntime(null); }
+  };
+
+  const doDuplicate = async (f) => {
+    try {
+      const r = await api.collabFlowDuplicate({ flow_id: f.id });
+      message.success(`已复刻：${r.title}（${r.copied_nodes} 节点/${r.copied_edges} 边，独立副本）`);
+      board.reload();
+    } catch (e) { message.error(`复刻失败：${e.message || e}`); }
+  };
+
+  const openEdit = (f) => {
+    setEditModal(f);
+    setEditTitle(f.title || '');
+    setEditDesc(f.description || '');
+  };
+
+  const saveEdit = async () => {
+    const f = editModal;
+    if (!f) return;
+    // 增量维护：用详情里的 nodes/edges 全量替换
+    const nodes = (f.nodes || []).map((n, i) => ({ ...n, seq: n.seq ?? i + 1 }));
+    const edges = f.edges || [];
+    try {
+      const r = await api.collabFlowSaveEdit({ flow_id: f.id, nodes, edges, title: editTitle, description: editDesc });
+      message.success('增量维护已保存');
+      setEditModal(null);
+      board.reload();
+    } catch (e) { message.error(`保存失败：${e.message || e}`); }
+  };
 
   // 节点就绪态（t-69d70a）：artifact/gate 绑 task-id 时继承 depends-on，
   // done 且前置全 done = 就绪；有阻塞前置 = 阻塞；未绑任务 = 不适用。
@@ -84,11 +123,14 @@ export default function Flows() {
       render: (v) => <Tag>{(v || []).length}</Tag> },
     { title: '来源', dataIndex: 'source_doc', width: 200,
       render: (v) => v ? <Text code style={{ fontSize: 11 }}>{v}</Text> : <Text type="secondary">—</Text> },
-    { title: '操作', key: 'act', width: 200,
+    { title: '操作', key: 'act', width: 280,
       render: (_, r) => (
         <Space size={4}>
           <Button size="small" onClick={() => setDetail(r)}>详情</Button>
+          <Button size="small" onClick={() => openRuntime(r)}>运行态</Button>
+          <Button size="small" onClick={() => openEdit(r)}>增量编辑</Button>
           <Button size="small" type="primary" onClick={() => copyHandoff(r)}>复制接手说明</Button>
+          <Button size="small" onClick={() => doDuplicate(r)}>复刻</Button>
         </Space>) },
   ];
 
@@ -180,8 +222,89 @@ export default function Flows() {
                 口径见 projects/task-dependency-spec-v1.md（t-7169f3）；节点 artifact/gate 写 task-id 即继承该任务的依赖状态。
               </div>
             </Card>
+            {/* 运行态（t-20261202-d1a8ef）：数据来源 collab_task 状态分布 + task_run_log 执行事件 */}
+            <Card size="small" title="运行态" type="inner"
+              extra={<Button size="small" onClick={() => detail && openRuntime(detail)}>刷新</Button>}>
+              {!runtime ? (
+                <Text type="secondary" style={{ fontSize: 12 }}>点「刷新」加载运行态（来源：collab_task 状态分布 + task_run_log 执行事件）</Text>
+              ) : (
+                <Space direction="vertical" size={6} style={{ width: '100%' }}>
+                  <Text type="secondary" style={{ fontSize: 11 }}>{runtime.source_note}</Text>
+                  <div>
+                    <Text strong style={{ fontSize: 12 }}>任务状态分布：</Text>
+                    <Space size={4} style={{ marginTop: 4 }}>
+                      {(runtime.state_dist || []).map((s) => (
+                        <Tag key={s.state} color={s.state === 'claimed' || s.state === 'running' ? 'processing' : s.state === 'pending' ? 'default' : 'blue'}>
+                          {s.state}: {s.n}
+                        </Tag>))}
+                      {!((runtime.state_dist || []).length) && <Text type="secondary">无进行中任务</Text>}
+                    </Space>
+                  </div>
+                  <div>
+                    <Text strong style={{ fontSize: 12 }}>最近执行事件（task_run_log）：</Text>
+                    <Table size="small" rowKey="task_id" pagination={false}
+                      dataSource={(runtime.recent_events || []).slice(0, 5)}
+                      columns={[
+                        { title: '任务', dataIndex: 'task_id', width: 150,
+                          render: (v) => <Text code style={{ fontSize: 10 }}>{String(v).slice(0, 18)}</Text> },
+                        { title: '事件', dataIndex: 'event', width: 90,
+                          render: (v) => <Tag color={v === 'finish' ? 'green' : v === 'fail' || v === 'timeout' ? 'red' : 'blue'}>{v}</Tag> },
+                        { title: 'AI', dataIndex: 'ai_id', width: 90 },
+                        { title: '迁移', key: 'st', width: 130,
+                          render: (_, r) => <Text style={{ fontSize: 11 }}>{r.state_before}→{r.state_after || '—'}</Text> },
+                      ]} />
+                  </div>
+                </Space>
+              )}
+            </Card>
           </Space>)}
         </Modal>
+
+      {/* 增量编辑 Modal（t-20261202-d1a8ef：增删改节点/连线，全量替换保存） */}
+      <Modal open={!!editModal} onCancel={() => setEditModal(null)}
+        title={`增量编辑：${editModal?.title || ''}`} width={860}
+        footer={[
+          <Button key="cancel" onClick={() => setEditModal(null)}>取消</Button>,
+          <Button key="save" type="primary" onClick={saveEdit}>保存（全量替换节点/连线）</Button>,
+        ]}>
+        {editModal && (
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            <Alert type="info" showIcon style={{ marginBottom: 0 }}
+              message="增量维护：节点/连线以全量替换方式保存（删旧插新），保存后自动刷新列表"
+              description="建议先「详情」确认当前节点，再在此修改标题/描述/节点/连线后保存。" />
+            <Descriptions size="small" column={2} bordered>
+              <Descriptions.Item label="流程 id">{editModal.id}</Descriptions.Item>
+              <Descriptions.Item label="节点数">{(editModal.nodes || []).length}</Descriptions.Item>
+            </Descriptions>
+            <Card size="small" title="标题/描述" type="inner">
+              <Space direction="vertical" style={{ width: '100%' }}>
+                <Input value={editTitle} onChange={(e) => setEditTitle(e.target.value)} />
+                <Input.TextArea rows={2} value={editDesc} onChange={(e) => setEditDesc(e.target.value)} />
+              </Space>
+            </Card>
+            <Card size="small" title={`节点（${(editModal.nodes || []).length}，全量替换）`} type="inner">
+              <Table size="small" rowKey="seq" pagination={false}
+                dataSource={editModal.nodes || []}
+                columns={[
+                  { title: '#', dataIndex: 'seq', width: 44 },
+                  { title: '步骤', dataIndex: 'title' },
+                  { title: '执行者', dataIndex: 'executor', width: 120 },
+                  { title: '门禁', dataIndex: 'gate', width: 110 },
+                  { title: '状态', dataIndex: 'status', width: 80,
+                    render: (v) => <Tag color={v === 'done' ? 'green' : v === 'active' ? 'blue' : 'default'}>{v}</Tag> },
+                ]} />
+            </Card>
+            <Card size="small" title={`连线（${(editModal.edges || []).length}）`} type="inner">
+              <Space direction="vertical" size={2}>
+                {(editModal.edges || []).map((e) => (
+                  <Text key={e.from_seq + '-' + e.to_seq} style={{ fontSize: 12 }}>
+                    s{e.from_seq} --{e.relation}--> s{e.to_seq}
+                  </Text>))}
+              </Space>
+            </Card>
+          </Space>
+        )}
+      </Modal>
     </Space>
   );
 }
