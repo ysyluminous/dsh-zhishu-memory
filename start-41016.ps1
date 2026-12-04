@@ -4,12 +4,16 @@
 # 用法：powershell -NoProfile -File start-41016.ps1
 # 约束：口令只在内存里，绝不打印、绝不写入日志或交付物。
 param(
-    [string]$SecretsFile = 'D:\code\yunxiao\zhishu\.secrets\pg-accounts.txt',
-    [string]$DbHost = '<prod-host>',
+    [string]$SecretsFile = '',
+    [string]$DbHost = '',
     [int]$DbPort = <prod-port>,
     [string]$DbName = 'zhishu',
-    [string]$Python = 'D:\Program Files\Python313\python.exe'
+    [string]$Python = 'python'
 )
+
+# 公开仓库不内置生产地址与本机凭据路径：必须显式传入。
+if (-not $SecretsFile) { throw '请通过 -SecretsFile 指定凭据文件（仓库不内置本机路径）' }
+if (-not $DbHost) { throw '请通过 -DbHost 指定数据库主机（仓库不内置生产地址）' }
 
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot

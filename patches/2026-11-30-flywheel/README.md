@@ -1,6 +1,6 @@
 flywheel_eval.py 补丁（2026-11-30，技术副总 → 审计线落地）
 
-目标脚本：C:\Users\<user>\.dsh\bot\workspace\scripts\flywheel_eval.py（723 行，34178 B）
+目标脚本：<host-home>\.dsh\bot\workspace\scripts\flywheel_eval.py（723 行，34178 B）
 本补丁**只动三处**，不动主流程、不动判定、不动产物结构（只加字段）：
 
   1. 探针身份：`x-client: flywheel` → `x-client: probe:flywheel`（2 处）

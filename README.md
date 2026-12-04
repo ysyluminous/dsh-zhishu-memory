@@ -105,6 +105,34 @@ psql "$MEM_DSN" -f schema-ideas-todos-ledger.sql
 # 其余 schema-*.sql 按需
 ```
 
+## 三步跑起来（Docker，推荐）
+
+```bash
+# 1) 起服务（三个容器：pg / app / panel）
+docker compose -f docker/compose.yml up -d
+#    服务 http://127.0.0.1:41012 · 面板 http://127.0.0.1:41013
+
+# 2) 导入公开预设包（预设目录 + 提示词模板，幂等、只叠加不删除）
+export MEM_DSN=postgresql://postgres:<密码>@127.0.0.1:41023/mem?sslmode=disable
+python scripts/import_public_presets.py presets/public-20261204.json --dry-run
+python scripts/import_public_presets.py presets/public-20261204.json
+
+# 3) 打开面板 →「设置」里生成 API Key，接进你的 AI 客户端
+```
+
+- 预设导入详见 [docs/preset-import.md](docs/preset-import.md)
+- 上手后怎么"像我一样工作"、有哪些坑：[docs/best-practices-and-pitfalls.md](docs/best-practices-and-pitfalls.md)
+- 使用数据口径（token / 用量 / 检索质量 / 同步）：[docs/usage-data.md](docs/usage-data.md)
+- AI 接入（WorkBuddy / DSH / OpenCode / Pi / 通用 MCP）：[docs/agents-onboarding.md](docs/agents-onboarding.md)
+
+## 发布前自检（公开仓库必做）
+
+```bash
+git grep -nIE "(sk-[A-Za-z0-9]{12,}|@[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]+)" -- .      # 0 命中
+git grep -nIE "C:.Users.[A-Za-z]+\b" -- .                                          # 0 命中（本机用户目录）
+git grep -nIE "postgresql(ql)?://[^\"' )]+:[^\"' )]+@" -- . | grep -v change-me     # 0 命中
+```
+
 ## 路线图（按"先修正确性、再修成本、最后修追溯"排序）
 
 - **v1 · review-gated 写入**（进行中）：`remember` 默认写入待审区（`path` 含 `/pending/`），**检索默认排除待审区**；`review` 做三项检查——去重（同主题近期是否冲突）、出处（会话 id / 文件:行号 / 命令原文）、`kind` 白名单。通过才移入正式区。**核心价值：没审过的结论永远进不了检索，库里不会越写越脏。**

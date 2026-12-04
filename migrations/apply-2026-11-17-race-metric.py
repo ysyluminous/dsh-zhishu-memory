@@ -15,7 +15,7 @@ import psycopg
 
 HERE = Path(__file__).resolve().parent
 MCP_DIR = HERE.parent
-DDL = Path(r"C:\Users\<user>\.dsh\bot\workspace\docs\org\audit\race-metric-ddl-2026-11-17.sql")
+DDL = Path(r"<host-home>\.dsh\bot\workspace\docs\org\audit\race-metric-ddl-2026-11-17.sql")
 
 for line in (MCP_DIR / ".env").read_text(encoding="utf-8").splitlines():
     line = line.strip()

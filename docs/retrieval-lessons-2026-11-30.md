@@ -132,7 +132,7 @@ A (2.0,0.3,20) 6.7%、B (3.0,0.2,10) 6.7%、C (2.0,0.5,10) 6.7%、D (1.5,0.5,20)
 
 ## 出处
 
-- 测量脚本：`C:\Users\<user>\.dsh\bot\workspace\scripts\oracle_capped.py`（约束版 oracle）
+- 测量脚本：`<host-home>\.dsh\bot\workspace\scripts\oracle_capped.py`（约束版 oracle）
 - 前序报告：`docs/or-fallback-cap-2026-11-30.md`、`docs/length-effect-2026-11-30.md`、`docs/gram-limit-explain-2026-11-30.md`
 - runbook：`D:\code\yunxiao\zhishu\docs\org\tech\runbook-mem-container.md` §12、§13
 - 提交：`3f77284`(F1)、`66b5161`(数字过滤)、`635b07f`/`1fd1a40`/`2135f4b`(原型报告)

@@ -1,6 +1,6 @@
 preflight_41012.py 补丁（2026-11-30，技术副总 → 审计线落地）
 
-目标脚本：`C:\Users\<user>\.dsh\bot\workspace\scripts\preflight_41012.py`（8341 B，14 处 x-client 相关行里只有 2 处是设置头）
+目标脚本：`<host-home>\.dsh\bot\workspace\scripts\preflight_41012.py`（8341 B，14 处 x-client 相关行里只有 2 处是设置头）
 - `:63`  POST 探针（/gate）
 - `:77`  GET 探针
 
@@ -24,7 +24,7 @@ diff --git a/scripts/preflight_41012.py b/scripts/preflight_41012.py
 
 应用（与飞轮补丁同一套做法，审计线自己跑）：
 ```
-python apply_patch.py --file C:\Users\<user>\.dsh\bot\workspace\scripts\preflight_41012.py --dry-run
+python apply_patch.py --file <host-home>\.dsh\bot\workspace\scripts\preflight_41012.py --dry-run
 ```
 本目录 dry-run 实测输出（2026-11-30，技术副总跑的，`rc=0`）：
 ```

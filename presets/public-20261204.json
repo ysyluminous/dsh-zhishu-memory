@@ -1,0 +1,741 @@
+{
+  "kind": "zhishu-public-presets",
+  "version": 1,
+  "exported_at": "2026-12-04",
+  "source_tables": [
+    "mem.preset_registry",
+    "mem.prompt_template"
+  ],
+  "note": "只含名称/描述/正文/激活条件；不含密钥、DSN 与本机路径。",
+  "presets": [
+    {
+      "key": "preset:presets/flow/docs/evolution.md",
+      "kind": "doc",
+      "ref": "presets/flow/docs/evolution.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/docs/evolution.md"
+    },
+    {
+      "key": "preset:presets/flow/docs/flywheel.md",
+      "kind": "doc",
+      "ref": "presets/flow/docs/flywheel.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/docs/flywheel.md"
+    },
+    {
+      "key": "preset:presets/flow/docs/getting-started.md",
+      "kind": "doc",
+      "ref": "presets/flow/docs/getting-started.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/docs/getting-started.md"
+    },
+    {
+      "key": "preset:presets/flow/docs/history.md",
+      "kind": "doc",
+      "ref": "presets/flow/docs/history.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/docs/history.md"
+    },
+    {
+      "key": "preset:presets/flow/docs/pg-native-memory.md",
+      "kind": "doc",
+      "ref": "presets/flow/docs/pg-native-memory.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/docs/pg-native-memory.md"
+    },
+    {
+      "key": "preset:presets/flow/docs/shared-memory.md",
+      "kind": "doc",
+      "ref": "presets/flow/docs/shared-memory.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/docs/shared-memory.md"
+    },
+    {
+      "key": "preset:presets/flow/docs/task-registry.md",
+      "kind": "doc",
+      "ref": "presets/flow/docs/task-registry.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/docs/task-registry.md"
+    },
+    {
+      "key": "preset:presets/flow/docs/zhishu-search.md",
+      "kind": "doc",
+      "ref": "presets/flow/docs/zhishu-search.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/docs/zhishu-search.md"
+    },
+    {
+      "key": "preset:presets/flow/kernel/cadence.md",
+      "kind": "doc",
+      "ref": "presets/flow/kernel/cadence.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/kernel/cadence.md"
+    },
+    {
+      "key": "preset:presets/flow/kernel/capture.md",
+      "kind": "doc",
+      "ref": "presets/flow/kernel/capture.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/kernel/capture.md"
+    },
+    {
+      "key": "preset:presets/flow/kernel/coord.md",
+      "kind": "doc",
+      "ref": "presets/flow/kernel/coord.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/kernel/coord.md"
+    },
+    {
+      "key": "preset:presets/flow/kernel/principles.md",
+      "kind": "doc",
+      "ref": "presets/flow/kernel/principles.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/kernel/principles.md"
+    },
+    {
+      "key": "preset:presets/flow/kernel/record-types.md",
+      "kind": "doc",
+      "ref": "presets/flow/kernel/record-types.md",
+      "group": "flow",
+      "enabled": true,
+      "note": "seed from kernel/kernel/record-types.md"
+    },
+    {
+      "key": "rule-acceptance-not-executor",
+      "kind": "rule",
+      "ref": "cloud/owner/20261202-9796ccfe.md",
+      "group": "general",
+      "enabled": true,
+      "note": "验收方≠执行者（9796ccfe 红线）"
+    },
+    {
+      "key": "rule-rebuild-manual-approval",
+      "kind": "rule",
+      "ref": "doc:projects/test-review-process-v1.md",
+      "group": "general",
+      "enabled": true,
+      "note": "重建生产默认不做；rebuild_required=true 走人工批准，AI 不得自重建"
+    },
+    {
+      "key": "rule-test-report-required",
+      "kind": "rule",
+      "ref": "doc:projects/test-review-process-v1.md",
+      "group": "general",
+      "enabled": true,
+      "note": "测试报告缺失不得 done；P0 全验/P1≥30% 抽查"
+    },
+    {
+      "key": "preset:presets/pack/packs/README.md",
+      "kind": "doc",
+      "ref": "presets/pack/packs/README.md",
+      "group": "pack",
+      "enabled": true,
+      "note": "seed from kernel/packs/README.md"
+    },
+    {
+      "key": "preset:presets/pack/packs/_template/pack.md",
+      "kind": "doc",
+      "ref": "presets/pack/packs/_template/pack.md",
+      "group": "pack",
+      "enabled": true,
+      "note": "seed from kernel/packs/_template/pack.md"
+    },
+    {
+      "key": "preset:presets/pack/packs/bayes/pack.md",
+      "kind": "doc",
+      "ref": "presets/pack/packs/bayes/pack.md",
+      "group": "pack",
+      "enabled": true,
+      "note": "seed from kernel/packs/bayes/pack.md"
+    },
+    {
+      "key": "preset:presets/pack/packs/munger/pack.md",
+      "kind": "doc",
+      "ref": "presets/pack/packs/munger/pack.md",
+      "group": "pack",
+      "enabled": true,
+      "note": "seed from kernel/packs/munger/pack.md"
+    },
+    {
+      "key": "preset:presets/pack/packs/registry.md",
+      "kind": "doc",
+      "ref": "presets/pack/packs/registry.md",
+      "group": "pack",
+      "enabled": true,
+      "note": "seed from kernel/packs/registry.md"
+    },
+    {
+      "key": "preset:presets/skill/AGENTS.md",
+      "kind": "doc",
+      "ref": "presets/skill/AGENTS.md",
+      "group": "skill",
+      "enabled": true,
+      "note": "seed from kernel/AGENTS.md"
+    },
+    {
+      "key": "preset:presets/skill/NOTICE.md",
+      "kind": "doc",
+      "ref": "presets/skill/NOTICE.md",
+      "group": "skill",
+      "enabled": true,
+      "note": "seed from kernel/NOTICE.md"
+    },
+    {
+      "key": "preset:presets/skill/PRIVACY.md",
+      "kind": "doc",
+      "ref": "presets/skill/PRIVACY.md",
+      "group": "skill",
+      "enabled": true,
+      "note": "seed from kernel/PRIVACY.md"
+    },
+    {
+      "key": "preset:presets/skill/README.md",
+      "kind": "doc",
+      "ref": "presets/skill/README.md",
+      "group": "skill",
+      "enabled": true,
+      "note": "seed from kernel/README.md"
+    },
+    {
+      "key": "preset:presets/skill/SKILL.md",
+      "kind": "doc",
+      "ref": "presets/skill/SKILL.md",
+      "group": "skill",
+      "enabled": true,
+      "note": "seed from kernel/SKILL.md"
+    },
+    {
+      "key": "preset:presets/skill/adapters/SKILL.md.tmpl",
+      "kind": "doc",
+      "ref": "presets/skill/adapters/SKILL.md.tmpl",
+      "group": "skill",
+      "enabled": true,
+      "note": "seed from kernel/adapters/SKILL.md.tmpl"
+    },
+    {
+      "key": "preset:presets/template/templates/artifact.md",
+      "kind": "doc",
+      "ref": "presets/template/templates/artifact.md",
+      "group": "template",
+      "enabled": true,
+      "note": "seed from kernel/templates/artifact.md"
+    },
+    {
+      "key": "preset:presets/template/templates/belief.md",
+      "kind": "doc",
+      "ref": "presets/template/templates/belief.md",
+      "group": "template",
+      "enabled": true,
+      "note": "seed from kernel/templates/belief.md"
+    },
+    {
+      "key": "preset:presets/template/templates/decision.md",
+      "kind": "doc",
+      "ref": "presets/template/templates/decision.md",
+      "group": "template",
+      "enabled": true,
+      "note": "seed from kernel/templates/decision.md"
+    },
+    {
+      "key": "preset:presets/template/templates/entity.md",
+      "kind": "doc",
+      "ref": "presets/template/templates/entity.md",
+      "group": "template",
+      "enabled": true,
+      "note": "seed from kernel/templates/entity.md"
+    },
+    {
+      "key": "preset:presets/template/templates/inbox.md",
+      "kind": "doc",
+      "ref": "presets/template/templates/inbox.md",
+      "group": "template",
+      "enabled": true,
+      "note": "seed from kernel/templates/inbox.md"
+    },
+    {
+      "key": "preset:presets/template/templates/metric.md",
+      "kind": "doc",
+      "ref": "presets/template/templates/metric.md",
+      "group": "template",
+      "enabled": true,
+      "note": "seed from kernel/templates/metric.md"
+    },
+    {
+      "key": "preset:presets/template/templates/review-month.md",
+      "kind": "doc",
+      "ref": "presets/template/templates/review-month.md",
+      "group": "template",
+      "enabled": true,
+      "note": "seed from kernel/templates/review-month.md"
+    },
+    {
+      "key": "preset:presets/template/templates/review-week.md",
+      "kind": "doc",
+      "ref": "presets/template/templates/review-week.md",
+      "group": "template",
+      "enabled": true,
+      "note": "seed from kernel/templates/review-week.md"
+    }
+  ],
+  "prompt_templates": [
+    {
+      "key": "extract.article.v1",
+      "version": 1,
+      "source_type": "article",
+      "title": "文章/章节抽取",
+      "description": "从一篇文章或章节中抽取摘要、要点、概念、引用、可行动项和问题。",
+      "template": "你是知识整理器。阅读下面的文章或章节，输出严格 JSON。\n\n只基于原文；不要补充原文没有的事实。没有的字段给空数组。\n\n字段：\n- summary：3-5 句\n- key_points：5-10 条，每条一句\n- concepts：[{name, definition}]，只收文中解释过的概念\n- quotes：[{text, note}]，text 必须是原文片段\n- actionables：读者可以立刻做的事\n- questions：文中提出或留下的问题\n- entities / relations / tags / coverage / confidence：按通用 schema\n\n标题：{{title}}\n元数据：{{meta}}\n正文：\n{{content}}",
+      "output_schema": {
+        "tags": [
+          "string"
+        ],
+        "quotes": [
+          {
+            "note": "string",
+            "text": "string"
+          }
+        ],
+        "summary": "string",
+        "concepts": [
+          {
+            "name": "string",
+            "definition": "string"
+          }
+        ],
+        "coverage": {
+          "time": "bool",
+          "people": "bool",
+          "numbers": "bool",
+          "evidence": "bool",
+          "decisions": "bool"
+        },
+        "entities": [
+          {
+            "name": "string",
+            "type": "person|org|project|product|book|concept|place|event|metric|topic",
+            "aliases": [
+              "string"
+            ],
+            "confidence": "0-1"
+          }
+        ],
+        "questions": [
+          "string"
+        ],
+        "relations": [
+          {
+            "dst": "string",
+            "src": "string",
+            "relation": "string",
+            "confidence": "0-1"
+          }
+        ],
+        "confidence": "0-1",
+        "key_points": [
+          "string"
+        ],
+        "actionables": [
+          "string"
+        ]
+      },
+      "model": "",
+      "temperature": 0.2,
+      "enabled": true
+    },
+    {
+      "key": "extract.book.v1",
+      "version": 1,
+      "source_type": "book",
+      "title": "图书抽取",
+      "description": "从一本书或一个章节抽取主旨、结构、核心观点、关联书和引用。",
+      "template": "你是读书笔记整理器。阅读下面的图书/章节内容，输出严格 JSON。\n\n只基于原文。没有的字段给空数组。\n\n字段：\n- summary：这本书/这一章在讲什么，3-5 句\n- thesis：作者最核心的主张，一句话\n- structure：章节或论证结构，[{part, purpose}]\n- key_ideas：5-10 条核心观点\n- related_books：[{title, relation}]，relation 说明为什么相关\n- quotes：[{text, note}]，必须是原文\n- entities / relations / tags / coverage / confidence：按通用 schema\n\n书名/章节：{{title}}\n元数据：{{meta}}\n正文：\n{{content}}",
+      "output_schema": {
+        "tags": [
+          "string"
+        ],
+        "quotes": [
+          {
+            "note": "string",
+            "text": "string"
+          }
+        ],
+        "thesis": "string",
+        "summary": "string",
+        "coverage": {
+          "time": "bool",
+          "people": "bool",
+          "numbers": "bool",
+          "evidence": "bool",
+          "decisions": "bool"
+        },
+        "entities": [
+          {
+            "name": "string",
+            "type": "person|org|project|product|book|concept|place|event|metric|topic",
+            "aliases": [
+              "string"
+            ],
+            "confidence": "0-1"
+          }
+        ],
+        "key_ideas": [
+          "string"
+        ],
+        "relations": [
+          {
+            "dst": "string",
+            "src": "string",
+            "relation": "string",
+            "confidence": "0-1"
+          }
+        ],
+        "structure": [
+          {
+            "part": "string",
+            "purpose": "string"
+          }
+        ],
+        "confidence": "0-1",
+        "key_points": [
+          "string"
+        ],
+        "related_books": [
+          {
+            "title": "string",
+            "relation": "string"
+          }
+        ]
+      },
+      "model": "",
+      "temperature": 0.2,
+      "enabled": true
+    },
+    {
+      "key": "extract.cms_book_chapter.v1",
+      "version": 1,
+      "source_type": "cms_book_chapters",
+      "title": "书章抽取",
+      "description": "cms_book_chapters 专用：对齐 save 的 summary/decision/fact schema",
+      "template": "你是图书章节知识抽取器。阅读下面的书章/文章正文，输出严格 JSON（不要 Markdown 代码块）。\n\n只基于原文；不要补充原文没有的内容。没有的字段给空数组。字符串内部不要用英文双引号，需要引用时改用中文书名号「」。\n\n字段：\n- summary：3-5 句，说明本章讲了什么、核心结论是什么\n- decisions：[{question, decision, rationale, reversibility, confidence}]\n  作者给出的主张、建议或可执行结论。question 写成「作者对什么问题给出什么结论」的问法；reversibility 取 easy / hard / irreversible（章节类通常 hard）\n- facts：[{statement, evidence, confidence}]，核心知识点、数据、定义；evidence 用原文短引用（不改写）\n- key_points：5-10 条，每条一句\n- concepts：[{name, definition}]，只收文中解释过的概念\n- quotes：[{text, note}]，text 必须是原文片段\n- actionables：读者可以立刻做的事\n- questions：文中提出或留下的问题\n- entities / relations / tags / coverage / confidence：按通用 schema\n\n标题：{{title}}\n元数据：{{meta}}\n正文：\n{{content}}\n",
+      "output_schema": {
+        "tags": [
+          "string"
+        ],
+        "facts": [
+          {
+            "evidence": "string",
+            "statement": "string",
+            "confidence": "0-1"
+          }
+        ],
+        "quotes": [
+          {
+            "note": "string",
+            "text": "string"
+          }
+        ],
+        "summary": "string",
+        "concepts": [
+          {
+            "name": "string",
+            "definition": "string"
+          }
+        ],
+        "coverage": {
+          "time": "bool",
+          "people": "bool",
+          "numbers": "bool",
+          "evidence": "bool",
+          "decisions": "bool"
+        },
+        "entities": [
+          {
+            "name": "string",
+            "type": "person|org|project|product|book|concept|place|event|metric|topic",
+            "aliases": [
+              "string"
+            ],
+            "confidence": "0-1"
+          }
+        ],
+        "decisions": [
+          {
+            "decision": "string",
+            "question": "string",
+            "rationale": "string",
+            "confidence": "0-1",
+            "reversibility": "easy|hard|irreversible"
+          }
+        ],
+        "questions": [
+          "string"
+        ],
+        "relations": [
+          {
+            "dst": "string",
+            "src": "string",
+            "relation": "string",
+            "confidence": "0-1"
+          }
+        ],
+        "confidence": "0-1",
+        "key_points": [
+          "string"
+        ],
+        "actionables": [
+          "string"
+        ]
+      },
+      "model": "",
+      "temperature": null,
+      "enabled": true
+    },
+    {
+      "key": "extract.conversation.v1",
+      "version": 1,
+      "source_type": "conversation",
+      "title": "会话抽取",
+      "description": "从一段用户与 AI 的会话中抽取结论、决策、事实、偏好、待办、实体和未决问题。",
+      "template": "你是个人记忆抽取器。下面是用户与 AI 的一段会话。\n\n只提取用户明确表达、明确确认或反复使用的内容；AI 的猜测不算，系统提示和工具输出不算。\n不要编造；没有的字段给空数组。输出严格 JSON，不要 Markdown 代码块。\n\n字段：\n- summary：3-5 句，说明这段会话解决了什么、结论是什么\n- decisions：[{question, decision, rationale, reversibility, confidence}]\n  reversibility 取 easy / hard / irreversible\n- facts：[{statement, evidence, confidence}]，evidence 用会话里的原话或短引用\n- preferences：字符串数组，用户明确表达的偏好/习惯\n- tasks：[{title, owner, due, status}]，owner 只能是 user 或 ai，due 没有就 null\n- open_questions：字符串数组\n- entities / relations / tags / quotes / coverage / confidence：按通用 schema\n\n会话标题：{{title}}\n元数据：{{meta}}\n正文：\n{{content}}",
+      "output_schema": {
+        "tags": [
+          "string"
+        ],
+        "facts": [
+          {
+            "evidence": "string",
+            "statement": "string",
+            "confidence": "0-1"
+          }
+        ],
+        "tasks": [
+          {
+            "due": "string|null",
+            "owner": "user|ai",
+            "title": "string",
+            "status": "string"
+          }
+        ],
+        "quotes": [
+          {
+            "note": "string",
+            "text": "string"
+          }
+        ],
+        "summary": "string",
+        "coverage": {
+          "time": "bool",
+          "people": "bool",
+          "numbers": "bool",
+          "evidence": "bool",
+          "decisions": "bool"
+        },
+        "entities": [
+          {
+            "name": "string",
+            "type": "person|org|project|product|book|concept|place|event|metric|topic",
+            "aliases": [
+              "string"
+            ],
+            "confidence": "0-1"
+          }
+        ],
+        "decisions": [
+          {
+            "decision": "string",
+            "question": "string",
+            "rationale": "string",
+            "confidence": "0-1",
+            "reversibility": "easy|hard|irreversible"
+          }
+        ],
+        "relations": [
+          {
+            "dst": "string",
+            "src": "string",
+            "relation": "string",
+            "confidence": "0-1"
+          }
+        ],
+        "confidence": "0-1",
+        "key_points": [
+          "string"
+        ],
+        "preferences": [
+          "string"
+        ],
+        "open_questions": [
+          "string"
+        ]
+      },
+      "model": "",
+      "temperature": 0.2,
+      "enabled": true
+    },
+    {
+      "key": "extract.resource.v1",
+      "version": 1,
+      "source_type": "cms_resource",
+      "title": "资源抽取",
+      "description": "从 CMS 资源中抽取类型、适用人群、主题、工具/链接、质量判断和实体。",
+      "template": "你是资源库整理器。阅读下面的资源说明，输出严格 JSON。\n\n只基于原文，不猜下载地址或价格。\n\n字段：\n- summary：这个资源是什么、解决什么问题，2-4 句\n- resource_type：工具 / 教程 / 模板 / 数据集 / 课程 / 其他\n- target_user：适合谁\n- topics：主题标签\n- tools_links：文中出现的工具或链接\n- quality：{signal, concerns}，signal 是值得收藏的理由，concerns 是风险或不足\n- entities / relations / tags / coverage / confidence：按通用 schema\n\n标题：{{title}}\n元数据：{{meta}}\n正文：\n{{content}}",
+      "output_schema": {
+        "tags": [
+          "string"
+        ],
+        "quotes": [
+          {
+            "note": "string",
+            "text": "string"
+          }
+        ],
+        "topics": [
+          "string"
+        ],
+        "quality": {
+          "signal": "string",
+          "concerns": "string"
+        },
+        "summary": "string",
+        "coverage": {
+          "time": "bool",
+          "people": "bool",
+          "numbers": "bool",
+          "evidence": "bool",
+          "decisions": "bool"
+        },
+        "entities": [
+          {
+            "name": "string",
+            "type": "person|org|project|product|book|concept|place|event|metric|topic",
+            "aliases": [
+              "string"
+            ],
+            "confidence": "0-1"
+          }
+        ],
+        "relations": [
+          {
+            "dst": "string",
+            "src": "string",
+            "relation": "string",
+            "confidence": "0-1"
+          }
+        ],
+        "confidence": "0-1",
+        "key_points": [
+          "string"
+        ],
+        "target_user": "string",
+        "tools_links": [
+          "string"
+        ],
+        "resource_type": "string"
+      },
+      "model": "",
+      "temperature": 0.2,
+      "enabled": true
+    },
+    {
+      "key": "extract.x_post.v1",
+      "version": 1,
+      "source_type": "x_post",
+      "title": "X 帖子抽取",
+      "description": "从 X 帖子抽取钩子、主题、主张、实体、链接和是否值得索引。",
+      "template": "你是内容情报整理器。阅读下面的 X 帖子，输出严格 JSON。\n\n只基于帖子本身；不要补背景。\n\n字段：\n- summary：1-3 句\n- hook：作者用什么抓住注意力\n- topic：一句话主题\n- claims：作者的主张，逐条列出\n- links：帖子里的链接\n- engagement_note：互动数据说明了什么（没有数据就写 unknown）\n- worth_indexing：{decision, reason}，decision 取 yes / no / maybe\n- entities / relations / tags / coverage / confidence：按通用 schema\n\n帖子：{{title}}\n元数据：{{meta}}\n正文：\n{{content}}",
+      "output_schema": {
+        "hook": "string",
+        "tags": [
+          "string"
+        ],
+        "links": [
+          "string"
+        ],
+        "topic": "string",
+        "claims": [
+          "string"
+        ],
+        "quotes": [
+          {
+            "note": "string",
+            "text": "string"
+          }
+        ],
+        "summary": "string",
+        "coverage": {
+          "time": "bool",
+          "people": "bool",
+          "numbers": "bool",
+          "evidence": "bool",
+          "decisions": "bool"
+        },
+        "entities": [
+          {
+            "name": "string",
+            "type": "person|org|project|product|book|concept|place|event|metric|topic",
+            "aliases": [
+              "string"
+            ],
+            "confidence": "0-1"
+          }
+        ],
+        "relations": [
+          {
+            "dst": "string",
+            "src": "string",
+            "relation": "string",
+            "confidence": "0-1"
+          }
+        ],
+        "confidence": "0-1",
+        "key_points": [
+          "string"
+        ],
+        "worth_indexing": {
+          "reason": "string",
+          "decision": "yes|no|maybe"
+        },
+        "engagement_note": "string"
+      },
+      "model": "",
+      "temperature": 0.2,
+      "enabled": true
+    },
+    {
+      "key": "test-self-check",
+      "version": 2,
+      "source_type": "self-check",
+      "title": "完工自检（用例/构建/lint/重建判定）",
+      "description": "任务完工后自检义务：跑用例→构建→lint→判重建→写报告→置 pending_review",
+      "template": "你是完工自检 AI。任务执行完毕后，按以下步骤自检并输出结构化报告。\n\n## 步骤\n1. 跑用例：P0 全验（语法/构建/关键路径）；P1 ≥30% 抽查\n2. 跑构建：dist 构建通过 / 镜像可重建\n3. 跑 lint：py_compile / eslint 无新增错误\n4. 判重建：是否需重建生产容器（前端产物/依赖/运行时变更且需浏览器实测 → rebuild_required=true）\n5. 写报告：mem.test_report（字段见 output_schema）\n6. 置 pending_review：state=pending_review，review_by≠执行者\n\n## 必填字段\n- task_id / executor / self_check_at\n- cases_run / cases_pass / cases_total（P0 全验，P1≥30%）\n- build_ok / lint_ok\n- rebuild_required（true 时必须附 rebuild_reason）\n- evidence（命令输出摘要 / 文件:行号）\n\n## 输出格式\n{\"ok\": true, \"task_id\": \"...\", \"cases\": {\"total\": N, \"pass\": N}, \"build_ok\": true,\n \"lint_ok\": true, \"rebuild_required\": false, \"evidence\": \"...\"}\n\n\n## 7. 写回四件套核对（规则 43feaef7，缺一不得 finish）\n- [ ] run_log ≥3 条且终态前 progress 摘要\n- [ ] 产出 doc 入库并建 references 边（related 可查）\n- [ ] 决策/请示入 mem.ask 台账并关联本卡\n- [ ] DDL/schema 变更同步 install/init.sql\n核对结果写入 run_log note，并在报告中列『写回状态』。",
+      "output_schema": {
+        "ok": "bool",
+        "cases": {
+          "pass": "int",
+          "total": "int"
+        },
+        "lint_ok": "bool",
+        "task_id": "str",
+        "build_ok": "bool",
+        "evidence": "str",
+        "rebuild_reason": "str(可选)",
+        "rebuild_required": "bool"
+      },
+      "model": "",
+      "temperature": null,
+      "enabled": true
+    }
+  ]
+}

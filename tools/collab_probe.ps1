@@ -109,7 +109,7 @@ if ($decision -ne 'allow') { Write-Output '名单未放行，转人工（不自�
 
 $launcher = Join-Path $RepoRoot '..\Strata\Workspace\launch-swift-fast.ps1'
 $launcher = [System.IO.Path]::GetFullPath($launcher)
-if (-not (Test-Path $launcher)) { $launcher = 'C:\Users\<user>\Documents\Strata\Workspace\launch-swift-fast.ps1' }
+if (-not (Test-Path $launcher)) { $launcher = '<host-home>\Documents\Strata\Workspace\launch-swift-fast.ps1' }
 Write-Output "开始恢复: $launcher （约 16 分钟）"
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 powershell -NoProfile -ExecutionPolicy Bypass -File $launcher

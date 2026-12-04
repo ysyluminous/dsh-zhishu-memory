@@ -19,8 +19,16 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-SECRETS = Path(r"D:\code\yunxiao\zhishu\.secrets\pg-accounts.txt")
-DB_HOST, DB_PORT, DB_NAME = "<prod-host>", <prod-port>, "zhishu"
+# 公开仓库不内置生产地址与本机凭据路径：必须由调用方显式提供。
+SECRETS = Path(os.environ.get("ZHISHU_PG_SECRETS", ""))
+DB_HOST = os.environ.get("ZHISHU_DB_HOST", "")
+DB_PORT = int(os.environ.get("ZHISHU_DB_PORT", "<prod-port>"))
+DB_NAME = os.environ.get("ZHISHU_DB_NAME", "zhishu")
+if not SECRETS or not DB_HOST:
+    raise SystemExit(
+        "请设置 ZHISHU_PG_SECRETS（凭据文件绝对路径）与 ZHISHU_DB_HOST；"
+        "本仓库不内置任何生产地址。"
+    )
 
 
 def _read_cred(text: str) -> tuple[str, str]:

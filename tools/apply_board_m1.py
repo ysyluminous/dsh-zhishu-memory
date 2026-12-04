@@ -3,7 +3,7 @@
 口径：本地 .env 的 MEM_DSN（本地库）与线上 :41023 是两套数据，`--online` 才动线上。
 线上口令不进仓库（仓里没有线上 DSN，凭据只在部署侧），所以 --online 要自己把 DSN 传到环境变量：
 
-  MEM_ONLINE_DSN='postgresql://…@192.168.10.200:41023/mem' python tools/apply_board_m1.py --online
+  MEM_ONLINE_DSN='postgresql://…@<lan-host>:41023/mem' python tools/apply_board_m1.py --online
 
 脚本幂等，可重复跑。
 """

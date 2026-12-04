@@ -34,8 +34,8 @@ node D:\code\dsh-zhishu-memory\plugin\pi\check.mjs          :: 只读自检（�
 node D:\code\dsh-zhishu-memory\plugin\pi\install.mjs --uninstall
 ```
 
-挂载位置：`C:\Users\<user>\.pi\agent\extensions\zhishu-memory-gate\index.ts`（转发壳）。
-新开 Pi 会话生效；已开着的会话用 `/reload` 热加载。日志：`C:\Users\<user>\.pi\agent\zhishu-memory-gate.log`。
+挂载位置：`<host-home>\.pi\agent\extensions\zhishu-memory-gate\index.ts`（转发壳）。
+新开 Pi 会话生效；已开着的会话用 `/reload` 热加载。日志：`<host-home>\.pi\agent\zhishu-memory-gate.log`。
 
 ## 凭据口径（明文不进代码/git/聊天）
 

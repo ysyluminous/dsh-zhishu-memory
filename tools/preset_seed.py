@@ -16,7 +16,7 @@ from pathlib import Path
 
 import psycopg
 
-KERNEL = Path(r"C:\Users\<user>\Desktop\kownhow\ai-native-self-kernel")
+KERNEL = Path(r"<host-home>\Desktop\kownhow\ai-native-self-kernel")
 VAULT_ROOT = KERNEL.parent
 
 # group 来源清单：kernel 目录 → 预设分组
