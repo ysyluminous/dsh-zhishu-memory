@@ -227,14 +227,37 @@ def mem_doc_list(kind: str = "", path_prefix: str = "", limit: int = 50,
 
 @mcp.tool
 def rel_link(relation: str, src: str, dst: str, weight: int = 1) -> dict[str, Any]:
-    """建实体关系边（写，t-20261202-34da4e）：src --relation--> dst。
+    """建实体关系边（写，t-20261202-34da4e；词表+校验补强 t-20261202-6b2333）：src --relation--> dst。
 
-    relation 限 derives/plan/splits-to/governed-by；node_id 必须带 type: 前缀
-    （task:/doc:/rule:/board_card: 等）。重复建边只更新 weight/时间，不新增行。
+    relation 限：derives/plan/splits-to/governed-by/depends-on/refs/references/
+    related/evidence/implements/executed-by/part-of/blocks。
+    节点写法：带 type: 前缀（task:/doc:/rule:/idea:/agent:/ask:/run:/board_card:），
+    doc/rule 也可直接写路径（cloud/owner/x.md、projects/y.md#L1），
+    topic 用 `<user_id>:topic:<主题>`。
+    校验（不合规一律拒并给可读报错）：① relation 在词表内；② 两端都能解析且**库内存在**
+    （禁悬空）；③ depends-on 两端必须都是 task（指向 automation 等会永久 blocked）。
+    重复建边只更新 weight/时间，不新增行。
     """
     try:
         user = _need_user()
         return _rel_link_svc(user["id"], relation, src, dst, weight)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def rel_update(src: str, dst: str, relation: str = "", new_relation: str = "",
+               weight: int | None = None) -> dict[str, Any]:
+    """改实体关系边（写，t-20261202-6b2333）：只改 relation / weight，端点不可变。
+
+    要换端点请 rel_unlink + rel_link。relation 用于定位这条边（留空=取这对端点最近一条）。
+    new_relation 给了会重跑校验（词表 + depends-on 两端是任务 + 两端库内存在）；
+    weight 范围 0..10。返回 before/after 便于核对。
+    """
+    try:
+        user = _need_user()
+        return _rel_update_svc(user["id"], src, dst, relation=relation,
+                               new_relation=new_relation, weight=weight)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -250,11 +273,16 @@ def rel_unlink(src: str, dst: str, relation: str = "") -> dict[str, Any]:
 
 
 @mcp.tool
-def rel_list(node_id: str = "", relation: str = "", limit: int = 50) -> dict[str, Any]:
-    """列实体关系边（只读，t-20261202-34da4e）：按 node（任一端）或 relation 过滤。"""
+def rel_list(node_id: str = "", relation: str = "", limit: int = 50,
+             src: str = "", dst: str = "") -> dict[str, Any]:
+    """列实体关系边（只读，t-20261202-34da4e；过滤扩展 t-20261202-6b2333）。
+
+    过滤：node_id（任一端）、src、dst、relation，可组合；limit 上限 500。
+    """
     try:
         user = _need_user()
-        return _rel_list_svc(user["id"], node_id=node_id, relation=relation, limit=limit)
+        return _rel_list_svc(user["id"], node_id=node_id, relation=relation, limit=limit,
+                             src=src, dst=dst)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -514,6 +542,18 @@ from .test_report_tools import register_test_report_tools  # noqa: E402
 
 register_test_report_tools(mcp)
 
+# 回收站（t-20261202-a8ddbf）：候选扫描 / 软删 / 还原 / 彻底删除。
+# 复用 supersede + mem.item_state + mem.tombstone + task_board.audit，不另起平行机制。
+from .trash_routes import register_trash  # noqa: E402
+
+register_trash(mcp)
+
+# 写回缺口上报（t-20261202-82323c）：pi 插件在轮末/会话收尾上报未写回，
+# 落 mem.task_event（action=writeback_missing），供面板/收尾核查。
+from .writeback_routes import register_writeback  # noqa: E402
+
+register_writeback(mcp)
+
 # 协作任务 MCP 工具（t-20261201-3722ba，2026-12-01 用户定）：
 # 让任意接了本 MCP 的 AI 一步看到待办任务、认领、续心跳、收口，不用手写 curl。
 # 复用 collab.py 现有 task_list/claim/heartbeat/finish，不新造状态机、不复制状态逻辑。
@@ -523,9 +563,10 @@ register_test_report_tools(mcp)
 # id，如 paseo-pi），与 REST /console/api/collab/task/* 的 body 同名字段一致。
 from .collab import (claim, depends_on, finish, heartbeat, progress,
                      rel_link as _rel_link_svc, rel_list as _rel_list_svc,
-                     rel_unlink as _rel_unlink_svc,
+                     rel_unlink as _rel_unlink_svc, rel_update as _rel_update_svc,
                      review_reject as _review_reject_svc,
-                     task_create, task_list, task_update as _task_update_svc,
+                     task_create, task_get as _task_get_svc, task_context as _task_context_svc,
+                     task_list, task_update as _task_update_svc,
                      tasks_detail as _tasks_detail_svc,
                      validate_card_brief)  # noqa: E402
 _doc_list_fn = service.doc_list
@@ -784,6 +825,47 @@ def collab_tasks_detail(limit: int = 100, sort: str = "roi",
         if sort not in ("roi", "updated", "deadline"):
             return {"ok": False, "error": "sort 只能是 roi/updated/deadline"}
         return _tasks_detail_svc(limit=limit, user_id=user["id"], sort=sort, state=state)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def collab_task_get(task_id: str) -> dict[str, Any]:
+    """单卡详情一步取回（只读，t-20261202-22a75d）：新开会话不用人复述任务。
+
+    一次返回 mem.collab_task 整行（含 brief 交底包/acceptance/writeback 口径）
+    + 岗位画像（post_name/bound_tool/duties/context_pack_path）+ 最近 8 条 run_log
+    + 依赖（depends_on/blocks/pending_deps/blocked）。
+    边界：只读，不改状态；**不展开关联文档正文**（要文档用 task_context）。
+    task_id 带不带 task: 前缀都认。
+    """
+    try:
+        user = _need_user()
+        if not (task_id or "").strip():
+            return {"ok": False, "error": "task_id 必填"}
+        return _task_get_svc(task_id, user_id=user["id"])
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@mcp.tool
+def task_context(task_id: str, body_chars: int = 1200,
+                 max_docs: int = 8) -> dict[str, Any]:
+    """任务详情 + 关联文档展开（只读，t-20261202-22a75d）。
+
+    在 collab_task_get 基础上把 mem.edge 里挂到本任务的节点解析成实体，命中的
+    mem.doc 取「标题 + 正文摘要 + relation/direction」。
+    防撑爆：每篇正文最多 body_chars（默认 1200，封顶 8000），最多 max_docs 篇
+    （默认 8，封顶 20）；超出的只给 path（skipped_doc_paths）并在 truncated=true
+    标注。budget 字段回显实际口径与总字符数，便于判断要不要再取。
+    边界：只读；不写库；只要路径不要正文时看 related_nodes/edges 即可。
+    """
+    try:
+        user = _need_user()
+        if not (task_id or "").strip():
+            return {"ok": False, "error": "task_id 必填"}
+        return _task_context_svc(task_id, user_id=user["id"],
+                                  body_chars=body_chars, max_docs=max_docs)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

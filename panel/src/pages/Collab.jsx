@@ -233,6 +233,12 @@ export default function Collab() {
       `- dont: ${(brief.dont || []).join('；') || '无'}`,
       `- acceptance: ${(brief.acceptance || []).join('；') || '无'}`,
       `- handoff_hint: ${brief.handoff_hint || ''}`,
+      '',
+      '## 思路沉淀（收尾义务，自愿不 KPI）',
+      '执行中产生的建议/踩坑/可复用思路，逐条沉 mem.idea（每条≤200字）：',
+      '- 标题前缀 [思路]，body 注明卡号与 run_log seq（如 t-xxx seq=3）',
+      '- MCP：idea_add(title="[思路]xxx", body="…", source_ai="catpaw", task_id="t-xxx", run_log_ref="seq=3")',
+      '- 同卡多条允许；重复仅 trgm 提示不拦；status 沿用 open/decided',
     ].join('\n');
     setBriefTask({ ...t, handoff });
     try {

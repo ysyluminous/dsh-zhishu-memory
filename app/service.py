@@ -1050,17 +1050,27 @@ _HELP_GUIDE: dict[str, Any] = {
             "notes": "写操作；传 via/model/vendor/tool 让 run_log 回答「哪个模型/哪个AI/什么时间/执行方式」。前置未 done 时返回「前置未完成：<tid>」并记 blocked 行；force=true 应急旁路（记 claim_forced）。",
         },
         "rel_link": {
-            "when": "建实体关系边（写）：src --relation--> dst；重复建边只更新不新增。",
+            "when": "建实体关系边（写）：src --relation--> dst；重复建边只更新 weight/时间，不新增行。",
             "example": 'rel_link(relation="plan", src="doc:projects/task-card-template-v1.md", dst="task:t-20261202-xxxx")',
-            "notes": "relation 限 derives/plan/splits-to/governed-by；node_id 必须带 type: 前缀，裸 id 拒绝。",
+            "notes": "relation 词表：derives/plan/splits-to/governed-by/depends-on/refs/references/"
+                     "related/evidence/implements/executed-by/part-of/blocks。"
+                     "节点写法：type: 前缀（task/doc/rule/idea/agent/ask/run/board_card）或 doc 路径直写；"
+                     "topic 用 '<user_id>:topic:<主题>'。校验：relation 必须在词表、两端库内存在（禁悬空）、"
+                     "depends-on 两端必须都是 task。",
+        },
+        "rel_update": {
+            "when": "改实体关系边（写）：只改 relation / weight，端点不可变（换端点请 unlink+link）。",
+            "example": 'rel_update(src="task:t-a", dst="task:t-b", relation="related", new_relation="depends-on")',
+            "notes": "relation 用于定位（留空=取最近一条）；new_relation 会重跑 depends-on/悬空校验；weight 0..10。",
         },
         "rel_unlink": {
             "when": "删实体关系边（写）：relation 留空=删这对节点间所有 relation。",
             "example": 'rel_unlink(src="doc:x.md", dst="task:t-xxx", relation="plan")',
         },
         "rel_list": {
-            "when": "列实体关系边（只读）：按 node（任一端）或 relation 过滤。",
-            "example": 'rel_list(node_id="task:t-xxx", relation="derives")',
+            "when": "列实体关系边（只读）：按 node/src/dst/relation 过滤，可组合。",
+            "example": 'rel_list(node_id="task:t-xxx", relation="derives", limit=50)',
+            "notes": "limit 上限 500。",
         },
         "mem_doc_list": {
             "when": "按 kind / path 前缀列文档（只读）：补 search 之外的确定性列举。",
@@ -1080,6 +1090,16 @@ _HELP_GUIDE: dict[str, Any] = {
         "collab_tasks_detail": {
             "when": "任务列表+最近执行摘要（只读）：sort=roi（默认）/updated/deadline，口径同 task_list。",
             "example": 'collab_tasks_detail(limit=50, sort="roi")',
+        },
+        "collab_task_get": {
+            "when": "单卡详情一步取回（只读，t-20261202-22a75d）：新开会话不用人复述任务。",
+            "example": 'collab_task_get(task_id="t-20261202-xxxx")',
+            "notes": "返回整行（含 brief 交底包/acceptance/writeback）+ 岗位画像 + 最近 8 条 run_log + 依赖；不展开文档正文。",
+        },
+        "task_context": {
+            "when": "任务详情 + 关联文档展开（只读，t-20261202-22a75d）：一次拿全执行要读的东西。",
+            "example": 'task_context(task_id="t-20261202-xxxx", body_chars=1200, max_docs=8)',
+            "notes": "mem.edge 关联节点解析成实体，命中的 mem.doc 取标题+正文摘要；每篇最多 body_chars（默认1200/封顶8000）、最多 max_docs 篇（默认8/封顶20），超出只给 path 且 truncated=true。",
         },
         "task_deps": {
             "when": "开工前看依赖：前置（depends-on，全部 done 才可认领）与后续（blocks）及状态。",
@@ -1238,12 +1258,13 @@ def help_text(topic: str = "") -> dict[str, Any]:
         "conversation": ["search", "conv_search", "conv_list", "conv_get", "doc_get"],
         "write": ["remember", "pending",
                   # 任务卡模板 v1（t-20261202-34da4e）：写卡时按此模板必填
-                  "rel_link", "rel_unlink", "rel_list", "mem_doc_list",
+                  "rel_link", "rel_update", "rel_unlink", "rel_list", "mem_doc_list",
                   "task_deps", "collab_task_register"],
         "review": ["pending", "doc_history", "feedback", "review"],
         "rule": ["remember", "rule_set", "rule_list", "review"],
         "rules": ["remember", "rule_set", "rule_list", "review"],
-        "collab": ["collab_task_list", "collab_task_claim", "collab_task_heartbeat",
+        "collab": ["collab_task_list", "collab_task_get", "task_context",
+                   "collab_task_claim", "collab_task_heartbeat",
                    "collab_task_progress", "collab_task_finish", "collab_task_register",
                    "collab_task_update", "collab_tasks_detail",
                    "run_log_list"],
@@ -1643,30 +1664,55 @@ def _parse_dt(value):
         return None
 
 
-def idea_add(user_id: str, title: str, body: str = "", priority: int = 2, parent_id: str = "") -> dict:
+def idea_add(user_id: str, title: str, body: str = "", priority: int = 2, parent_id: str = "",
+             source_ai: str = "", task_id: str = "", run_log_ref: str = "") -> dict:
     title = (title or "").strip()
     if not title:
         raise ValueError("思路标题不能为空")
+    if len(body or "") > 200:
+        raise ValueError("单条思路 body ≤200 字（防噪音口径）")
     iid = _new_id()
     with _conn(MEM_DSN) as c:
         with c.cursor() as cur:
             cur.execute(
-                """insert into mem.idea (id,user_id,title,body,status,priority,parent_id)
-                   values (%s,%s,%s,%s,'open',%s,nullif(%s,''))""",
-                (iid, user_id, title, body or "", max(1, min(int(priority), 5)), parent_id or ""),
+                """insert into mem.idea (id,user_id,title,body,status,priority,parent_id,
+                     source_ai,task_id,run_log_ref)
+                   values (%s,%s,%s,%s,'open',%s,nullif(%s,''),
+                     nullif(%s,''),nullif(%s,''),nullif(%s,''))""",
+                (iid, user_id, title, body or "", max(1, min(int(priority), 5)),
+                 parent_id or "", source_ai or "", task_id or "", run_log_ref or ""),
             )
+            # 重复提示（trgm 相似度，只提示不硬拦）
+            cur.execute(
+                """select title from mem.idea
+                   where user_id=%s and body %% %s and similarity(body,%s) > 0.5
+                   order by similarity(body,%s) desc limit 3""",
+                (user_id, body or "", body or "", body or ""),
+            )
+            dup = [r[0] for r in cur.fetchall()]
         c.commit()
-    return {"ok": True, "id": iid, "title": title, "status": "open"}
+    out = {"ok": True, "id": iid, "title": title, "status": "open"}
+    if dup:
+        out["dup_hint"] = f"相似既有思路（仅提示不拦）：{dup}"
+    return out
 
 
-def idea_list(user_id: str, status: str = "", limit: int = 50) -> dict:
+def idea_list(user_id: str, status: str = "", limit: int = 50,
+              task_id: str = "", source_ai: str = "") -> dict:
     limit = max(1, min(limit, 100))
-    sql = """select id,title,status,priority,decision,created_at,updated_at
+    sql = """select id,title,status,priority,decision,created_at,updated_at,
+                    source_ai,task_id,run_log_ref
              from mem.idea where user_id = %s"""
     args = [user_id]
     if status:
         sql += " and status = %s"
         args.append(status)
+    if task_id:
+        sql += " and task_id = %s"
+        args.append(task_id)
+    if source_ai:
+        sql += " and source_ai = %s"
+        args.append(source_ai)
     sql += " order by updated_at desc limit %s"
     args.append(limit)
     with _conn(MEM_DSN) as c:
@@ -1676,7 +1722,8 @@ def idea_list(user_id: str, status: str = "", limit: int = 50) -> dict:
     return {"count": len(rows), "ideas": [
         {"id": r[0], "title": r[1], "status": r[2], "priority": r[3],
          "decision": r[4], "created_at": r[5].isoformat() if r[5] else None,
-         "updated_at": r[6].isoformat() if r[6] else None}
+         "updated_at": r[6].isoformat() if r[6] else None,
+         "source_ai": r[7] or "", "task_id": r[8] or "", "run_log_ref": r[9] or ""}
         for r in rows
     ]}
 

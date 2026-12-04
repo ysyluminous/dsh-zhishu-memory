@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 // 所有请求只在这里：页面组件不写裸 fetch，换接口只改这一处。
 async function getJSON(url, init) {
@@ -65,6 +65,7 @@ export const api = {
   trashSoft: (payload) => postJSON('/console/api/trash/soft', payload),
   trashRestore: (payload) => postJSON('/console/api/trash/restore', payload),
   trashHard: (payload) => postJSON('/console/api/trash/hard', payload),
+  post: postJSON,
   // API Key 页面管理（2026-12-01 用户定：key 只能在页面生成，新 key 存明文供眼睛查看）。
   keys: () => getJSON('/console/api/keys'),
   keysCreate: (payload) => postJSON('/console/api/keys', payload),
@@ -139,6 +140,10 @@ export const api = {
   collabFlowsBoard: () => getJSON('/console/api/collab/flows-board'),
   collabFlowDetail: ({ flow_id = '' } = {}) =>
     getJSON(`/console/api/collab/flow-detail${qs({ flow_id })}`),
+  collabFlowRuntime: ({ flow_id = '' } = {}) =>
+    getJSON(`/console/api/collab/flow-runtime${qs({ flow_id })}`),
+  collabFlowDuplicate: (payload) => postJSON('/console/api/collab/flow-duplicate', payload),
+  collabFlowSaveEdit: (payload) => postJSON('/console/api/collab/flow-save-edit', payload),
   collabDecisionRelated: ({ path = '' } = {}) =>
     getJSON(`/console/api/collab/decision/related${qs({ path })}`),
   // 历史 AI 方案列表（t-20261202-29eace 面板「方案」页）
@@ -180,14 +185,29 @@ export const api = {
 export function useLoad(loader, deps = []) {
   const [tick, setTick] = useState(0);
   const [state, setState] = useState({ data: null, loading: true, error: null });
+  const inflight = useRef(false); // in-flight 锁：上次未返回不发下一次
   useEffect(() => {
     let alive = true;
-    setState({ data: null, loading: true, error: null });
+    if (inflight.current) return; // 防竞态：上一次请求未返回不发新请求
+    inflight.current = true;
+    const isRefresh = tick > 0; // tick>0 = 定时刷新（保旧数据防闪烁）
+    setState((prev) => (isRefresh
+      ? { ...prev, loading: true }          // 刷新：保留旧数据，仅置 loading
+      : { data: null, loading: true, error: null })); // deps 变化：全新加载
     Promise.resolve()
       .then(loader)
       .then(
-        (data) => alive && setState({ data, loading: false, error: null }),
-        (error) => alive && setState({ data: null, loading: false, error }),
+        (data) => {
+          if (!alive) return;
+          inflight.current = false;
+          setState({ data, loading: false, error: null });
+        },
+        (error) => {
+          if (!alive) return;
+          inflight.current = false;
+          // 失败不清空现有数据（保留旧数据，仅置错误态）
+          setState((prev) => ({ ...prev, loading: false, error }));
+        },
       );
     return () => { alive = false; };
   }, [...deps, tick]);

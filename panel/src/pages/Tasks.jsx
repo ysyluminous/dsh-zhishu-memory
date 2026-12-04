@@ -431,12 +431,48 @@ export default function Tasks() {
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState(0);
 
-  // 两视图：记住上次选择，键盘 1/2/3 切换（原型第六节）
+  // 三子页：读 hash（#tasks-me/ai/tree）同步视图，默认 me 保持现状
   const [view, setView] = useState(() => {
-    try { return localStorage.getItem('zhishu.board.view') === 'ai' ? 'ai' : 'me'; } catch { return 'me'; }
+    try {
+      const h = localStorage.getItem('zhishu.board.view');
+      if (h === 'ai' || h === 'tree') return h;
+    } catch { /* 隐私模式 */ }
+    // 从 hash 读子页
+    const raw = String(location.hash || '').replace(/^#\/?/, '');
+    if (raw === 'tasks-ai') return 'ai';
+    if (raw === 'tasks-tree') return 'tree';
+    return 'me';
   });
   useEffect(() => {
     try { localStorage.setItem('zhishu.board.view', view); } catch { /* 隐私模式忽略 */ }
+  }, [view]);
+
+  // 5 秒自动刷新（t-20261202-fa8bf4）：切走页面/卸载时 clear，页面不可见暂停
+  useEffect(() => {
+    if (view !== 'me') return; // 仅主看板视图刷新（子页按需加载）
+    const timer = setInterval(() => {
+      if (document.hidden) return;          // 页面不可见暂停，省资源
+      reload();                              // in-flight 锁在 useLoad 内
+    }, 5000);
+    return () => clearInterval(timer);       // 切走页面/卸载即停
+  }, [view, reload]);
+  // 同步 hash 供父菜单高亮
+  useEffect(() => {
+    const want = `#tasks-${view}`;
+    if (location.hash !== want && !location.hash.startsWith('#tasks')) {
+      history.replaceState(null, '', want);
+    }
+  }, [view]);
+  // 菜单点击子页 → hashchange → 同步视图
+  useEffect(() => {
+    const onHash = () => {
+      const raw = String(location.hash || '').replace(/^#\/?/, '');
+      if (raw === 'tasks-ai' && view !== 'ai') setView('ai');
+      else if (raw === 'tasks-tree' && view !== 'tree') setView('tree');
+      else if (raw === 'tasks' || raw === '') setView('me');
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
   }, [view]);
   useEffect(() => {
     const onKey = (e) => {

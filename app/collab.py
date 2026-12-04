@@ -719,23 +719,122 @@ def _raw_task_id(task_id: str) -> str:
     return t[len("task:"):] if t.startswith("task:") else t
 
 
-_EDGE_RELATIONS = ("derives", "plan", "splits-to", "governed-by")
+_EDGE_RELATIONS = ("derives", "plan", "splits-to", "governed-by",
+                   "depends-on", "refs", "references", "related", "evidence",
+                   "implements", "executed-by", "part-of", "blocks")
+
+
+def _edge_rel_err(rel: str) -> str:
+    return f"relation 只允许 {'/'.join(_EDGE_RELATIONS)}（收到：{rel or '空'}）"
+
+
+# 节点 id 前缀白名单：必须是「已知实体类型」或「<user_id>:topic:<主题>」。
+_EDGE_ID_TYPES = ("task", "doc", "rule", "idea", "agent", "ask", "run", "board_card")
+
+
+def _edge_node_kind(node_id: str, user_id: str) -> tuple[str, str]:
+    """解析 node_id → (类型, 主键值)。
+
+    支持两种写法：
+      - 带类型前缀：`task:t-xxx` / `doc:cloud/owner/x.md` / `owner:topic:默认公开`
+      - doc/rule 直接用路径（历史 edge 里大量如此，兼容）：`cloud/owner/x.md`、`projects/yyy.md#L1`
+    裸 id（既非已知前缀、也不像路径）一律拒绝。
+    """
+    nid = (node_id or "").strip()
+    if not nid:
+        return "", ""
+    head, sep, tail = nid.partition(":")
+    if sep and head in _EDGE_ID_TYPES:
+        return head, tail
+    # topic：`<user_id>:topic:<主题>`（三段式，service.remember 写的就是这个形态）
+    parts = nid.split(":", 2)
+    if len(parts) == 3 and parts[0] == user_id and parts[1] == "topic" and parts[2].strip():
+        return "topic", parts[2]
+    # doc/rule 路径形态：含 "/" 或 ".md" 视为文档路径
+    if "/" in nid or nid.endswith(".md"):
+        return "doc", nid
+    return "", ""
+
+
+def _entity_exists(kind: str, key: str, user_id: str) -> bool:
+    """节点是否为库内真实实体（防悬空边）。"""
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            if kind == "task":
+                cur.execute("select 1 from mem.collab_task where user_id=%s and id=%s limit 1",
+                            (user_id, key))
+            elif kind in ("doc", "rule"):
+                cur.execute("select 1 from mem.doc where user_id=%s and path=%s limit 1",
+                            (user_id, key))
+            elif kind == "idea":
+                cur.execute("select 1 from mem.idea where user_id=%s and id=%s limit 1",
+                            (user_id, key))
+            elif kind == "agent":
+                cur.execute("select 1 from mem.ai_roster where user_id=%s and id=%s limit 1",
+                            (user_id, key))
+            elif kind == "ask":
+                cur.execute("select 1 from mem.ask where user_id=%s and ask_key=%s limit 1",
+                            (user_id, key))
+            elif kind == "run":
+                cur.execute("select 1 from mem.task_run_log where user_id=%s and run_id=%s "
+                            "limit 1", (user_id, key))
+            elif kind == "board_card":
+                cur.execute("select 1 from mem.task_board where user_id=%s and card_key=%s "
+                            "limit 1", (user_id, key))
+            elif kind == "topic":
+                cur.execute("select 1 from mem.entity where user_id=%s and id=%s limit 1",
+                            (user_id, f"{user_id}:topic:{key}"))
+            else:
+                return False
+            return cur.fetchone() is not None
+
+
+def _check_edge_nodes(relation: str, s: str, d: str,
+                      user_id: str) -> dict[str, Any] | None:
+    """建边前校验：节点可解析 + 库内存在 + depends-on 两端必须都是任务。
+
+    返回 None=通过；否则返回 {"ok": False, "error": ...}。
+    """
+    sk, sk_key = _edge_node_kind(s, user_id)
+    dk, dk_key = _edge_node_kind(d, user_id)
+    for tag, nid, kind in (("src", s, sk), ("dst", d, dk)):
+        if not kind:
+            return {"ok": False,
+                    "error": f"{tag} 无法识别为已知实体（需 type: 前缀或文档路径）：{nid}"}
+    # 硬约束（t-20261202-6b2333）：depends-on 只许指向 collab_task，
+    # 指向 automation 等会永久 blocked（事故样本 t-20261203-2a7c00）。
+    if relation == "depends-on":
+        if sk != "task" or dk != "task":
+            return {"ok": False,
+                    "error": "depends-on 两端必须都是 task（指向非任务会导致该卡永久 blocked）"}
+    miss = []
+    for tag, kind, key in (("src", sk, sk_key), ("dst", dk, dk_key)):
+        try:
+            if not _entity_exists(kind, key, user_id):
+                miss.append(f"{tag}={kind}:{key}")
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"实体校验查询失败（{tag}）：{exc}"}
+    if miss:
+        return {"ok": False, "error": "悬空边：这些节点在库内不存在 → " + ", ".join(miss)}
+    return None
 
 
 def rel_link(user_id: str, relation: str, src: str, dst: str,
              weight: int = 1) -> dict[str, Any]:
-    """建一条实体关系边（t-20261202-34da4e）。
+    """建一条实体关系边（t-20261202-34da4e；词表与校验补强 t-20261202-6b2333）。
 
     语义：src --relation--> dst。node_id 带 type: 前缀（task:/doc:/rule:/board_card: 等），
-    裸 id 一律拒绝（防同名实体串错）。重复建边只更新不新增。
+    也兼容 doc 路径直写（历史数据形态）。重复建边只更新不新增。
+    校验：relation 必须在词表内；两端必须能解析且库内存在（禁悬空）；
+    depends-on 两端必须都是 task。
     """
     rel = (relation or "").strip()
     if rel not in _EDGE_RELATIONS:
-        return {"ok": False, "error": f"relation 只允许 {'/'.join(_EDGE_RELATIONS)}"}
+        return {"ok": False, "error": _edge_rel_err(rel)}
     s, d = (src or "").strip(), (dst or "").strip()
-    for tag, nid in (("src", s), ("dst", d)):
-        if not nid or ":" not in nid:
-            return {"ok": False, "error": f"{tag} 必须带 type: 前缀的 node_id（例：task:t-xxx）"}
+    bad = _check_edge_nodes(rel, s, d, user_id)
+    if bad:
+        return bad
     with _conn(MEM_DSN) as c:
         with c.cursor() as cur:
             cur.execute(
@@ -751,12 +850,66 @@ def rel_link(user_id: str, relation: str, src: str, dst: str,
             "weight": row[3]}
 
 
+def rel_update(user_id: str, src: str, dst: str, relation: str = "",
+               new_relation: str = "", weight: int | None = None) -> dict[str, Any]:
+    """改边（t-20261202-6b2333）：只改 relation / weight，端点不可变。
+
+    要换端点请 unlink + link（避免误改语义）。relation 用于定位；留空=取这对端点
+    最近一条边。new_relation 给了会跑完整校验（词表 + depends-on + 实体存在性）。
+    """
+    s, d = (src or "").strip(), (dst or "").strip()
+    rel = (relation or "").strip()
+    if not s or not d:
+        return {"ok": False, "error": "src 与 dst 必填（本工具只改 relation/weight，不改端点）"}
+    if rel and rel not in _EDGE_RELATIONS:
+        return {"ok": False, "error": _edge_rel_err(rel)}
+    nr = (new_relation or "").strip()
+    if nr and nr not in _EDGE_RELATIONS:
+        return {"ok": False, "error": _edge_rel_err(nr)}
+    if not nr and weight is None:
+        return {"ok": False, "error": "没给 new_relation 也没给 weight：没有可执行的修改"}
+
+    with _conn(MEM_DSN) as c:
+        with c.cursor() as cur:
+            if rel:
+                cur.execute("select relation, weight from mem.edge where user_id=%s and "
+                            "src=%s and dst=%s and relation=%s", (user_id, s, d, rel))
+            else:
+                cur.execute("select relation, weight from mem.edge where user_id=%s and "
+                            "src=%s and dst=%s order by updated_at desc limit 1",
+                            (user_id, s, d))
+            row = cur.fetchone()
+            if not row:
+                return {"ok": False,
+                        "error": f"找不到这条边：{s} → {d}（relation={rel or '任意'}）"}
+            old_rel, old_w = row[0], row[1]
+
+            target_rel = nr or old_rel
+            target_w = max(0, min(int(weight), 10)) if weight is not None else int(old_w)
+
+            if nr and nr != old_rel:
+                bad = _check_edge_nodes(nr, s, d, user_id)
+                if bad:
+                    return bad
+                cur.execute("update mem.edge set relation=%s, weight=%s, updated_at=now() "
+                            "where user_id=%s and src=%s and dst=%s and relation=%s",
+                            (nr, target_w, user_id, s, d, old_rel))
+            else:
+                cur.execute("update mem.edge set weight=%s, updated_at=now() "
+                            "where user_id=%s and src=%s and dst=%s and relation=%s",
+                            (target_w, user_id, s, d, old_rel))
+            n = cur.rowcount
+    return {"ok": True, "src": s, "dst": d, "relation_before": old_rel,
+            "relation_after": target_rel, "weight_before": old_w,
+            "weight_after": target_w, "updated": n}
+
+
 def rel_unlink(user_id: str, src: str, dst: str, relation: str = "") -> dict[str, Any]:
     """删边（relation 留空=删这对节点间所有 relation）。"""
     s, d = (src or "").strip(), (dst or "").strip()
     rel = (relation or "").strip()
     if rel and rel not in _EDGE_RELATIONS:
-        return {"ok": False, "error": f"relation 只允许 {'/'.join(_EDGE_RELATIONS)}"}
+        return {"ok": False, "error": _edge_rel_err(rel)}
     if rel:
         sql = "delete from mem.edge where user_id=%s and src=%s and dst=%s and relation=%s"
         args = (user_id, s, d, rel)
@@ -771,18 +924,26 @@ def rel_unlink(user_id: str, src: str, dst: str, relation: str = "") -> dict[str
 
 
 def rel_list(user_id: str, node_id: str = "", relation: str = "",
-             limit: int = 50) -> dict[str, Any]:
-    """列边（t-20261202-34da4e）：按 node（任一端）或 relation 过滤。"""
+             limit: int = 50, src: str = "", dst: str = "") -> dict[str, Any]:
+    """列边（t-20261202-34da4e；过滤扩展 t-20261202-6b2333）：node/src/dst/relation。"""
     rel = (relation or "").strip()
     if rel and rel not in _EDGE_RELATIONS:
-        return {"ok": False, "error": f"relation 只允许 {'/'.join(_EDGE_RELATIONS)}"}
-    lim = max(1, min(int(limit), 200))
+        return {"ok": False, "error": _edge_rel_err(rel)}
+    lim = max(1, min(int(limit), 500))
     where = ["user_id=%s"]
     args: list[Any] = [user_id]
     nid = (node_id or "").strip()
     if nid:
         where.append("(src=%s or dst=%s)")
         args += [nid, nid]
+    s = (src or "").strip()
+    if s:
+        where.append("src=%s")
+        args.append(s)
+    d = (dst or "").strip()
+    if d:
+        where.append("dst=%s")
+        args.append(d)
     if rel:
         where.append("relation=%s")
         args.append(rel)
@@ -1267,6 +1428,131 @@ def tasks_detail(limit: int = 100, user_id: str | None = None,
     return {"ok": True, "sort": sort, "state": state, "count": len(rows), "tasks": rows}
 
 
+def task_get(task_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """单卡详情一步取回（t-20261202-22a75d，只读）。
+
+    给执行 AI 新开会话用：一次拿全 mem.collab_task 整行（含 brief 交底包）
+    + 岗位画像 + 最近 run_log + 依赖（depends-on/blocks）。
+    边界：只读；不改状态；不展开文档正文（那是 task_context 的活）。
+    """
+    uid = user_id or DEFAULT_USER
+    tid = _raw_task_id(task_id)
+    t = _one(
+        """select t.*, p.name as post_name, p.bound_tool as post_bound_tool,
+                  p.duties as post_duties, p.context_pack_path as post_context_pack_path,
+                  p.handover_doc_path as post_handover_doc_path,
+                  (select count(*) from mem.task_run_log r
+                    where r.user_id=t.user_id and r.task_id=t.id) as run_count
+             from mem.collab_task t
+             left join mem.post p on p.user_id=t.user_id and p.id=t.want_post
+            where t.user_id=%s and t.id=%s""",
+        (uid, tid))
+    if not t:
+        return {"ok": False, "error": f"任务不存在：{tid}"}
+    runs = _rows(
+        """select seq, event, ai_id, model, vendor, tool, via, note, started_at
+             from mem.task_run_log
+            where user_id=%s and task_id=%s order by id desc limit 8""",
+        (uid, tid))
+    deps = depends_on(tid, uid)
+    return {"ok": True, "task": t, "run_count": int(t.get("run_count") or 0),
+            "last_runs": runs, "depends_on": deps["depends_on"],
+            "blocks": deps["blocks"], "pending_deps": deps["pending"],
+            "blocked": deps["blocked"]}
+
+
+def _clip_body(text: str, limit: int) -> tuple[str, bool]:
+    body = text or ""
+    if limit <= 0 or len(body) <= limit:
+        return body, False
+    return body[: max(1, limit - 1)] + "…", True
+
+
+def task_context(task_id: str, user_id: str | None = None,
+                 body_chars: int = 1200, max_docs: int = 8) -> dict[str, Any]:
+    """任务详情 + 关联文档展开（t-20261202-22a75d，只读）。
+
+    在 task_get 的基础上，把 mem.edge 里挂到本任务的节点（references/refs/
+    derives/related/implements/governed-by 等）解析成实体；命中的 mem.doc
+    取标题+正文摘要。**大 body 一律截断**（body_chars/篇、max_docs 篇），
+    超出的只给 path 列表，避免撑爆上下文。
+    边界：只读；不写库；不做采集/队列动作。
+    """
+    uid = user_id or DEFAULT_USER
+    tid = _raw_task_id(task_id)
+    base = task_get(tid, uid)
+    if not base.get("ok"):
+        return base
+
+    src_id = f"task:{tid}"
+    edges = _rows(
+        """select src, dst, relation, weight from mem.edge
+            where user_id=%s and (src=%s or dst=%s)
+            order by relation, dst""",
+        (uid, src_id, src_id))
+
+    nodes: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for e in edges:
+        out = e["src"] == src_id
+        other = e["dst"] if out else e["src"]
+        key = f"{'out' if out else 'in'}:{other}"
+        if key in seen:
+            continue
+        seen.add(key)
+        nodes.append({"node": other, "relation": e["relation"],
+                      "direction": "out" if out else "in", "weight": e["weight"]})
+
+    # 解析节点 → 实体类型（复用建边侧的口径，保持同一套前缀语义）
+    docs: list[dict[str, Any]] = []
+    doc_paths: list[str] = []
+    skipped: list[str] = []
+    per = max(200, min(int(body_chars), 8000))
+    cap = max(1, min(int(max_docs), 20))
+    for n in nodes:
+        kind, key = _edge_node_kind(n["node"], uid)
+        if kind not in ("doc", "rule"):
+            continue
+        if key in doc_paths:
+            continue
+        doc_paths.append(key)
+        if len(docs) >= cap:
+            skipped.append(key)
+            continue
+        d = _one(
+            """select path, kind, title, body, updated_at from mem.doc
+                where user_id=%s and path=%s""", (uid, key))
+        if not d:
+            skipped.append(key)
+            continue
+        body, clipped = _clip_body(str(d.get("body") or ""), per)
+        docs.append({
+            "path": d["path"], "kind": d["kind"], "title": d.get("title") or d["path"],
+            "updated_at": str(d.get("updated_at") or ""),
+            "relation": n["relation"], "direction": n["direction"],
+            "body_chars": len(str(d.get("body") or "")),
+            "snippet": body, "truncated": clipped,
+        })
+
+    total_chars = sum(len(x["snippet"]) for x in docs)
+    return {
+        "ok": True,
+        "task": base["task"],
+        "run_count": base["run_count"],
+        "last_runs": base["last_runs"],
+        "pending_deps": base["pending_deps"],
+        "blocked": base["blocked"],
+        "edges": edges,
+        "related_nodes": nodes,
+        "docs": docs,
+        "truncated": bool(skipped),
+        "skipped_doc_paths": skipped,
+        "budget": {"body_chars_per_doc": per, "max_docs": cap, "returned_docs": len(docs),
+                   "total_snippet_chars": total_chars},
+        "notes": "大正文已按篇截断；只要路径不要正文时用 related_nodes/edges。",
+    }
+
+
 def task_update(task_id: str, importance: int | None = None, urgency: int | None = None,
                 deadline: Any = None, title: str = "", note: str = "",
                 ai_id: str = "", user_id: str | None = None) -> dict[str, Any]:
@@ -1732,6 +2018,110 @@ def flow_detail(flow_id: str, user_id: str | None = None) -> dict[str, Any]:
     return {"ok": True, "flow": proc, "nodes": nodes, "edges": edges}
 
 
+def flow_runtime(flow_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """流程运行态（t-20261202-d1a8ef）：数据来源 collab_task 状态分布 +
+    task_run_log 最近执行事件（不假造状态）。"""
+    uid = user_id or DEFAULT_USER
+    fid = (flow_id or "").strip()
+    proc = _one("select * from mem.flow_process where user_id=%s and id=%s", (uid, fid))
+    if not proc:
+        return {"ok": False, "error": f"流程不存在：{flow_id}"}
+    # 关联执行：collab_task 状态分布（流程是模板，执行池=当前任务）
+    state_dist = _rows(
+        """select state, count(*) as n from mem.collab_task
+          where user_id=%s and state in ('pending','dispatched','claimed','running')
+          group by state order by n desc""", (uid,))
+    # 最近执行事件（task_run_log）
+    recent = _rows(
+        """select task_id, event, ai_id, state_before, state_after, started_at
+             from mem.task_run_log
+            where user_id=%s
+            order by id desc limit 10""", (uid,))
+    return {"ok": True, "flow": proc, "state_dist": state_dist,
+            "recent_events": recent,
+            "source_note": "运行态来源：collab_task 状态分布 + task_run_log 执行事件（真实数据）"}
+
+
+def flow_duplicate(flow_id: str, new_title: str = "",
+                  user_id: str | None = None) -> dict[str, Any]:
+    """复刻为新流程：生成独立副本（不共享 id）。"""
+    uid = user_id or DEFAULT_USER
+    fid = (flow_id or "").strip()
+    src = _one("select * from mem.flow_process where user_id=%s and id=%s", (uid, fid))
+    if not src:
+        return {"ok": False, "error": f"流程不存在：{flow_id}"}
+    import secrets as _sec
+    new_id = "flow:" + _sec.token_hex(4)
+    title = (new_title or "").strip() or f"{src['title']}（副本）"
+    _exec(
+        """insert into mem.flow_process (id, user_id, title, description, status, owner_post, source_doc)
+           values (%s,%s,%s,%s,'active',%s,%s)""",
+        (new_id, uid, title[:200], src["description"] or "", src["owner_post"] or "",
+         src["source_doc"] or ""))
+    # 复制节点与连线
+    nodes = _rows("select seq, title, executor, gate, artifact, status, source from mem.flow_node where flow_id=%s order by seq", (fid,))
+    edges = _rows("select from_seq, to_seq, relation, note from mem.flow_edge where flow_id=%s order by id", (fid,))
+    for n in nodes:
+        _exec(
+            """insert into mem.flow_node (flow_id, seq, title, executor, gate, artifact, status, source)
+               values (%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (new_id, n["seq"], n["title"], n["executor"], n["gate"], n["artifact"],
+             n["status"], n["source"]))
+    for e in edges:
+        _exec(
+            """insert into mem.flow_edge (flow_id, from_seq, to_seq, relation, note)
+               values (%s,%s,%s,%s,%s)""",
+            (new_id, e["from_seq"], e["to_seq"], e["relation"], e["note"] or ""))
+    return {"ok": True, "id": new_id, "title": title, "copied_nodes": len(nodes),
+            "copied_edges": len(edges), "note": "已生成独立副本（不共享 id）"}
+
+
+def flow_save_edit(flow_id: str, nodes: Any = None, edges: Any = None,
+                   title: str = "", description: str = "",
+                   user_id: str | None = None) -> dict[str, Any]:
+    """增量维护：增删改节点/连线（nodes=[{seq,title,...}] 全量替换；edges 同）。"""
+    uid = user_id or DEFAULT_USER
+    fid = (flow_id or "").strip()
+    proc = _one("select id from mem.flow_process where user_id=%s and id=%s", (uid, fid))
+    if not proc:
+        return {"ok": False, "error": f"流程不存在：{flow_id}"}
+    import json as _json
+    if title.strip():
+        _exec("update mem.flow_process set title=%s, updated_at=now() where id=%s",
+              (title[:200], fid))
+    if description.strip():
+        _exec("update mem.flow_process set description=%s, updated_at=now() where id=%s",
+              (description[:2000], fid))
+    if nodes is not None:
+        if not isinstance(nodes, list):
+            return {"ok": False, "error": "nodes 必须是数组"}
+        # 全量替换（删旧插新）
+        _exec("delete from mem.flow_node where flow_id=%s", (fid,))
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            _exec(
+                """insert into mem.flow_node (flow_id, seq, title, executor, gate, artifact, status, source)
+                   values (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (fid, int(n.get("seq", 0)), str(n.get("title", ""))[:200],
+                 str(n.get("executor", ""))[:100], str(n.get("gate", ""))[:100],
+                 str(n.get("artifact", ""))[:200], str(n.get("status", "pending"))[:30],
+                 str(n.get("source", ""))[:300]))
+    if edges is not None:
+        if not isinstance(edges, list):
+            return {"ok": False, "error": "edges 必须是数组"}
+        _exec("delete from mem.flow_edge where flow_id=%s", (fid,))
+        for e in edges:
+            if not isinstance(e, dict):
+                continue
+            _exec(
+                """insert into mem.flow_edge (flow_id, from_seq, to_seq, relation, note)
+                   values (%s,%s,%s,%s,%s)""",
+                (fid, int(e.get("from_seq", 0)), int(e.get("to_seq", 0)),
+                 str(e.get("relation", "flow_next"))[:30], str(e.get("note", ""))[:300]))
+    return {"ok": True, "id": fid, "note": "增量维护已保存"}
+
+
 def posts_board(user_id: str | None = None) -> dict[str, Any]:
     """岗位聚合（只读，T4 面板用）：每个岗位的全量档案 + 未结任务数/事件数/
     最近执行 + 交接包摘要。复用 handover_tools._aggregate 口径。"""
@@ -2102,6 +2492,30 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         return JSONResponse(flow_detail(request.query_params.get("flow_id", ""),
                                        user_id=_uid(request)))
 
+    async def collab_flow_runtime(request: Request) -> JSONResponse:
+        return JSONResponse(flow_runtime(request.query_params.get("flow_id", ""),
+                                       user_id=_uid(request)))
+
+    async def collab_flow_duplicate(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            return JSONResponse(flow_duplicate(
+                flow_id=str(body.get("flow_id", "")),
+                new_title=str(body.get("new_title", "")), user_id=_uid(request)))
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+    async def collab_flow_save_edit(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+            return JSONResponse(flow_save_edit(
+                flow_id=str(body.get("flow_id", "")),
+                nodes=body.get("nodes"), edges=body.get("edges"),
+                title=str(body.get("title", "")), description=str(body.get("description", "")),
+                user_id=_uid(request)))
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
     def collab_posts_board(request: Request) -> JSONResponse:
         return JSONResponse(posts_board(user_id=_uid(request)))
 
@@ -2146,6 +2560,9 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/collab/agent-coverage/fill", methods=["POST"])(collab_agent_coverage_fill)
     mcp.custom_route("/console/api/collab/flows-board", methods=["GET"])(collab_flows_board)
     mcp.custom_route("/console/api/collab/flow-detail", methods=["GET"])(collab_flow_detail)
+    mcp.custom_route("/console/api/collab/flow-runtime", methods=["GET"])(collab_flow_runtime)
+    mcp.custom_route("/console/api/collab/flow-duplicate", methods=["POST"])(collab_flow_duplicate)
+    mcp.custom_route("/console/api/collab/flow-save-edit", methods=["POST"])(collab_flow_save_edit)
     mcp.custom_route("/console/api/collab/posts-board", methods=["GET"])(collab_posts_board)
     mcp.custom_route("/console/api/collab/handover/refresh", methods=["POST"])(collab_handover_refresh)
     mcp.custom_route("/console/api/collab/task/create", methods=["POST"])(collab_task_create)
