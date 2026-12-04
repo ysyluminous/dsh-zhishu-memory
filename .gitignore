@@ -75,3 +75,6 @@ watchdog-state*.json
 
 # 旧版整体归档，不进仓库
 _archive/
+
+# 本地产物
+panel/dist-verify/
