@@ -58,6 +58,16 @@ export function ThemeProvider({ children }) {
     cssVar: true,
     algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
     token: { colorPrimary: '#1677ff', borderRadius: 6 },
+    // Layout 组件 token 默认值是写死的 #001529（antd es/layout/style/index.js L92/L98），
+    // 浅色算法下不跟随翻色 → 「内容区白、顶栏黑」（t-20261202-fa4050）。
+    // 这里显式映射回活别名 token，深浅两套都跟随算法；不算局部样式硬编码，属 token 修正。
+    components: {
+      Layout: {
+        headerBg: 'colorBgContainer',
+        siderBg: 'colorBgContainer',
+        bodyBg: 'colorBgLayout',
+      },
+    },
   }), [dark]);
 
   return (
