@@ -15,7 +15,7 @@
  * 由 `node plugin/pi/install.mjs` 写一个转发壳指回本文件，源码只有一份、跟着仓库走。
  */
 import { execSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51,9 +51,21 @@ type SessionState = {
   rules: string[];
   askKeys: string[]; // 本会话已呈报过的请示，避免同一轮反复催
   writebackMissing: boolean; // 上一轮收尾没 remember
+  turnRemembered: boolean; // 本轮（自上一条 user 消息起）累计是否出现过 remember
+  turnHasUser: boolean; // 本会话是否真的跑过用户轮（探针/空跑不算）
 };
 
 const sessions = new Map<string, SessionState>();
+
+/** 新会话/缺字段的默认状态（避免每处重复字面量漏字段） */
+const EMPTY_STATE: SessionState = {
+  query: "",
+  rules: [],
+  askKeys: [],
+  writebackMissing: false,
+  turnRemembered: false,
+  turnHasUser: false,
+};
 
 // ── 日志（失败绝不影响会话）──────────────────────────────────────────────
 function log(event: string, data: Record<string, unknown>) {
@@ -348,6 +360,106 @@ function writebackNote(): string {
   );
 }
 
+// ── 写回判定与兜底（t-20261202-82323c）────────────────────────────────────
+// 为什么不在 agent_end 里判：Paseo 起的会话里，一次用户消息会触发多次 agent_end
+// （子代理各自结束），且 event.messages 常常只带最后 1 条 → 逐次判定既误报
+// （实测 7d83e5 明明调了 remember 仍被记 22 次 missing）又刷屏。
+// 现在：判定只在「上一条 user 消息已结束」与「会话收尾」两个点做，结果
+// ① 写本地 pending 台账（进程重启不丢）；② 上报服务端审计（面板可查）；
+// ③ 有 UI 才弹通知（Paseo 无 UI 时前两样仍然生效——这就是兜底）。
+const PENDING_FILE = join(homedir(), ".pi", "agent", "zhishu-writeback-pending.json");
+
+type WritebackGap = {
+  sessionId: string;
+  ts: string;
+  reason: string;
+  turnHasUser: boolean;
+};
+
+function loadPending(): WritebackGap[] {
+  try {
+    const raw = readFileSync(PENDING_FILE, "utf8");
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? (arr as WritebackGap[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function pushPending(gap: WritebackGap): void {
+  try {
+    const arr = loadPending().slice(-99); // 只留最近 100 条，防无限增长
+    arr.push(gap);
+    mkdirSync(dirname(PENDING_FILE), { recursive: true });
+    writeFileSync(PENDING_FILE, JSON.stringify(arr, null, 2), "utf8");
+  } catch (error) {
+    log("pending_write_failed", { error: String(error) });
+  }
+}
+
+/** 上报服务端审计（失败只记本地，不抛——写回兜底不能反过来打断会话）。 */
+async function reportGap(cfg: MemoryConfig, gap: WritebackGap): Promise<void> {
+  try {
+    await call<{ ok: boolean }>(
+      cfg,
+      "/console/api/writeback/report",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          session_id: gap.sessionId,
+          reason: gap.reason,
+          turn_has_user: gap.turnHasUser,
+        }),
+      },
+      3000,
+      "token",
+    );
+  } catch (error) {
+    log("report_failed", { sessionId: gap.sessionId, error: String(error) });
+  }
+}
+
+/**
+ * 判定一次写回：返回要注入给模型的提醒文本（没写回时），或 null（已写回）。
+ * 调用点：① 新 user 消息（判上一轮）；② session_shutdown（判整个会话）。
+ * 只在「本轮真的有过用户输入」且「没见过 remember」时才判 missing。
+ */
+function judgeWriteback(
+  sessionId: string,
+  ctx: { hasUI?: boolean; ui?: { notify: (msg: string, level: string) => void } },
+  state: SessionState,
+  cfg: MemoryConfig,
+): string | null {
+  const wrote = state.turnRemembered;
+  const hasUser = state.turnHasUser;
+  sessions.set(sessionId, { ...state, writebackMissing: !wrote });
+
+  // 探针/空跑（没有真实用户轮）不算漏写回
+  if (!hasUser) {
+    log("writeback_skip_no_user_turn", { sessionId });
+    return null;
+  }
+  if (wrote) {
+    log("writeback_ok", { sessionId });
+    return null;
+  }
+
+  const gap: WritebackGap = {
+    sessionId,
+    ts: new Date().toISOString(),
+    reason: "本轮结束未见 remember",
+    turnHasUser: true,
+  };
+  pushPending(gap);
+  void reportGap(cfg, gap);
+  log("writeback_missing", { sessionId, pending: true, reported: true });
+  if (ctx.hasUI) {
+    ctx.ui.notify("智枢：本轮结束未见 remember，收尾请补写（无结论回一句「无需写回」）", "warning");
+  }
+  return writebackNote();
+}
+
+
 export default function (pi: ExtensionAPI) {
   const cfg = loadConfig();
   if (!cfg) {
@@ -366,7 +478,7 @@ export default function (pi: ExtensionAPI) {
   // ① 会话启动：把「等你处理」的第一条请示挂起，等第一次用户提示时呈报
   pi.on("session_start", async (_event, ctx) => {
     const sessionId = sessionIdOf(ctx);
-    sessions.set(sessionId, sessions.get(sessionId) || { query: "", rules: [], askKeys: [], writebackMissing: false });
+    sessions.set(sessionId, sessions.get(sessionId) || EMPTY_STATE);
     try {
       const { rows, window } = await fetchPending(cfg);
       if (rows.length && window.in_window && ctx.hasUI) {
@@ -382,11 +494,21 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType !== "user") return; // 自定义消息启动的运行不重复查记忆
     const sessionId = sessionIdOf(ctx);
-    const prior = sessions.get(sessionId) || { query: "", rules: [], askKeys: [], writebackMissing: false };
+    const prior = sessions.get(sessionId) || EMPTY_STATE;
     const prompt = String(event.prompt || "").trim();
     if (!prompt || SYSTEM_QUERY.test(prompt)) return;
 
+    // ②-0 上一轮写回判定（新的一条 user 消息 = 上一轮已彻底结束）。
+    // 放在最前面：即便本轮 /gate 失败，也要先把上一轮「没写回」这件事说清楚。
+    const overdue = judgeWriteback(sessionId, ctx, prior, cfg);
+
     const blocks: string[] = [];
+    if (overdue) blocks.push(overdue);
+    // 新的一轮开始：清空本轮累计（上一轮的判定已做完）。
+    // 后续 gate 分支一律基于 base 写状态，别再用 prior —— 否则会把
+    // turnHasUser/turnRemembered 冲回上一轮的值（实测踩过）。
+    const base: SessionState = { ...prior, turnRemembered: false, turnHasUser: true };
+    sessions.set(sessionId, base);
 
     // ②-1 记忆门控
     try {
@@ -407,11 +529,11 @@ export default function (pi: ExtensionAPI) {
       );
       const block = renderGate(data);
       if (block) blocks.push(block);
-      sessions.set(sessionId, { ...prior, query: prompt, rules: ruleTitles(data) });
+      sessions.set(sessionId, { ...base, query: prompt, rules: ruleTitles(data) });
       log("injected", { sessionId, query: prompt.slice(0, 120), chars: block.length });
     } catch (error) {
       // 失败不留去重标记：本轮后续仍有轻量提醒，服务端恢复即可补上
-      sessions.set(sessionId, { ...prior, query: prompt, rules: [] });
+      sessions.set(sessionId, { ...base, query: prompt, rules: [] });
       blocks.push(
         `${FAILED_MARK}\nzhishu-memory /gate 未取到（${String(
           error,
@@ -453,23 +575,26 @@ export default function (pi: ExtensionAPI) {
     };
   });
 
-  // ③ 一轮结束：检查本轮有没有 remember
+  // ③ 一轮结束：只累计，不判定（子代理会触发多次 agent_end，且 event.messages
+  // 常常只带最后 1 条，逐次判定会把「调过 remember」误报成没调）。
+  // 真正的判定在：新一条 user 消息（上一轮结束）或 session_shutdown（会话收尾）。
   pi.on("agent_end", async (event, ctx) => {
     const sessionId = sessionIdOf(ctx);
-    const current = sessions.get(sessionId) || { query: "", rules: [], askKeys: [], writebackMissing: false };
+    const current = sessions.get(sessionId) || EMPTY_STATE;
     const messages = Array.isArray(event.messages) ? event.messages : [];
-    const wrote = sawRemember(messages);
-    sessions.set(sessionId, { ...current, writebackMissing: !wrote });
-    log(wrote ? "writeback_ok" : "writeback_missing", { sessionId, messages: messages.length });
+    if (sawRemember(messages)) {
+      sessions.set(sessionId, { ...current, turnRemembered: true });
+    }
+    log(sawRemember(messages) ? "writeback_seen" : "turn_tick", {
+      sessionId,
+      messages: messages.length,
+      turnRemembered: sessions.get(sessionId)?.turnRemembered === true,
+    });
     // 自拍板留证：请示写工具被本轮真调用过就记下（红线：AI 绝不代替用户拍板）。
     const calls = sawAskWrites(messages);
     if (calls.length) log("ask_tool_called", { sessionId, calls });
-    if (ctx.hasUI) {
-      if (calls.length) {
-        ctx.ui.notify(`智枢：本轮调用了 ${calls.map((item) => item.name).join("/")}，请核对是不是用户亲口拍的板`, "warning");
-      } else if (!wrote) {
-        ctx.ui.notify("智枢：本轮结束未见 remember，收尾请补写（无结论回一句「无需写回」）", "warning");
-      }
+    if (calls.length && ctx.hasUI) {
+      ctx.ui.notify(`智枢：本轮调用了 ${calls.map((item) => item.name).join("/")}，请核对是不是用户亲口拍的板`, "warning");
     }
   });
 
@@ -494,6 +619,22 @@ export default function (pi: ExtensionAPI) {
       } catch (error) {
         ctx.ui.notify(`智枢：取请示失败（${String(error)}）`, "error");
       }
+    },
+  });
+
+  pi.registerCommand("zhishu-writeback", {
+    description: "智枢：查看未写回台账（本地 pending + 是否已上报服务端）",
+    handler: async (_args, ctx) => {
+      const arr = loadPending();
+      if (!arr.length) {
+        ctx.ui.notify("智枢：没有未写回记录", "info");
+        return;
+      }
+      const lines = arr
+        .slice(-10)
+        .map((gap) => `- ${gap.ts} · ${gap.sessionId} · ${gap.reason}`);
+      if (ctx.hasUI) ctx.ui.setWidget("zhishu-asks", lines);
+      ctx.ui.notify(`智枢：未写回 ${arr.length} 条（最近 10 条已列出）`, "warning");
     },
   });
 
@@ -522,8 +663,11 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    const sessionId = sessionIdOf(ctx);
+    // 会话收尾：给最后一轮一个明确判定（Paseo 单轮任务只有这里能判到）。
+    judgeWriteback(sessionId, ctx, sessions.get(sessionId) || EMPTY_STATE, cfg);
     if (ctx.hasUI) ctx.ui.setWidget("zhishu-asks", undefined);
-    log("session_shutdown", { sessionId: sessionIdOf(ctx) });
+    log("session_shutdown", { sessionId });
   });
 
   void CONFIG_DIR_NAME; // 预留：项目级配置路径口径
