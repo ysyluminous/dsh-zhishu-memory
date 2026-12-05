@@ -17,7 +17,7 @@
 发 key 示例（给妙手AI 发一把）：
 
 ```bash
-cd D:\code\dsh-zhishu-memory
+cd <repo>
 python tools/issue_key.py --name miaoshou/20261201 --out .secrets\keys\miaoshou.key
 # 输出只有 name / sha8 指纹 / 落盘路径，明文在 .secrets\keys\miaoshou.key 里，自己拿去配
 ```
@@ -59,7 +59,7 @@ DSH 用户装 `dsh-plugin/`（含记忆桥、预算自检、红线守卫、右�
 `~/.config/opencode/opencode.jsonc` 一行接入：
 
 ```jsonc
-"plugins": ["D:/code/dsh-zhishu-memory/plugin/opencode"]
+"plugins": ["<repo>/plugin/opencode"]
 ```
 
 插件做三件事：用户消息进模型前调 `POST :41012/gate` 注入上下文；轮次结束检查有没有 `remember`，
@@ -70,8 +70,8 @@ DSH 用户装 `dsh-plugin/`（含记忆桥、预算自检、红线守卫、右�
 两条命令装好（写挂载壳到 `~/.pi/agent/extensions/zhishu-memory-gate/`）：
 
 ```bat
-node D:\code\dsh-zhishu-memory\plugin\pi\install.mjs
-node D:\code\dsh-zhishu-memory\plugin\pi\check.mjs
+node <repo>\plugin\pi\install.mjs
+node <repo>\plugin\pi\check.mjs
 ```
 
 hook 口径：`before_agent_start` 注入、`agent_end` 收尾检查、`session_start` 起报。

@@ -25,7 +25,7 @@ plugin/
 `~/.config/opencode/opencode.jsonc`：
 
 ```jsonc
-"plugins": ["D:/code/dsh-zhishu-memory/plugin/opencode"]
+"plugins": ["<repo>/plugin/opencode"]
 ```
 
 插件依赖在 `plugin/opencode/package.json`，`node_modules` 已忽略。
@@ -35,8 +35,8 @@ plugin/
 扩展源码在 `plugin/pi/index.ts`，安装命令写挂载壳到 `~/.pi/agent/extensions/zhishu-memory-gate/`：
 
 ```bat
-node D:\code\dsh-zhishu-memory\plugin\pi\install.mjs
-node D:\code\dsh-zhishu-memory\plugin\pi\check.mjs
+node <repo>\plugin\pi\install.mjs
+node <repo>\plugin\pi\check.mjs
 ```
 
 Pi 的 hook 口径（已确认，文档 `docs/extensions.md`）：

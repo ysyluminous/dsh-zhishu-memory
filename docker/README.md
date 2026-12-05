@@ -1,7 +1,7 @@
 # 一个 compose 管三个容器
 
 ```
-D:\code\dsh-zhishu-memory\
+<repo>\
 ├─ app/            Python 服务（MCP + REST + /console 接口）  → 容器 app
 ├─ panel/          前端（Vite + React + antd）                → 容器 panel
 ├─ dsh-plugin/     DSH 插件（不进容器，装在宿主 DSH 里）
@@ -33,8 +33,8 @@ D:\code\dsh-zhishu-memory\
 
 ```powershell
 # 0) 先备份。停写后的安静备份 + 逐表零差异验证：
-#    D:\backups\zhishu-mem\20261126-175024-quiet\mem.dump（354,578 行，恢复比对 COUNTS_IDENTICAL）
-#    更早那份带并发写入的：D:\backups\zhishu-mem\20261126-173516\
+#    <backup-dir>\20261126-175024-quiet\mem.dump（354,578 行，恢复比对 COUNTS_IDENTICAL）
+#    更早那份带并发写入的：<backup-dir>\20261126-173516\
 
 # 1) 停掉所有在抢 41012 的东西：旧 python、watchdog、DSH 里的「自动拉起」
 Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
@@ -46,7 +46,7 @@ docker stop zhishu-mem-pg zhishu-qdrant
 docker rm -f zhishu-mem-pg zhishu-qdrant   # 容器名要和 compose 里的对齐
 
 # 3) 起新栈
-cd D:\code\dsh-zhishu-memory\docker
+cd <repo>\docker
 docker compose up -d --build
 
 # 4) 验收
@@ -61,7 +61,7 @@ curl http://127.0.0.1:41013/healthz
 ## 回滚
 
 ```powershell
-cd D:\code\dsh-zhishu-memory\docker
+cd <repo>\docker
 docker compose down            # 只停容器，不删卷（pgdata / qdrantdata 都是 external）
 # 库还在：可以用 compose 单独把 pg16 起回来
 docker compose up -d pg16
@@ -89,7 +89,7 @@ docker compose up -d --build panel
 ## 备份（建议加到独立计划任务）
 
 ```powershell
-$d = "D:\backups\zhishu-mem\$(Get-Date -f yyyyMMdd-HHmmss)"
+$d = "<backup-dir>\$(Get-Date -f yyyyMMdd-HHmmss)"
 New-Item -ItemType Directory -Force -Path $d | Out-Null
 cmd /c "docker exec zhishu-mem-pg pg_dump -U postgres -d mem --no-owner --no-acl -Fc > `"$d\mem.dump`""
 cmd /c "docker exec zhishu-mem-pg pg_dumpall -U postgres --globals-only > `"$d\globals.sql`""
@@ -102,7 +102,7 @@ cmd /c "docker exec zhishu-mem-pg pg_dumpall -U postgres --globals-only > `"$d\g
 
 - **Docker Desktop 没启动 = 四个容器全停**。开机自启要在 Docker Desktop 设置里开「Start Docker Desktop when you sign in」。
 - **watchdog / launch-mem-service.ps1 已停用**：脚本留着当回滚手段，但不要再让它们定时拉起 python，否则又会和容器抢 41012。41016（本地快照实例）也一并停了 —— 它和 41012 连的是同一个库，没有独立数据。
-- **DSH 插件的「自动拉起」已删除**（2026-11-26）：插件装载后不再 spawn python，面板上的启动/停止按钮已去掉，`POST /start`、`POST /stop` 改为返回 410 并提示用 compose。插件是 `link:D:/code/dsh-zhishu-memory/dsh-plugin`，改完要重启一次 DSH 才加载新代码。
+- **DSH 插件的「自动拉起」已删除**（2026-11-26）：插件装载后不再 spawn python，面板上的启动/停止按钮已去掉，`POST /start`、`POST /stop` 改为返回 410 并提示用 compose。插件是 `link:<repo>/dsh-plugin`，改完要重启一次 DSH 才加载新代码。
 - **旧控制台 `/console`** 暂时保留，前端页面按需迁到 `panel/`，迁完再删 `app/console.html`。迁移顺序与验收见 [`../docs/FRONTEND-MIGRATION.md`](../docs/FRONTEND-MIGRATION.md)。
-- **文件型存储** `MEM_DATA_DIR` 仍指向 `D:/code/yunxiao/zhishu/data`（bind mount），其他工具还在读这份目录。
+- **文件型存储** `MEM_DATA_DIR` 仍指向 `<data-repo>/data`（bind mount），其他工具还在读这份目录。
 - **兼容 AI 页要读写宿主家目录**：`compat.py` 用 `Path.home()`，容器里是 `/root`，所以 compose 把宿主已有的 6 个工具目录挂进来了（`.workbuddy` `.claude` `.codex` `.gemini` `.config/opencode` `.windsurf`）。宿主没建的目录（`.cursor/rules`、`.trae/rules`、`.github`）页面会如实显示「目录不存在」，要支持就先建目录再加一行 mount。路径前缀由 `COMPAT_HOME` 控制。

@@ -21,7 +21,7 @@ export const OUTCOME = {
   FAILED: 'failed',
 }
 
-/** 连续失败到第几次开始压缩文案（ 2026-11-18 定 3）。 */
+/** 连续失败到第几次开始压缩文案（2026-11-18 定 3）。 */
 export const THROTTLE_AFTER = 3
 
 const HEAD = '## 记忆检索（zhishu-memory）'

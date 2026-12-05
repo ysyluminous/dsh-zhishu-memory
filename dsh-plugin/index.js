@@ -174,7 +174,7 @@ let keyWarned = false
  *
  * 每题刷一行会把桥日志淹掉；而且「没 key」在 MEM_REQUIRE_KEY=0 时是正常形态，
  * 只有在开关翻上去之后才是故障——所以这一步不 fail-fast，让服务端的 401 去判，
- * 这里只保证「不是悄悄地没带」（ 2026-11-26）。
+ * 这里只保证「不是悄悄地没带」（2026-11-26）。
  */
 function warnNoKeyOnce() {
   if (keyWarned) return
@@ -199,7 +199,7 @@ async function postJson(url, body, timeoutMs) {
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
     const headers = { 'content-type': 'application/json; charset=utf-8' }
-    // 调用方自称（ 2026-11-26 要的「来源」栏）：服务端记进 auth-events.client 与 mcp-audit.xc。
+    // 调用方自称（2026-11-26 要的「来源」栏）：服务端记进 auth-events.client 与 mcp-audit.xc。
     headers['x-client'] = clientNameNow()
     const key = apiKeyNow()
     // 服务端 MEM_REQUIRE_KEY=1 时，不带这个头一律 401（2026-11-26）。
@@ -212,13 +212,13 @@ async function postJson(url, body, timeoutMs) {
       signal: controller.signal,
     })
     // 401 是「桥没带对 key / 服务端开关翻了」，不是「服务挂了」：必须单独可辨，
-    // 否则翻开关后全队记不住东西，界面上却像「检索无命中」（ 2026-11-26 要求）。
+    // 否则翻开关后全队记不住东西，界面上却像「检索无命中」（2026-11-26 要求）。
     if (response.status === 401) return { ok: false, status: 401, authRejected: true }
     if (!response.ok) return { ok: false, status: response.status }
     return await response.json()
   } catch (error) {
     // timeout 打结构化标记：以前只能靠 error 字符串里有没有 "aborted" 去猜，
-    // 而「超时」和「连不上」在模型侧必须区分开（ 2026-11-18）。
+    // 而「超时」和「连不上」在模型侧必须区分开（2026-11-18）。
     return {
       ok: false,
       error: error && error.message ? error.message : String(error),
@@ -523,7 +523,7 @@ export function apply(ctx, config = {}) {
     const count = Number.isFinite(Number(data && data.count)) ? Number(data.count) : hitIds.length
     const streakBefore = Number(entry.gateFailStreak) || 0
 
-    // 命中 / 无命中：都算检索成功，但要分别说话（ 2026-11-18：三种空必须分开）。
+    // 命中 / 无命中：都算检索成功，但要分别说话（2026-11-18：三种空必须分开）。
     if (outcome === OUTCOME.HIT || outcome === OUTCOME.EMPTY) {
       entry.gateFailStreak = 0
       entry.cache = outcome === OUTCOME.HIT ? formatContext(data) : ''

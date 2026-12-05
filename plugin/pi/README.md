@@ -28,10 +28,10 @@ plugin/pi/
 ## 装与查
 
 ```bat
-node D:\code\dsh-zhishu-memory\plugin\pi\install.mjs         :: 安装（写挂载壳）
-node D:\code\dsh-zhishu-memory\plugin\pi\install.mjs --check :: 校验指向
-node D:\code\dsh-zhishu-memory\plugin\pi\check.mjs          :: 只读自检（不动数据）
-node D:\code\dsh-zhishu-memory\plugin\pi\install.mjs --uninstall
+node <repo>\plugin\pi\install.mjs         :: 安装（写挂载壳）
+node <repo>\plugin\pi\install.mjs --check :: 校验指向
+node <repo>\plugin\pi\check.mjs          :: 只读自检（不动数据）
+node <repo>\plugin\pi\install.mjs --uninstall
 ```
 
 挂载位置：`<host-home>\.pi\agent\extensions\zhishu-memory-gate\index.ts`（转发壳）。
@@ -85,4 +85,4 @@ node D:\code\dsh-zhishu-memory\plugin\pi\install.mjs --uninstall
 - `app/mcp_server.py`（`/gate`）；`app/asks.py`（`/console/api/asks*`、`ask_*` 工具）
 - `app/console_auth.py`（管理面只认 cookie 或 `x-review-token`）
 - `docs/ops/handoff-pi-20261129.md` 第一节第 2 条（Pi extension hook 三项要求）
-- Pi 扩展文档：`D:\ai\pi\node_modules\@earendil-works\pi-coding-agent\docs\extensions.md`
+- Pi 扩展文档：`<pi-install>\node_modules\@earendil-works\pi-coding-agent\docs\extensions.md`

@@ -7,7 +7,7 @@
      补 progress 后放行；force=True 人工代收口旁路。
   ③ 正常路径回归：create→dispatch→claim→progress→finish 全通。
 
-运行：cd D:\\code\\dsh-zhishu-memory && python -m pytest tests/test_collab_writeback_gate.py -v
+运行：cd <repo> && python -m pytest tests/test_collab_writeback_gate.py -v
 隔离：独立 user_id=qa-f68264 + 独立测试 AI，跑完自清；不触线上容器（41012 不重启）。
 注意：连不上本地 41023/mem 时 FAIL（不静默 skip，单测不许假绿灯）。
 """

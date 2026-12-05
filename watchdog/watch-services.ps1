@@ -11,7 +11,7 @@
 # 只做一件事：探活、必要时拉起、写日志。绝不改数据库、绝不碰业务数据。
 param(
     [switch]$Once = $true,
-    [string]$Python = 'D:\Program Files\Python313\python.exe',
+    [string]$Python = 'python',
     [int]$FailThreshold = 2,
     [int]$MinRestartGapSec = 300,
     [int]$MaxRestartsPerDay = 10,
@@ -19,7 +19,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$root = 'D:\code\dsh-zhishu-memory'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $logDir = Join-Path $root 'logs'
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 $logPath = Join-Path $logDir ("watchdog-" + (Get-Date -Format 'yyyyMMdd') + '.log')

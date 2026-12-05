@@ -12,10 +12,11 @@ secrets/
 # 运行时产物
 *.log
 logs/*
-# 人工台账单独白名单入库（2026-11-27 定）：只收人手写的台账，
+# 人工台账单独白名单入库（2026-11-27）：只收人手写的台账，
 # 其余 logs/ 下的机器产物（lifecycle-*.jsonl / docker-events-*.jsonl /
 # auth-events.jsonl / mcp-audit.jsonl）不进 git——它们会长、会带敏感字段。
-!logs/restarts.log
+# 2026-12-05：restarts.log 连同其它运维台账一并移出公开仓库（正文转 mem.doc），
+# 不再开白名单——公开树不留本机运维轨迹。
 uvicorn-*.log
 restart-*.log
 *.pid
@@ -25,7 +26,7 @@ restart-*.log
 *.db-wal
 *.db-shm
 
-# 验证/审计临时产物（2026-12-01 定）：统一落 D:\temp\ai\<项目>\，不进仓库、不污染工作树
+# 验证/审计临时产物（2026-12-01）：统一落 <temp-dir>/<项目>\，不进仓库、不污染工作树
 tmp/
 .tmp-*/
 .workbuddy/

@@ -1,5 +1,5 @@
 ﻿# 插件路径守卫：列出 desktop profile 里所有 @ysysluminous 插件的 junction 目标，标出不在规范根的
-$canonical = 'D:\code\dsh-zhishu-memory\dsh-plugin'
+$canonical = Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path 'dsh-plugin'
 $legacy    = "$env:USERPROFILE\.dsh\bot\workspace\plugins"
 $dir = "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\@ysysluminous"
 if(-not (Test-Path $dir)){ Write-Host "未安装任何 @ysysluminous 插件"; exit 0 }

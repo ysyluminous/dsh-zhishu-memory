@@ -26,7 +26,7 @@ from typing import Any
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 _REGISTRY = DATA_DIR / "observations" / "project-reads.json"
 # 这些规范文件在 zhishu 主仓里；memory-mcp 只是服务的家，默认指回首仓根。
-ZHS_ROOT = pathlib.Path(os.environ.get("ZHS_ROOT", r"D:\code\yunxiao\zhishu"))
+ZHS_ROOT = pathlib.Path(os.environ["ZHS_ROOT"])  # 业务主仓根：必须显式指定，仓库不内置本机路径
 BLOCK_MAX_CHARS = 700
 
 _DEFAULT = [

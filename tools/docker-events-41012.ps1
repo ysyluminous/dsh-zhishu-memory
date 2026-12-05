@@ -28,7 +28,7 @@ if (-not $mutex.WaitOne(0)) {
     exit 0
 }
 
-$repo = 'D:\code\dsh-zhishu-memory'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $log = Join-Path $repo 'logs\docker-events-41012.jsonl'
 $stateFile = Join-Path $repo 'logs\.container-state.json'
 $driftStateFile = Join-Path $repo 'logs\.code-drift-state.json'

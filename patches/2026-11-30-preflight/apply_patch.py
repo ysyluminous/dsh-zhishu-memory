@@ -2,7 +2,7 @@
 
 目标：C:\\Users\\<user>\\.dsh\\bot\\workspace\\scripts\\preflight_41012.py（8341 B）
 只改 **x-client**：`preflight` → `probe:preflight`（2 处）。**不动超时、不动取数逻辑、不动判定**。
-理由（ 2026-11-30 第 4 条）：探针和真实调用方同名，翻 REQUIRE_KEY=1 时会把
+理由（2026-11-30 第 4 条）：探针和真实调用方同名，翻 REQUIRE_KEY=1 时会把
 「故意不带 key 的探针」误判成「漏带 key 的真实调用方」。preflight 是验收前置探针，
 改坏了会把「环境不对」和「探针不对」混起来，所以这里只改身份字符串。
 

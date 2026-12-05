@@ -1,12 +1,13 @@
 # mem full backup + rotation. Run by the weekly automation; manual:
-#   powershell -NoProfile -ExecutionPolicy Bypass -File D:\code\dsh-zhishu-memory\tools\mem_backup.ps1
-# Dump goes to D:\code\backups\mem in custom format (pg_restore can restore single tables).
+#   powershell -NoProfile -ExecutionPolicy Bypass -File <repo>\tools\mem_backup.ps1
+# Dump goes to $env:MEM_BACKUP_DIR in custom format (pg_restore can restore single tables).
 # Keep the newest 8 files; older ones are deleted oldest-first. Result line is appended to mem-maint.log.
 $ErrorActionPreference = 'Stop'
-$dir = 'D:\code\backups\mem'
+$dir = $env:MEM_BACKUP_DIR
+if (-not $dir) { throw '请设置 MEM_BACKUP_DIR（仓库不内置本机备份路径）' }
 $container = 'zhishu-mem-pg'
 $keep = 8
-$log = 'D:\code\dsh-zhishu-memory\docs\ops\mem-maint.log'
+$log = Join-Path (Split-Path $PSScriptRoot -Parent) 'logs\mem-maint.log'
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $ts = Get-Date -Format 'yyyyMMdd-HHmm'

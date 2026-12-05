@@ -2,7 +2,7 @@
 #
 # 为什么需要它：DSH 的 mem-float 插件按 serviceDirCandidates() 找服务目录，
 # 找到目录后优先用 `<dir>/launch-mem-service.ps1` 启动；没有这个脚本就退化成
-# 裸 spawn。而旧目录 D:\code\yunxiao\zhishu\memory-mcp 里**有这个脚本**，
+# 裸 spawn。而旧目录（已废弃的 memory-mcp 仓库）里**有这个脚本**，
 # 于是 2026-11-20 14:58 DSH 重启时，旧版服务被拉起并抢占了 41012——
 # 新服务（带事项树 / 导航层）被顶掉，gate 直接返回 503。
 #
@@ -37,7 +37,6 @@ try {
 $python = $env:MEM_PYTHON
 if (-not $python) {
     foreach ($candidate in @(
-        'D:\Program Files\Python313\python.exe',
         'python.exe'
     )) {
         try {

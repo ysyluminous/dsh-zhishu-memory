@@ -4,5 +4,5 @@ rem Called by the Startup shortcut at logon; can also be double-clicked.
 setlocal
 set PS=pwsh.exe
 where %PS% >nul 2>&1 || set PS=powershell.exe
-start "" /min %PS% -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "D:\code\dsh-zhishu-memory\tools\docker-events-41012.ps1"
+start "" /min %PS% -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0docker-events-41012.ps1"
 endlocal

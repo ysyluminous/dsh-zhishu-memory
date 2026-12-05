@@ -7,7 +7,7 @@
           {
             "name": "capture-user",
             "type": "command",
-            "command": "python \"D:\\code\\yunxiao\\zhishu\\memory-mcp\\tools\\capture_hook.py\" --source gemini-cli --gate"
+            "command": "python \"<repo>\\tools\\capture_hook.py\" --source gemini-cli --gate"
           }
         ]
       }
@@ -19,7 +19,7 @@
           {
             "name": "capture-assistant",
             "type": "command",
-            "command": "python \"D:\\code\\yunxiao\\zhishu\\memory-mcp\\tools\\capture_hook.py\" --source gemini-cli"
+            "command": "python \"<repo>\\tools\\capture_hook.py\" --source gemini-cli"
           }
         ]
       }

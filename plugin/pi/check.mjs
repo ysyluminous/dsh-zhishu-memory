@@ -24,7 +24,6 @@ const MCP_CONFIGS = [
 const REPO_ROOTS = [
   process.env.ZHISHU_REPO_DIR,
   join(dirname(fileURLToPath(import.meta.url)), "..", ".."),
-  "D:/code/dsh-zhishu-memory",
 ].filter(Boolean);
 
 const asJson = process.argv.includes("--json");

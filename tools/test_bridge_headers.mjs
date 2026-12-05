@@ -5,7 +5,7 @@
  * 但 apiKeyNow() 全仓没有定义 —— 编译过 ≠ 跑得过。这个脚本把一个本地 HTTP 服务当服务端，
  * 让 postJson 真发一次请求，把**真正发出去的 headers** 打出来。
  *
- * 用法（在 D:\code\dsh-zhishu-memory 下）：
+ * 用法（在仓库根 <repo> 下）：
  *   node tools/test_bridge_headers.mjs                    # 无 key 形态
  *   MEM_API_KEY=<从 .secrets 读> node tools/test_bridge_headers.mjs   # 带 key 形态
  *   ECHO_STATUS=401 node tools/test_bridge_headers.mjs     # 401 → authRejected

@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"D:\\code\\yunxiao\\zhishu\\memory-mcp\\tools\\capture_hook.py\" --source claude-code --gate",
+            "command": "python \"<repo>\\tools\\capture_hook.py\" --source claude-code --gate",
             "timeout": 5
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"D:\\code\\yunxiao\\zhishu\\memory-mcp\\tools\\capture_hook.py\" --source claude-code",
+            "command": "python \"<repo>\\tools\\capture_hook.py\" --source claude-code",
             "timeout": 5
           }
         ]

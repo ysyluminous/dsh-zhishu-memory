@@ -13,7 +13,7 @@
 --   改用 pg_trgm（GIN + gin_trgm_ops）支撑 ilike 子串与 similarity，
 --   中文任意子串可命中，且与 2026-11-14 个人记忆检索的选型保持一致。
 --
--- 数据口径（源头 D:\code\yunxiao\temp\shanghanlun\records.json，13,112 条）：
+-- 数据口径（源头 <data-dir>\records.json，13,112 条）：
 --   sh_clause     398 条  = kind='原文' 的记录（no 形如 1.001 … 398.001）
 --   sh_annotation 12,714  = 13,112 − 398，其中
 --                            · 398 条 kind='词解'

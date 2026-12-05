@@ -36,8 +36,8 @@ from app.work_window import window_of  # noqa: E402
 TZ = timezone(timedelta(hours=8))
 USER = "owner"   # mem.app_user.id 与 growth ledger 本机口径一致
 ASK_USER = "owner"
-PI = r"D:\ai\pi\pi.cmd"
-NIGHTLY = Path(r"D:\code\yunxiao\zhishu\data\nightly")
+PI = os.environ.get("ZHISHU_PI_CMD", "pi")
+NIGHTLY = Path(os.environ.get("ZHISHU_NIGHTLY_DIR", str(ROOT / "data" / "nightly")))
 REPORT = NIGHTLY / "report.md"
 STATE = NIGHTLY / "state.json"
 LOCK = NIGHTLY / "runner.lock"

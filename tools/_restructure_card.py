@@ -25,7 +25,7 @@ WRITEBACK = [
     "collab_event type=finish（附产物路径/行号/验证输出）",
     "remember 一条 decision（带 anchor=文件:行号）",
     "任务状态置 done + task_run_log event=finish（duration_ms/done_items/acceptance_result 如实填）",
-    "产物放 D:/temp/ai/dsh-zhishu-memory/，勿落项目工作树",
+    "产物放 <temp-dir>/，勿落项目工作树",
 ]
 REPLY_FORMAT = "①产物位置 ②验证证据（构建/截图/接口返回）③留痕位置（run_log/event/decision 路径）④缺口或副作用"
 
@@ -85,7 +85,7 @@ def build(card):
 
     if not constraints:
         constraints = ["禁重启四容器", "含中文源码禁用 PowerShell 读写", "密钥掩码",
-                       "产物放 D:/temp/ai/dsh-zhishu-memory/"]
+                       "产物放 <temp-dir>/"]
 
     if not clues:
         clues = ["（待补：仓库路径/库表/提交号/接口名，带 文件:行号）"]

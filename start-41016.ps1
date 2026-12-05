@@ -6,7 +6,7 @@
 param(
     [string]$SecretsFile = '',
     [string]$DbHost = '',
-    [int]$DbPort = <prod-port>,
+    [int]$DbPort = 5432,
     [string]$DbName = 'zhishu',
     [string]$Python = 'python'
 )

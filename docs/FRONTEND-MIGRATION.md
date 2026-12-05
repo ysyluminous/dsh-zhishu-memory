@@ -100,7 +100,7 @@
 
 ```powershell
 # 1) 新页面搭好，dev 起来对照旧页
-cd D:\code\dsh-zhishu-memory\panel
+cd <repo>\panel
 npm run dev            # 41014，接口代理到 41012
 
 # 2) 旧页并排看

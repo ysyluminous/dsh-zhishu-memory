@@ -10,7 +10,7 @@
 
 用法：
     python tools/issue_key.py --name dsh-bridge/plugin/20261127 \
-        --out D:\\code\\dsh-zhishu-memory\\.secrets\\keys\\dsh-bridge.key
+        --out <repo>\\.secrets\\keys\\dsh-bridge.key
 """
 from __future__ import annotations
 

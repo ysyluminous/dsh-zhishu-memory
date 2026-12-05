@@ -1,8 +1,8 @@
 @echo off
 chcp 65001 >nul
 setlocal
-set REPO=D:\code\dsh-zhishu-memory
-set PY=D:\Program Files\Python313\python.exe
+set REPO=%~dp0
+set PY=python
 set LOG=%REPO%\logs\service-41012.out.log
 title 41012 zhishu-memory
 

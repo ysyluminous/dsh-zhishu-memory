@@ -129,7 +129,7 @@ def _ua_of(request: Any) -> str:
 
 
 def _xclient_of(request: Any) -> str:
-    """调用方自报的 x-client（ 2026-11-26：按 bot 认人靠这个，不靠 ua）。"""
+    """调用方自报的 x-client（2026-11-26：按 bot 认人靠这个，不靠 ua）。"""
     try:
         return _short(request.headers.get("x-client") or "", 80)
     except Exception:
@@ -294,7 +294,7 @@ class McpAuditMiddleware(Middleware):
         client, version, protocol = _client_of(context)
         meta = await _identity(request)
         # c 以前只来自 initialize 的 clientInfo；桥不发 clientInfo 时它是空的。
-        # 退到 x-client，才能做到「一轮对话后 c 非空且等于调用方自称」（ 2026-11-26）。
+        # 退到 x-client，才能做到「一轮对话后 c 非空且等于调用方自称」（2026-11-26）。
         meta.update({"c": client or meta.get("xc", ""), "cv": version, "pv": protocol})
         try:
             result = await call_next(context)

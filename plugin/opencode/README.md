@@ -26,7 +26,7 @@ ZHISHU_MEMORY_URL=http://127.0.0.1:41012
 ZHISHU_MEMORY_API_KEY=...
 ```
 
-启用：`opencode.jsonc` 的 `plugins` 加入本目录绝对路径（当前：`D:/code/dsh-zhishu-memory/plugin/opencode`）。
+启用：`opencode.jsonc` 的 `plugins` 加入本目录绝对路径（当前：`<repo>/plugin/opencode`）。
 
 ## 日志
 

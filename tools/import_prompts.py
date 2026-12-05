@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -15,7 +16,9 @@ import psycopg
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.config import MEM_DSN  # noqa: E402
 
-ENV = Path(r"D:\code\yunxiao\zhishu\deploy\.env")
+ENV = Path(os.environ.get("PROMPTS_ENV", ""))
+if not ENV:
+    raise SystemExit("请设置 PROMPTS_ENV 指向 .env（仓库不内置本机路径）")
 DSN = ""
 for line in ENV.read_text(encoding="utf-8").splitlines():
     if line.startswith("MYSQL_DSN="):

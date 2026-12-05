@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """伤寒论·条文注解 种子导入（幂等，重复跑不重复插）。
 
-数据源：D:\\code\\yunxiao\\temp\\shanghanlun\\records.json（13,112 条 + meta）
+数据源：<data-dir>\\records.json（13,112 条 + meta；用 SHANGHANLUN_RECORDS 指定）
 库：memory-mcp/.env 里的 ZHISHU_DSN（zhishu 库，guoxue schema）
 用法：python memory-mcp/migrations/2026-11-15-guoxue-sh-seed.py [--dsn ...]
 
@@ -37,7 +37,9 @@ load_dotenv(ROOT / ".env")
 import os  # noqa: E402
 
 DSN = os.getenv("ZHISHU_DSN", "")
-RECORDS = Path(r"D:\code\yunxiao\temp\shanghanlun\records.json")
+RECORDS = Path(os.environ.get("SHANGHANLUN_RECORDS", ""))
+if not RECORDS:
+    raise SystemExit("请设置 SHANGHANLUN_RECORDS 指向 records.json（仓库不内置本机路径）")
 
 CHAPTERS = [
     ("taiyang-shang", "辨太阳病脉证并治（上）", 1, 1, 30),

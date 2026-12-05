@@ -16,7 +16,7 @@
       -e HOST=0.0.0.0 -e PORT=41012 -e MEM_ALLOW_REMOTE_BIND=1 -e MEM_BIND_IN_CONTAINER=1 \
       -e MEM_DEFAULT_USER=owner -e MEM_REQUIRE_KEY=0 -e MEM_DATA_DIR=/data \
       -e MEM_CONTAINER_NAME=zhishu-mem-app-smoke -e MEM_IMAGE_TAG=<tag> -e TZ=Asia/Shanghai \
-      -v "D:/code/yunxiao/zhishu/data:/data" zhishu-mem-app:<tag>
+      -v "<data-dir>:/data" zhishu-mem-app:<tag>
 
 ⚠ 副作用：第 2 项会往**真实的** data/audit/rules.jsonl 追加一对行
 （一条 smoke 规则 + 一条 remove 墓碑，路径 `smoke/<日期>-mandatory-check`），

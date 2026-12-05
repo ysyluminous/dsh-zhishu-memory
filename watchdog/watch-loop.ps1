@@ -4,7 +4,7 @@
 # 由启动项在登录时拉起，脱离 DSH 进程树。
 $ErrorActionPreference = 'Continue'
 $script = Join-Path $PSScriptRoot 'watch-services.ps1'
-$logDir = 'D:\code\dsh-zhishu-memory\logs'
+$logDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'logs'
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 $loopLog = Join-Path $logDir ("watchdog-loop-" + (Get-Date -Format 'yyyyMMdd') + '.log')
 

@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 # 公开仓库不内置生产地址与本机凭据路径：必须由调用方显式提供。
 SECRETS = Path(os.environ.get("ZHISHU_PG_SECRETS", ""))
 DB_HOST = os.environ.get("ZHISHU_DB_HOST", "")
-DB_PORT = int(os.environ.get("ZHISHU_DB_PORT", "<prod-port>"))
+DB_PORT = int(os.environ.get("ZHISHU_DB_PORT", "5432"))
 DB_NAME = os.environ.get("ZHISHU_DB_NAME", "zhishu")
 if not SECRETS or not DB_HOST:
     raise SystemExit(

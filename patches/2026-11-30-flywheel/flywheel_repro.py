@@ -10,7 +10,7 @@
     summary["empty_repro"] = attach_repro(gate_rows, BASE)
 
 判据与边界：
-  · 只抽 **count==0** 的行，最多 5 条（ 2026-11-30 定的上限）；
+  · 只抽 **count==0** 的行，最多 5 条（2026-11-30 定的上限）；
   · 每条先立刻重打一次（"复现一"），仍未命中则隔 60 秒再打一次（"复现二"）；
   · 两栏口径：first（首采）与 repro（复现），复现里带 recovered 布尔；
   · 顺带记录当轮 index 快照（/stats documents、/health uptime、gate 返回的 index.ready/age_ms），
@@ -52,7 +52,7 @@ def _get(base: str, path: str, headers: dict, timeout: float = 5.0):
 
 
 def snapshot_env(base: str, headers: dict) -> dict:
-    """当轮环境快照：docs 数、uptime、index 状态都记下来（ 2026-11-30 要求）。"""
+    """当轮环境快照：docs 数、uptime、index 状态都记下来（2026-11-30 要求）。"""
     stats = _get(base, "/stats", headers)
     health = _get(base, "/health", headers)
     return {

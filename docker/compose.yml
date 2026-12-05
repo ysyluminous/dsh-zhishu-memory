@@ -1,6 +1,6 @@
 # 智枢记忆 · 本机栈（一个 compose 管三个容器）
 #
-#   cd D:\code\dsh-zhishu-memory\docker
+#   cd <repo>\docker
 #   docker compose up -d --build
 #
 # 为什么这么切：

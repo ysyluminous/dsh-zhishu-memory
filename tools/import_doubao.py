@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """豆包聊天记录 → mem 库（mem.conv / mem.conv_message）。
 
-数据源：D:\\data\\down\\豆包聊天记录_2026-11-15T07-07-27-215Z.json
+数据源：<data-dir>\\doubao-records.json（用 DOUBAO_RECORDS 指定）
 库：memory-mcp/.env 的 MEM_DSN
 
 映射（与现有 mem 结构兼容，不新造表、不改 schema）：
@@ -45,7 +45,9 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(ROOT / ".env")
 
 DSN = os.getenv("MEM_DSN", "")
-SRC = Path(r"D:\data\down\豆包聊天记录_2026-11-15T07-07-27-215Z.json")
+SRC = Path(os.environ.get("DOUBAO_RECORDS", ""))
+if not SRC:
+    raise SystemExit("请设置 DOUBAO_RECORDS 指向豆包聊天记录 JSON（仓库不内置本机路径）")
 SOURCE_LABEL = "豆包"
 PREFIX = "doubao:"
 

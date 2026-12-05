@@ -5,8 +5,8 @@
 隔离靠环境变量：MEM_OBS_PATH / MEM_ISSUES_DIR，跑完不影响线上数据。
 
 跑法：
-  set MEM_OBS_PATH=D:\\temp\\iss-test\\obs.jsonl
-  set MEM_ISSUES_DIR=D:\\temp\\iss-test\\issues
+  set MEM_OBS_PATH=<temp-dir>\\iss-test\\obs.jsonl
+  set MEM_ISSUES_DIR=<temp-dir>\\iss-test\\issues
   python tests/test_issue_conflict.py
 """
 

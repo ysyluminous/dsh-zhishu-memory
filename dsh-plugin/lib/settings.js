@@ -269,7 +269,7 @@ export function resetSettings() {
 /**
  * 当前生效的 MCP Key：环境变量 MEM_API_KEY 优先，其次面板/文件里的 apiKey。
  *
- * 取不到就返回空串——调用方只能报长度，永不回显内容（ 2026-11-26）。
+ * 取不到就返回空串——调用方只能报长度，永不回显内容（2026-11-26）。
  * 2026-11-26 修：index.js 之前直接调 apiKeyNow() 但全仓没有这个函数（ReferenceError 半成品）。
  * @returns {string} Key 明文或空串。
  */

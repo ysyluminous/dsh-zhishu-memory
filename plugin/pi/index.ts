@@ -36,7 +36,6 @@ const REPO_ROOTS = [
   process.env.ZHISHU_REPO_DIR,
   // 插件源码在 <repo>/plugin/pi/index.ts，向上两级就是仓库根
   (() => { try { return join(dirname(fileURLToPath(import.meta.url)), "..", ".."); } catch { return ""; } })(),
-  "D:/code/dsh-zhishu-memory",
 ].filter(Boolean) as string[];
 const FULL_MARK = "## 记忆门控（zhishu-memory 自动注入 · Pi）";
 const DEGRADED_MARK = "## 记忆门控（zhishu-memory 注入降级 · Pi）";

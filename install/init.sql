@@ -4960,7 +4960,7 @@ create index if not exists sh_annotation_song_nonempty_idx
 --   改用 pg_trgm（GIN + gin_trgm_ops）支撑 ilike 子串与 similarity，
 --   中文任意子串可命中，且与 2026-11-14 个人记忆检索的选型保持一致。
 --
--- 数据口径（源头 D:\code\yunxiao\temp\shanghanlun\records.json，13,112 条）：
+-- 数据口径（源头 <data-dir>\records.json，13,112 条）：
 --   sh_clause     398 条  = kind='原文' 的记录（no 形如 1.001 … 398.001）
 --   sh_annotation 12,714  = 13,112 − 398，其中
 --                            · 398 条 kind='词解'
@@ -8273,7 +8273,7 @@ kernel 现在多了一个检索入口，查的是智枢的业务数据，不是 
 ## 服务
 
 ```bash
-cd D:\\code\\yunxiao\\zhishu\\search
+cd <repo>\\search
 python run.py
 ```
 
@@ -10307,7 +10307,7 @@ metadata:
 
 **智枢业务数据**：推文、内容、案例、素材、选题、协调任务/决策，跑
 `node scripts/zhishu.mjs "<问句>"`。服务在 `127.0.0.1:8765`，没起来就先启动
-`D:\\code\\yunxiao\\zhishu\\search\\run.py`。结构化统计（曝光、分类、时间）直接写 SQL，
+`<repo>\\search\\run.py`。结构化统计（曝光、分类、时间）直接写 SQL，
 不要绕检索。
 
 ## 协议五 · 决策

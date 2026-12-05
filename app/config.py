@@ -9,10 +9,10 @@ from dotenv import load_dotenv
 
 BASE = Path(__file__).resolve().parent.parent
 # 多实例并存时用 MEM_ENV_FILE 指定各自的 env 文件，避免两个实例共用一份配置串库。
-# 例：MEM_ENV_FILE=D:\code\dsh-zhishu-memory\.env.local-dev（本地开发实例）
+# 例：MEM_ENV_FILE=<repo>\.env.local-dev（本地开发实例）
 # 注意：.env 现在是**可选**的；主配置在 DSH 面板（settings.json），见下面 _setting()。
 #
-# 2026-11-26（第三次编码事故后，定的规矩）：
+# 2026-11-26（第三次编码事故后定的规矩）：
 #   1) 配置文件一律按 utf-8-sig 读。Windows 记事本/PowerShell 写出的 UTF-8 会带 BOM，
 #      按 utf-8 读时第一行键名会变成 "\ufeffMEM_DSN"，于是 MEM_DSN 静默消失、悄悄回退。
 #   2) 回退不许静默：文件里明明声明了核心键却没加载到，直接退出；确需回退要显式

@@ -4,7 +4,7 @@
  *
  * 做法：只写一个「转发壳」指回仓库源码，源码只有一份、跟着 git 走。
  *   ~/.pi/agent/extensions/zhishu-memory-gate/
- *     ├── index.ts     export { default } from "D:/code/dsh-zhishu-memory/plugin/pi/index.ts"
+ *     ├── index.ts     export { default } from "<repo>/plugin/pi/index.ts"
  *     └── package.json { "pi": { "extensions": ["./index.ts"] } }
  *
  * 用法：
@@ -25,7 +25,7 @@ const MANIFEST = join(TARGET_DIR, "package.json");
 
 const shimText = (source) =>
   [
-    "// 由 D:/code/dsh-zhishu-memory/plugin/pi/install.mjs 生成，指向仓库源码，勿手改。",
+    "// 由 plugin/pi/install.mjs 生成，指向仓库源码，勿手改。",
     `export { default } from ${JSON.stringify(source.replace(/\\/g, "/"))};`,
     "",
   ].join("\n");

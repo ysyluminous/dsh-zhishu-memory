@@ -1,4 +1,4 @@
-"""重载 DSH 宿主后 5 分钟内要跑的四条复测（ 2026-11-27 定）。
+"""重载 DSH 宿主后 5 分钟内要跑的四条复测（2026-11-27 定）。
 
 判据（全部真打 HTTP，不读配置文件推断）：
   1. 带 key 打 /gate        → 200
@@ -27,7 +27,7 @@ import urllib.request
 
 BASE_URL = "http://127.0.0.1:41012"
 SETTINGS = pathlib.Path.home() / ".dsh" / "zhishu-memory" / "settings.json"
-AUTH_EVENTS = pathlib.Path("D:/code/dsh-zhishu-memory/logs/auth-events.jsonl")
+AUTH_EVENTS = pathlib.Path(__file__).resolve().parents[1] / "logs" / "auth-events.jsonl"
 
 
 def http(method: str, path: str, body: dict | None = None, key: str = "", client: str = "post-reload-check") -> tuple[int, str]:

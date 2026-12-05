@@ -9,7 +9,7 @@
 而 cmd→python 这条在 41012/41016 上都已稳定跑通。
 
 启动方式（脱离 DSH）：
-  cmd.exe /c cd /d D:\\code\\dsh-zhishu-memory && python tools\\watchdog.py >> logs\\watchdog.out.log 2>&1
+  cmd.exe /c cd /d <repo> && python tools\\watchdog.py >> logs\\watchdog.out.log 2>&1
 """
 from __future__ import annotations
 

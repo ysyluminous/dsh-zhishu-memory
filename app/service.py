@@ -47,7 +47,7 @@ _AUTH_COUNTS: dict[str, int] = {}
 _AUTH_EVIDENCE_COUNTS: dict[str, int] = {}
 _AUTH_DAY = ""
 
-# 鉴权证据只许这三个值（ 2026-11-26 定）：自由串一进来，统计就得靠人肉对。
+# 鉴权证据只许这三个值（2026-11-26 定）：自由串一进来，统计就得靠人肉对。
 #   key     = 带了有效 key，认得出是哪一个调用方
 #   off     = 服务端开关关着（MEM_REQUIRE_KEY=0），请求按默认用户放行
 #   unknown = 认不出（没带 key 但开关开着被拒 / 带错了 key）
@@ -81,7 +81,7 @@ def _auth_bump(kind: str, key_id: str = "", key_name: str = "", evidence: str = 
                 json.dumps(
                     {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind,
                      "auth_evidence": evidence,
-                     # client = 调用方自报的 x-client（ 2026-11-26 要的「来源」栏）；
+                     # client = 调用方自报的 x-client（2026-11-26 要的「来源」栏）；
                      # 没带就是空串，读的人不许拿空串反推「是某个人」。
                      "client": client,
                      "key_id": key_id, "key_name": key_name},
