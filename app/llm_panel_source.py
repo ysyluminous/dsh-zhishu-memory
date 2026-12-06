@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import psycopg
 
-from .config import DEFAULT_USER, MEM_DSN
+from .config import DEFAULT_USER, MEM_DSN, BIND_IN_CONTAINER
 from . import apikey_crypto
 
 _SELECT = """
@@ -61,6 +61,9 @@ def panel_endpoint(user_id: str = ""):
     if not row:
         return None
     base = str(row.get("base_url") or "").rstrip("/")
+    # host.docker.internal 只在容器内可解析；宿主（Windows）上换回 127.0.0.1
+    if "host.docker.internal" in base and not BIND_IN_CONTAINER:
+        base = base.replace("host.docker.internal", "127.0.0.1")
     model = str(row.get("model_id") or "")
     if not base or not model:
         return None
