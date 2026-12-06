@@ -123,6 +123,44 @@ def start(name: str) -> int | None:
         return None
 
 
+def python_procs() -> list[tuple[int, str, float]]:
+    """本机 python 进程：(pid, cmdline, 创建时间戳)。"""
+    out: list[tuple[int, str, float]] = []
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"name='python.exe'\" "
+             "| ForEach-Object { \"$($_.ProcessId)|$($_.CreationDate.ToFileTime())|$($_.CommandLine)\" }"],
+            capture_output=True, text=True, timeout=30)
+        for line in (r.stdout or "").splitlines():
+            parts = line.split("|", 2)
+            if len(parts) == 3 and parts[0].strip().isdigit():
+                try:
+                    out.append((int(parts[0]), parts[2], float(parts[1])))
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+    return out
+
+
+def dedupe(name: str) -> int:
+    """同一组件多于 1 个进程时，保留最新那个，杀掉其余。返回杀掉的个数。"""
+    _cwd, _cmd, _log, needle = COMPONENTS[name]
+    hits = [(pid, ct, cl) for pid, cl, ct in python_procs() if needle in cl]
+    if len(hits) <= 1:
+        return 0
+    hits.sort(key=lambda x: -x[1])          # 新的在前
+    killed = 0
+    for pid, _ct, _cl in hits[1:]:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                       capture_output=True, text=True, timeout=20)
+        killed += 1
+    if killed:
+        wd_log("warn", f"{name} 有 {len(hits)} 个实例，已杀掉 {killed} 个重复进程")
+    return killed
+
+
 def http_ok(url: str, timeout: int = 5) -> bool:
     import urllib.request
     try:

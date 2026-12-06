@@ -19,8 +19,8 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from agent_common import (MEM_REPO, heartbeat, is_running, send_msg, start,  # noqa: E402
-                          wd_log, http_ok, stale_agents)
+from agent_common import (MEM_REPO, dedupe, heartbeat, is_running, send_msg,  # noqa: E402
+                          start, wd_log, http_ok, stale_agents)
 
 KEEPALIVE = ["self_iterate", "agent_loop", "pi_a", "pi_b"]
 _BACKUP_MARKER = MEM_REPO / "logs" / ".last_backup"
@@ -61,8 +61,12 @@ def tick() -> None:
             # 端口通但不是本机 python（异常），仅记录
             wd_log("warn", "5173 有响应但未识别到控制台进程")
 
-    # 2) 其余常驻组件
+    # 2) 其余常驻组件（先去重，再补缺）
     for name in KEEPALIVE:
+        try:
+            dedupe(name)
+        except Exception as e:  # noqa: BLE001
+            wd_log("warn", f"{name} 去重异常：{e}")
         if not is_running(name):
             pid = start(name)
             wd_log("warn", f"{name} 不在，已拉起 pid={pid}")
