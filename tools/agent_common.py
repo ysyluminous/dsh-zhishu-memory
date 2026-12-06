@@ -1,0 +1,173 @@
+"""智能体公共能力：心跳 / 通讯 / 进程保活 / 拉起。
+
+被 tools/watchdog.py 与 tools/pi_agent.py 共用。
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+import psycopg  # noqa: E402
+
+from app.config import MEM_DSN  # noqa: E402
+
+MEM_REPO = _ROOT
+CONSOLE_REPO = pathlib.Path(r"D:\code\github\zhishu-local-ai")
+LOGS = MEM_REPO / "logs"
+LOGS.mkdir(parents=True, exist_ok=True)
+
+# 组件 -> (工作目录, 启动命令, 日志文件, 唯一识别串)
+COMPONENTS: dict[str, tuple[pathlib.Path, list[str], str, str]] = {
+    "console": (CONSOLE_REPO,
+                [str(CONSOLE_REPO / ".venv" / "Scripts" / "python.exe"), "run.py", "--no-browser"],
+                "console.out", "run.py"),
+    "self_iterate": (MEM_REPO,
+                     [sys.executable, "-u", "tools/self_iterate.py", "--all", "--loop",
+                      "--interval", "900", "--max-minutes", "900", "--batches", "1"],
+                     "self_iter.out", "self_iterate.py"),
+    "agent_loop": (MEM_REPO,
+                   [sys.executable, "-u", "tools/agent_loop.py", "--loop", "--interval-sec", "600"],
+                   "agent_loop.out", "agent_loop.py"),
+    "pi_a": (MEM_REPO,
+             [sys.executable, "-u", "tools/pi_agent.py", "--agent-id", "pi-a", "--loop"],
+             "pi_a.out", "--agent-id pi-a"),
+    "pi_b": (MEM_REPO,
+             [sys.executable, "-u", "tools/pi_agent.py", "--agent-id", "pi-b", "--loop"],
+             "pi_b.out", "--agent-id pi-b"),
+}
+
+DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+
+def conn():
+    return psycopg.connect(MEM_DSN, connect_timeout=8)
+
+
+def heartbeat(agent_id: str, status: str = "idle", detail: str = "") -> None:
+    try:
+        with conn() as c:
+            with c.cursor() as cur:
+                cur.execute(
+                    "insert into mem.agent_heartbeat(agent_id,ts,status,detail) values (%s,now(),%s,%s) "
+                    "on conflict (agent_id) do update set ts=now(),status=excluded.status,"
+                    "detail=excluded.detail", (agent_id, status, str(detail)[:300]))
+    except Exception:
+        pass
+
+
+def send_msg(from_agent: str, to_agent: str, msg: str) -> None:
+    try:
+        with conn() as c:
+            with c.cursor() as cur:
+                cur.execute("insert into mem.agent_msg(from_agent,to_agent,msg) values (%s,%s,%s)",
+                            (from_agent, to_agent, str(msg)[:500]))
+    except Exception:
+        pass
+
+
+def wd_log(level: str, msg: str) -> None:
+    print(f"[{time.strftime('%F %T')}] {level} {msg}", flush=True)
+    try:
+        with conn() as c:
+            with c.cursor() as cur:
+                cur.execute("insert into mem.watchdog_log(level,msg) values (%s,%s)",
+                            (level, str(msg)[:500]))
+    except Exception:
+        pass
+
+
+def running_cmdlines() -> str:
+    """本机所有 python 进程的命令行（用于判断组件是否在跑）。"""
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"name='python.exe'\" "
+             "| Select-Object -ExpandProperty CommandLine"],
+            capture_output=True, text=True, timeout=30)
+        return r.stdout or ""
+    except Exception:
+        return ""
+
+
+def is_running(name: str) -> bool:
+    _cwd, _cmd, _log, needle = COMPONENTS[name]
+    cmds = running_cmdlines()
+    if not cmds:
+        return True  # 探测失败时保守认为在跑，避免重复拉起
+    return needle in cmds
+
+
+def start(name: str) -> int | None:
+    cwd, cmd, log, _needle = COMPONENTS[name]
+    try:
+        f = open(LOGS / log, "ab")
+        env = dict(os.environ)
+        if name == "console":
+            # 本机 8080 被 msgchat 占用，本机引擎走 8090
+            env["ZLAI_PORT"] = os.environ.get("ZLAI_PORT", "8090")
+        p = subprocess.Popen(cmd, cwd=str(cwd), stdout=f, stderr=subprocess.STDOUT,
+                             env=env, creationflags=DETACHED, close_fds=True)
+        return p.pid
+    except Exception as e:  # noqa: BLE001
+        wd_log("error", f"拉起 {name} 失败：{type(e).__name__}: {e}")
+        return None
+
+
+def http_ok(url: str, timeout: int = 5) -> bool:
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def stale_agents(mins: int = 12) -> list[str]:
+    """心跳超过 mins 分钟没更新的 pi 智能体。"""
+    try:
+        with conn() as c:
+            with c.cursor() as cur:
+                cur.execute(
+                    "select agent_id from mem.agent_heartbeat "
+                    "where agent_id like 'pi-%' and ts < now() - make_interval(mins => %s) "
+                    "order by ts", (int(mins),))
+                return [r[0] for r in cur.fetchall()]
+    except Exception:
+        return []
+
+
+def claim_task(agent_id: str) -> dict | None:
+    """领一个待办任务（pending，优先指定给自己）。"""
+    try:
+        with conn() as c:
+            with c.cursor() as cur:
+                cur.execute(
+                    "select id,kind,title,body from mem.agent_task "
+                    "where state='pending' and (agent_id='' or agent_id=%s) "
+                    "order by id limit 1 for update skip locked", (agent_id,))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                tid = row[0]
+                cur.execute("update mem.agent_task set state='running',updated_at=now() where id=%s",
+                            (tid,))
+                return {"id": tid, "kind": row[1], "title": row[2], "body": row[3]}
+    except Exception:
+        return None
+
+
+def finish_task(tid: str, state: str, result: str) -> None:
+    try:
+        with conn() as c:
+            with c.cursor() as cur:
+                cur.execute("update mem.agent_task set state=%s,result=%s,updated_at=now() where id=%s",
+                            (state, str(result)[:4000], tid))
+    except Exception:
+        pass
