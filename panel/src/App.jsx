@@ -37,6 +37,7 @@ import Flows from './pages/Flows';
 import Schedule from './pages/Schedule';
 import AgentOrch from './pages/AgentOrch';
 import AgentJobs from './pages/AgentJobs';
+import AgentCalls from './pages/AgentCalls';
 import ItemsDocs from './pages/ItemsDocs';
 import Org from './pages/Org';
 import SkillLibrary from './pages/SkillLibrary';
@@ -75,6 +76,7 @@ const PAGES = [
   { key: 'itemsdocs', icon: <FolderOpenOutlined />, label: '事项/文档', el: <ItemsDocs /> },
   { key: 'org', icon: <BankOutlined />, label: '组织与模型', el: <Org /> },
   { key: 'agentjobs', icon: <RobotOutlined />, label: '智能体队列', el: <AgentJobs /> },
+  { key: 'agentcalls', icon: <RobotOutlined />, label: '业务日志', el: <AgentCalls /> },
   { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
 ];
 

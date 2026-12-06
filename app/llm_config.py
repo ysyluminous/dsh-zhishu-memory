@@ -226,6 +226,10 @@ def call_json(endpoint: Endpoint, system: str, user: str,
             "max_tokens": mt,
             "response_format": {"type": "json_object"},
         }
+        # 供应商级附加体（如 Strata 的 chat_template_kwargs.enable_thinking=false）
+        extra_body = (endpoint.extra or {}).get("body")
+        if isinstance(extra_body, dict) and extra_body:
+            body.update(extra_body)
         headers = {"Content-Type": "application/json"}
         if endpoint.key:
             headers["Authorization"] = f"Bearer {endpoint.key}"

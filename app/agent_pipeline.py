@@ -236,8 +236,13 @@ def _endpoint():
     return llm_config.get_endpoint() or llm_config.local_strata_endpoint()
 
 
-def _call_llm_json(system: str, user: str, max_tokens: int) -> dict:
-    """调模型并解析 JSON；不带 response_format（实测 1.5B 会 502），靠 parse_json_loose。"""
+def _call_llm_json(system: str, user: str, max_tokens: int, session: str = "") -> tuple[dict, dict]:
+    """调模型并解析 JSON；不带 response_format（实测小模型会 502），靠 parse_json_loose。
+
+    返回 (obj, meta)：meta 带 prompt/response/tokens/latency，供业务日志落库。
+    供应商级附加体（如 Strata 的 chat_template_kwargs.enable_thinking=false）从
+    endpoint.extra['body'] 合并。
+    """
     ep = _endpoint()
     if not ep:
         raise RuntimeError("无可用 LLM 端点")
@@ -248,18 +253,68 @@ def _call_llm_json(system: str, user: str, max_tokens: int) -> dict:
         "temperature": 0.2,
         "max_tokens": max_tokens,
     }
+    extra_body = (ep.extra or {}).get("body")
+    if isinstance(extra_body, dict) and extra_body:
+        body.update(extra_body)
     headers = {"Content-Type": "application/json"}
     if ep.key:
         headers["Authorization"] = f"Bearer {ep.key}"
+    # 便于上游（如 zhishu-local-ai 控制台）按 session 归属并自行计时
+    t0 = time.time()
+    if session:
+        headers["x-session"] = session[:80]
+        headers["x-started-at"] = str(t0)
     req = urllib.request.Request(ep.chat_url(), data=json.dumps(body).encode(),
                                  headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=180) as r:
-        payload = json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            raw = r.read().decode()
+        latency = round((time.time() - t0) * 1000, 1)
+        payload = json.loads(raw)
+    except Exception as e:  # noqa: BLE001
+        _log_call({"id": "", "user_id": DEFAULT_USER},
+                  {"model": ep.model, "base_url": ep.base, "prompt": user, "system": system,
+                   "response": "", "latency_ms": round((time.time() - t0) * 1000, 1),
+                   "ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"})
+        raise
     text = ((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     obj = llm_config.parse_json_loose(text)
+    u = payload.get("usage") or {}
+    pd = u.get("prompt_tokens_details") or {}
+    cd = u.get("completion_tokens_details") or {}
+    meta = {
+        "model": ep.model, "base_url": ep.base, "prompt": user, "system": system,
+        "response": text, "prompt_tokens": u.get("prompt_tokens"),
+        "completion_tokens": u.get("completion_tokens"),
+        "cached_tokens": pd.get("cached_tokens"),
+        "reasoning_tokens": cd.get("reasoning_tokens"),
+        "latency_ms": latency, "ok": bool(obj),
+        "error": "" if obj else "模型输出非合法 JSON",
+    }
     if not obj:
         raise RuntimeError("模型输出非合法 JSON")
-    return obj
+    return obj, meta
+
+
+def _log_call(job: dict, meta: dict, phase: str = "planner") -> None:
+    """业务日志落库（mem.agent_llm_call）；失败不阻塞管线。"""
+    try:
+        _exec(
+            """insert into mem.agent_llm_call
+                 (id,job_id,user_id,phase,model,base_url,prompt,response,
+                  prompt_tokens,completion_tokens,cached_tokens,reasoning_tokens,
+                  latency_ms,ok,error)
+               values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            ("alc-" + _sha(f"{job.get('id')}|{time.time()}|{meta.get('prompt','')[:80]}")[:20],
+             job.get("id") or "", job.get("user_id") or DEFAULT_USER, phase,
+             str(meta.get("model") or "")[:200], str(meta.get("base_url") or "")[:300],
+             str(meta.get("prompt") or "")[:20000], str(meta.get("response") or "")[:20000],
+             meta.get("prompt_tokens"), meta.get("completion_tokens"),
+             meta.get("cached_tokens"), meta.get("reasoning_tokens"),
+             meta.get("latency_ms"), bool(meta.get("ok")), str(meta.get("error") or "")[:300]),
+        )
+    except Exception:
+        pass
 
 
 def build_planner_prompt(item: dict, content: str, candidates: list[dict]) -> str:
@@ -299,11 +354,13 @@ def clean_steps(obj: dict) -> list[dict]:
 
 
 def plan(item: dict, content: str) -> dict:
-    """LLM 自主规划；返回 {steps, reasoning, tokens}。"""
+    """LLM 自主规划；返回 {steps, reasoning, tokens}，并把这次调用写进业务日志。"""
     candidates = registry_candidates(item.get("source_type") or "")
     prompt = build_planner_prompt(item, content, candidates)
     max_tokens = int(pipeline_config.get("per_job_token_limit") or 8000)
-    obj = _call_llm_json(_PLANNER_SYSTEM, prompt, max_tokens)
+    obj, meta = _call_llm_json(_PLANNER_SYSTEM, prompt, max_tokens,
+                               session=f"mem:{item.get('id') or ''}")
+    _log_call(item, meta, phase="planner")
     return {"steps": clean_steps(obj), "reasoning": str(obj.get("reasoning") or "")[:500],
             "tokens": (len(prompt) + len(json.dumps(obj, ensure_ascii=False))) // 4}
 

@@ -81,38 +81,39 @@ def vendor_save(body: dict[str, Any], user_id: str | None = None) -> dict[str, A
     order = int((body or {}).get("priority_order") or 100)
     new_key = str((body or {}).get("api_key") or "").strip()
     new_enc = apikey_crypto.encrypt(new_key) if new_key else ""
+    meta = json.dumps((body or {}).get("meta") or {}, ensure_ascii=False)
     _upsert_vendor(vid, body, uid, key[:60], base[:300], name[:120], auth[:20],
-                   is_free, order, status, new_enc)
+                   is_free, order, status, new_enc, meta)
     row = (_rows("select id from mem.llm_vendor where user_id=%s and vendor_key=%s", (uid, key[:60])) or [None])[0]
     return vendor_get((row or {}).get("id"), uid) if row else {"ok": True, "id": vid}
 
 
 def _upsert_vendor(vid: str, body: dict[str, Any], uid: str, key: str, base: str,
                    name: str, auth: str, is_free: bool, order: int, status: str,
-                   new_enc: str) -> None:
+                   new_enc: str, meta: str = "{}") -> None:
     """幂等写入：有密钥才更新 api_key_enc（避免清空）；明文列 api_key 一律置空。"""
     if new_enc:
         _exec(
             """insert into mem.llm_vendor
                  (id,user_id,vendor_key,name,base_url,auth_style,api_key,api_key_enc,
-                  is_free,priority_order,status)
-               values (%s,%s,%s,%s,%s,%s,'',%s,%s,%s,%s)
+                  is_free,priority_order,status,meta)
+               values (%s,%s,%s,%s,%s,%s,'',%s,%s,%s,%s,%s)
                on conflict (user_id, vendor_key) do update set name=excluded.name,
                  base_url=excluded.base_url, auth_style=excluded.auth_style,
                  api_key='', api_key_enc=excluded.api_key_enc,
                  is_free=excluded.is_free, priority_order=excluded.priority_order,
-                 status=excluded.status, updated_at=now()""",
-            (vid, uid, key, name, base, auth, new_enc, is_free, order, status))
+                 status=excluded.status, meta=excluded.meta, updated_at=now()""",
+            (vid, uid, key, name, base, auth, new_enc, is_free, order, status, meta))
     else:
         _exec(
             """insert into mem.llm_vendor
-                 (id,user_id,vendor_key,name,base_url,auth_style,is_free,priority_order,status)
-               values (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                 (id,user_id,vendor_key,name,base_url,auth_style,is_free,priority_order,status,meta)
+               values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                on conflict (user_id, vendor_key) do update set name=excluded.name,
                  base_url=excluded.base_url, auth_style=excluded.auth_style,
                  is_free=excluded.is_free, priority_order=excluded.priority_order,
-                 status=excluded.status, updated_at=now()""",
-            (vid, uid, key, name, base, auth, is_free, order, status))
+                 status=excluded.status, meta=excluded.meta, updated_at=now()""",
+            (vid, uid, key, name, base, auth, is_free, order, status, meta))
 
 
 def vendor_get(vendor_id: str | None = None, user_id: str | None = None) -> dict[str, Any]:

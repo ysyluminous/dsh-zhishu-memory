@@ -25,7 +25,8 @@ _SELECT = """
            v.vendor_key    as vendor_key,
            v.base_url      as base_url,
            v.auth_style    as auth_style,
-           v.api_key_enc   as api_key_enc
+           v.api_key_enc   as api_key_enc,
+           v.meta          as meta
       from mem.llm_model m
       join mem.llm_vendor v on v.id = m.vendor_id
      where m.user_id = %s and m.enabled and v.status = 'active'
@@ -66,15 +67,20 @@ def panel_endpoint(user_id: str = ""):
     from .llm_config import Endpoint  # 延迟导入，避免循环依赖
 
     max_out = int(row.get("max_output") or 0)
+    # 供应商可声明附加请求体（如 Strata 关思考）；缺失则不附加。
+    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    extra = {
+        "model_pk": row.get("model_pk"),
+        "vendor_id": row.get("vendor_id"),
+        "auth_style": row.get("auth_style") or "bearer",
+    }
+    if isinstance(meta.get("body"), dict):
+        extra["body"] = meta["body"]
     return Endpoint(
         base=base,
         model=model,
         key=apikey_crypto.decrypt(str(row.get("api_key_enc") or "")),
         max_tokens=max_out or 3000,
         source=f"panel:{row.get('vendor_key') or ''}",
-        extra={
-            "model_pk": row.get("model_pk"),
-            "vendor_id": row.get("vendor_id"),
-            "auth_style": row.get("auth_style") or "bearer",
-        },
+        extra=extra,
     )

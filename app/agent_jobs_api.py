@@ -123,6 +123,53 @@ def takeover(job_id: str, user_id: str = "") -> dict:
                 fail_msg="转人工接管")
 
 
+def list_calls(user_id: str = "", job_id: str = "", limit: int = 100) -> dict:
+    uid = user_id or DEFAULT_USER
+    sql = ("select id,job_id,phase,at,model,base_url,left(prompt,300) as prompt_head,"
+           "left(response,300) as response_head,prompt_tokens,completion_tokens,cached_tokens,"
+           "reasoning_tokens,latency_ms,ok,error from mem.agent_llm_call where user_id=%s")
+    params: list[Any] = [uid]
+    if job_id:
+        sql += " and job_id=%s"
+        params.append(job_id)
+    sql += " order by at desc limit %s"
+    params.append(max(1, min(int(limit), 300)))
+    return {"ok": True, "calls": _rows(sql, tuple(params))}
+
+
+def call_detail(call_id: str, user_id: str = "") -> dict:
+    uid = user_id or DEFAULT_USER
+    rows = _rows("select * from mem.agent_llm_call where id=%s and user_id=%s", (call_id, uid))
+    if not rows:
+        return {"ok": False, "error": "记录不存在"}
+    return {"ok": True, "call": rows[0]}
+
+
+def call_stats(user_id: str = "") -> dict:
+    uid = user_id or DEFAULT_USER
+    row = _rows(
+        "select count(*) as n, coalesce(avg(latency_ms),0) as avg_ms, "
+        "coalesce(sum(prompt_tokens),0) as tin, coalesce(sum(completion_tokens),0) as tout, "
+        "coalesce(sum(cached_tokens),0) as cached, "
+        "coalesce(count(*) filter (where ok),0) as okn "
+        "from mem.agent_llm_call where user_id=%s", (uid,))[0]
+    n = int(row["n"] or 0)
+    by_model = _rows(
+        "select model, count(*) as n, round(avg(latency_ms)::numeric,1) as avg_ms "
+        "from mem.agent_llm_call where user_id=%s group by 1 order by 2 desc", (uid,))
+    return {
+        "ok": True, "total": n, "ok_rate": round(int(row["okn"]) / n, 4) if n else 0.0,
+        "avg_latency_ms": round(float(row["avg_ms"] or 0), 1),
+        "tokens_in": int(row["tin"] or 0), "tokens_out": int(row["tout"] or 0),
+        "cached_tokens": int(row["cached"] or 0), "by_model": by_model,
+        "defs": {
+            "ok_rate": "ok / 全部调用",
+            "avg_latency_ms": "平均响应耗时（含首 token 前）",
+            "cached_tokens": "命中缓存的 token 合计（省 input 成本）",
+        },
+    }
+
+
 def register_agent_jobs(mcp) -> None:  # noqa: ANN001
     def _uid(request: Request) -> str:
         return str(getattr(request.state, "user", None) or request.query_params.get("user") or DEFAULT_USER)
@@ -153,3 +200,21 @@ def register_agent_jobs(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/agent/job/retry", methods=["POST"])(_post(retry))
     mcp.custom_route("/console/api/agent/job/skip", methods=["POST"])(_post(skip))
     mcp.custom_route("/console/api/agent/job/takeover", methods=["POST"])(_post(takeover))
+
+    async def calls(request: Request) -> JSONResponse:
+        jid = (request.query_params.get("job_id") or "").strip()
+        try:
+            lim = int(request.query_params.get("limit", "100"))
+        except ValueError:
+            lim = 100
+        return JSONResponse(list_calls(_uid(request), jid, lim))
+
+    async def call(request: Request) -> JSONResponse:
+        return JSONResponse(call_detail(request.query_params.get("id") or "", _uid(request)))
+
+    async def callstats(request: Request) -> JSONResponse:
+        return JSONResponse(call_stats(_uid(request)))
+
+    mcp.custom_route("/console/api/agent/calls", methods=["GET"])(calls)
+    mcp.custom_route("/console/api/agent/call", methods=["GET"])(call)
+    mcp.custom_route("/console/api/agent/callstats", methods=["GET"])(callstats)
