@@ -8,7 +8,9 @@ token 花在 reasoning 上，输出被截断成非法 JSON。
 解析顺序（先具体后通用，都不命中就返回 None，调用方必须能退回规则档）：
     1. 显式传参（脚本 --base/--model）
     2. 环境变量 LLM_BASE_URL / LLM_MODEL / LLM_API_KEY
-    3. `data/models/registry.json` 里 role=default 的那条（面板「模型服务台」写这里）
+    3. 面板默认端点（mem.llm_vendor / mem.llm_model 里 is_default 的那条，A1）
+    4. `data/models/registry.json` 里 role=default 的那条（旧「模型服务台」路径，保留兼容）
+    5. 调用方自行退回本地 Strata（`local_strata_endpoint()`）
 
 硬约束（都是踩过的坑，写死在代码里不给出错的余地）：
     - `max_tokens` 默认 3000。小模型 reasoning 会吃掉大半预算，给 1200 必截断。
@@ -109,7 +111,16 @@ def get_endpoint(base: str = "", model: str = "", key: str = "",
             source="env",
         )
 
-    # 3. 注册表
+    # 3. 面板默认端点（mem.llm_vendor / mem.llm_model，A1）
+    try:
+        from . import llm_panel_source
+        ep = llm_panel_source.panel_endpoint()
+        if ep is not None and ep.configured:
+            return ep
+    except Exception:
+        pass  # 面板源不可用不阻塞旧路径
+
+    # 4. 注册表（旧路径，兼容保留）
     row = _pick_from_registry(role)
     if row.get("baseUrl") and row.get("model"):
         return Endpoint(
@@ -248,11 +259,28 @@ def status() -> dict:
     env_ep = get_endpoint()
     local = local_strata_endpoint()
     reg = _pick_from_registry("default")
+    try:
+        from . import llm_panel_source
+        panel_row = llm_panel_source.find_default_model()
+    except Exception:
+        panel_row = None
     return {
         "env": env_ep.masked() if env_ep else None,
+        "panel": (f"{panel_row.get('vendor_key')}/{panel_row.get('model_id')}"
+                  if panel_row else None),
         "registry": reg.get("id") if reg else None,
         "local": local.masked() if local else None,
         "env_keys": [k for k in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY") if os.getenv(k)],
         "registry_path": str(REGISTRY_PATH),
         "registry_exists": REGISTRY_PATH.exists(),
+        "apikey_key": apikey_key_status(),
     }
+
+
+def apikey_key_status() -> dict:
+    """加密主密钥状态（排障用；不含任何密钥本体）。"""
+    try:
+        from . import apikey_crypto
+        return apikey_crypto.key_status()
+    except Exception as exc:  # noqa: BLE001
+        return {"source": "error", "error": type(exc).__name__}

@@ -1,0 +1,80 @@
+"""从面板配置（mem.llm_vendor / mem.llm_model）读取默认端点。
+
+消费链（A1）：面板「组织与模型」把某个模型设为**默认** → `llm_config.get_endpoint()`
+取到它 → curator / growth_llm / 未来的 Agentic 管线都用同一个端点。
+
+只读，不写库；密钥解密后只在进程内存，不落日志、不落响应。
+选择口径：`is_default=true` 且 `enabled` 且供应商 `status=active`；
+没有默认时回退到「启用 + 免费优先 + 排序升序」的第一条（与派单口径一致）。
+"""
+from __future__ import annotations
+
+import psycopg
+
+from .config import DEFAULT_USER, MEM_DSN
+from . import apikey_crypto
+
+_SELECT = """
+    select m.id            as model_pk,
+           m.model_id      as model_id,
+           m.context_len   as context_len,
+           m.max_output    as max_output,
+           m.priority_order as priority_order,
+           m.is_free       as is_free,
+           v.id            as vendor_id,
+           v.vendor_key    as vendor_key,
+           v.base_url      as base_url,
+           v.auth_style    as auth_style,
+           v.api_key_enc   as api_key_enc
+      from mem.llm_model m
+      join mem.llm_vendor v on v.id = m.vendor_id
+     where m.user_id = %s and m.enabled and v.status = 'active'
+"""
+
+
+def _rows(sql: str, params: tuple) -> list[dict]:
+    with psycopg.connect(MEM_DSN, connect_timeout=8) as c:
+        with c.cursor() as cur:
+            cur.execute(sql, params)
+            cols = [d.name for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def find_default_model(user_id: str = "") -> dict | None:
+    uid = user_id or DEFAULT_USER
+    rows = _rows(
+        _SELECT + " and m.is_default order by m.priority_order, m.is_free desc, m.model_id limit 1",
+        (uid,),
+    )
+    if not rows:
+        rows = _rows(
+            _SELECT + " order by m.is_free desc, m.priority_order, m.model_id limit 1",
+            (uid,),
+        )
+    return rows[0] if rows else None
+
+
+def panel_endpoint(user_id: str = ""):
+    """返回 llm_config.Endpoint 或 None（没配/没启用时）。"""
+    row = find_default_model(user_id)
+    if not row:
+        return None
+    base = str(row.get("base_url") or "").rstrip("/")
+    model = str(row.get("model_id") or "")
+    if not base or not model:
+        return None
+    from .llm_config import Endpoint  # 延迟导入，避免循环依赖
+
+    max_out = int(row.get("max_output") or 0)
+    return Endpoint(
+        base=base,
+        model=model,
+        key=apikey_crypto.decrypt(str(row.get("api_key_enc") or "")),
+        max_tokens=max_out or 3000,
+        source=f"panel:{row.get('vendor_key') or ''}",
+        extra={
+            "model_pk": row.get("model_pk"),
+            "vendor_id": row.get("vendor_id"),
+            "auth_style": row.get("auth_style") or "bearer",
+        },
+    )

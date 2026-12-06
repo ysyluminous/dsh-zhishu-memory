@@ -26,7 +26,11 @@ from typing import Any
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 _REGISTRY = DATA_DIR / "observations" / "project-reads.json"
 # 这些规范文件在 zhishu 主仓里；memory-mcp 只是服务的家，默认指回首仓根。
-ZHS_ROOT = pathlib.Path(os.environ["ZHS_ROOT"])  # 业务主仓根：必须显式指定，仓库不内置本机路径
+# 业务主仓根：必须显式指定，仓库不内置本机路径（安全提交 7c397dc 去掉了默认路径）。
+# 但「没配」不该让整个服务起不来——2026-12-05 重建镜像时实测：compose 未设 ZHS_ROOT，
+# 旧镜像里还有默认路径、新镜像严格取env → 容器 crash-loop。这里退化为「未配置」，
+# 命中时只推「未配置」而不是崩进程。
+ZHS_ROOT = pathlib.Path(os.environ.get("ZHS_ROOT") or "")
 BLOCK_MAX_CHARS = 700
 
 _DEFAULT = [
@@ -81,6 +85,10 @@ def match(query: str) -> dict[str, Any]:
     q = (query or "").lower()
     if not q:
         return {"matched": False, "project": "", "hits": [], "reads": [], "block": ""}
+    if not str(ZHS_ROOT):
+        # 未配置业务主仓根：不猜路径、不推不存在的文件，直接跳过这一层。
+        return {"matched": False, "project": "", "hits": [], "reads": [], "block": "",
+                "reason": "ZHS_ROOT 未配置"}
     for item in _registry():
         proj_hits = [w for w in item.get("project_words") or [] if w.lower() in q]
         proj_hits += [w for w in item.get("path_prefixes") or [] if w.lower() in q]

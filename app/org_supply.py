@@ -5,7 +5,8 @@
   - mem.org_post / mem.org_post_holder 岗位与任职切换（今天 Strata+OpenCode，后天 pi…全程留痕）
 派单选模型沿用同一套口径：enabled + free 优先 + priority_order 升序；429 限流由调度方顺延下一档。
 
-安全：api_key 明文入库（MVP），**所有出口一律掩码**（mask_key），日志不回显。
+安全（2026-12-05 A1 起）：api_key **加密入库**（mem.llm_vendor.api_key_enc，
+见 apikey_crypto），明文列 api_key 迁移后置空；所有出口一律掩码，日志不回显。
 路由同 collab：/console/api/* 由 ConsoleAuthMiddleware 统一鉴权。
 """
 
@@ -24,6 +25,7 @@ from .json_out import SafeJSONResponse as JSONResponse  # datetime/Decimal 原�
 from .config import DEFAULT_USER
 from .console import _rows
 from .task_board import _exec
+from . import apikey_crypto
 
 log = logging.getLogger("dsh-zhishu-memory.org_supply")
 
@@ -40,14 +42,26 @@ def mask_key(key: str) -> str:
     return f"{k[:3]}****{k[-4:]}"
 
 
+def _key_mask(enc: str, legacy: str) -> str:
+    """给面板用的稳定掩码；解密失败也只报「已配置」，绝不外显本体。"""
+    plain = apikey_crypto.decrypt(enc or "") or (legacy or "")
+    return mask_key(plain) or ("已配置" if (enc or legacy) else "未配置")
+
+
 def vendor_list(user_id: str | None = None) -> dict[str, Any]:
     uid = user_id or DEFAULT_USER
     rows = _rows(
         "select id,user_id,vendor_key,name,base_url,auth_style,is_free,priority_order,status,"
-        "last_sync_at,last_error,meta,api_key from mem.llm_vendor where user_id=%s order by priority_order,id",
+        "last_sync_at,last_error,meta,coalesce(api_key_enc,'') as api_key_enc,"
+        "coalesce(api_key,'') as api_key_legacy from mem.llm_vendor "
+        "where user_id=%s order by priority_order,id",
         (uid,))
     for r in rows:
-        r["api_key_mask"] = mask_key(str(r.pop("api_key") or ""))
+        enc = str(r.pop("api_key_enc") or "")
+        legacy = str(r.pop("api_key_legacy") or "")
+        r["has_key"] = bool(enc or legacy)
+        r["key_encrypted"] = apikey_crypto.is_encrypted(enc)
+        r["api_key_mask"] = _key_mask(enc, legacy)
     return {"ok": True, "vendors": rows}
 
 
@@ -66,26 +80,29 @@ def vendor_save(body: dict[str, Any], user_id: str | None = None) -> dict[str, A
     is_free = bool((body or {}).get("is_free"))
     order = int((body or {}).get("priority_order") or 100)
     new_key = str((body or {}).get("api_key") or "").strip()
+    new_enc = apikey_crypto.encrypt(new_key) if new_key else ""
     _upsert_vendor(vid, body, uid, key[:60], base[:300], name[:120], auth[:20],
-                   is_free, order, status, new_key)
+                   is_free, order, status, new_enc)
     row = (_rows("select id from mem.llm_vendor where user_id=%s and vendor_key=%s", (uid, key[:60])) or [None])[0]
     return vendor_get((row or {}).get("id"), uid) if row else {"ok": True, "id": vid}
 
 
 def _upsert_vendor(vid: str, body: dict[str, Any], uid: str, key: str, base: str,
                    name: str, auth: str, is_free: bool, order: int, status: str,
-                   new_key: str) -> None:
-    """幂等写入：有 key 才更新 api_key（避免清空）。"""
-    if new_key:
+                   new_enc: str) -> None:
+    """幂等写入：有密钥才更新 api_key_enc（避免清空）；明文列 api_key 一律置空。"""
+    if new_enc:
         _exec(
             """insert into mem.llm_vendor
-                 (id,user_id,vendor_key,name,base_url,auth_style,api_key,is_free,priority_order,status)
-               values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                 (id,user_id,vendor_key,name,base_url,auth_style,api_key,api_key_enc,
+                  is_free,priority_order,status)
+               values (%s,%s,%s,%s,%s,%s,'',%s,%s,%s,%s)
                on conflict (user_id, vendor_key) do update set name=excluded.name,
-                 base_url=excluded.base_url, auth_style=excluded.auth_style, api_key=excluded.api_key,
+                 base_url=excluded.base_url, auth_style=excluded.auth_style,
+                 api_key='', api_key_enc=excluded.api_key_enc,
                  is_free=excluded.is_free, priority_order=excluded.priority_order,
                  status=excluded.status, updated_at=now()""",
-            (vid, uid, key, name, base, auth, new_key, is_free, order, status))
+            (vid, uid, key, name, base, auth, new_enc, is_free, order, status))
     else:
         _exec(
             """insert into mem.llm_vendor
@@ -103,11 +120,16 @@ def vendor_get(vendor_id: str | None = None, user_id: str | None = None) -> dict
     row = None
     if vendor_id:
         row = (_rows("select id,user_id,vendor_key,name,base_url,auth_style,is_free,priority_order,"
-                     "status,last_sync_at,last_error,meta,api_key from mem.llm_vendor where id=%s and user_id=%s",
+                     "status,last_sync_at,last_error,meta,coalesce(api_key_enc,'') as api_key_enc,"
+                     "coalesce(api_key,'') as api_key_legacy from mem.llm_vendor where id=%s and user_id=%s",
                      (vendor_id, uid)) or [None])[0]
     if not row:
         raise ValueError("供应商不存在")
-    row["api_key_mask"] = mask_key(str(row.pop("api_key") or ""))
+    enc = str(row.pop("api_key_enc") or "")
+    legacy = str(row.pop("api_key_legacy") or "")
+    row["has_key"] = bool(enc or legacy)
+    row["key_encrypted"] = apikey_crypto.is_encrypted(enc)
+    row["api_key_mask"] = _key_mask(enc, legacy)
     return {"ok": True, **row}
 
 
@@ -137,7 +159,9 @@ def vendor_sync(vendor_id: str, user_id: str | None = None) -> dict[str, Any]:
     if not v:
         raise ValueError("供应商不存在")
     try:
-        items = _fetch_models(str(v["base_url"]), str(v.get("api_key") or ""), str(v.get("auth_style") or "bearer"))
+        items = _fetch_models(str(v["base_url"]),
+                              apikey_crypto.decrypt(str(v.get("api_key_enc") or "") or ""),
+                              str(v.get("auth_style") or "bearer"))
     except Exception as e:  # noqa: BLE001
         _exec("update mem.llm_vendor set status='error', last_error=%s, updated_at=now() where id=%s",
               (str(e)[:300], vendor_id))
@@ -167,6 +191,47 @@ def vendor_sync(vendor_id: str, user_id: str | None = None) -> dict[str, Any]:
     return {"ok": True, "synced": len(items), "free": free}
 
 
+def vendor_test(vendor_id: str, user_id: str | None = None) -> dict[str, Any]:
+    """连通性测试：用该供应商的密钥发一个最小 chat completion。
+
+    只回延迟 / 模型 / 回复片段或错误类型，**绝不回显密钥**。
+    """
+    import json as _json
+    import time
+    import urllib.error
+    import urllib.request
+
+    uid = user_id or DEFAULT_USER
+    v = (_rows("select * from mem.llm_vendor where id=%s and user_id=%s", (vendor_id, uid)) or [None])[0]
+    if not v:
+        raise ValueError("供应商不存在")
+    key = apikey_crypto.decrypt(str(v.get("api_key_enc") or ""))
+    if not key:
+        raise ValueError("该供应商未配置密钥")
+    m = (_rows("select model_id from mem.llm_model where vendor_id=%s and user_id=%s "
+               "order by is_free desc, priority_order limit 1", (vendor_id, uid)) or [None])[0]
+    model = str((m or {}).get("model_id") or "")
+    if not model:
+        raise ValueError("该供应商还没有同步模型，请先「同步模型」")
+    url = str(v["base_url"]).rstrip("/") + "/chat/completions"
+    body = {"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8}
+    headers = {"Content-Type": "application/json"}
+    if str(v.get("auth_style") or "bearer") == "header":
+        headers["x-api-key"] = key
+    else:
+        headers["Authorization"] = f"Bearer {key}"
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, data=_json.dumps(body).encode(), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            payload = _json.loads(r.read().decode())
+        latency = round((time.time() - t0) * 1000)
+        content = ((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        return {"ok": True, "latency_ms": latency, "model": model, "reply": content[:80]}
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        return {"ok": False, "model": model, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+
+
 def model_list(vendor_id: str = "", user_id: str | None = None) -> dict[str, Any]:
     uid = user_id or DEFAULT_USER
     sql = ("select m.*, v.vendor_key from mem.llm_model m join mem.llm_vendor v on v.id=m.vendor_id "
@@ -190,7 +255,7 @@ def model_save(body: dict[str, Any], user_id: str | None = None) -> dict[str, An
         if col in (body or {}):
             sets.append(f"{col}=%s")
             vals.append(cast((body or {})[col]))
-    for col in ("is_free", "is_preferred", "enabled"):
+    for col in ("is_free", "is_preferred", "is_default", "enabled"):
         if col in (body or {}):
             sets.append(f"{col}=%s")
             vals.append(bool((body or {})[col]))
@@ -201,6 +266,9 @@ def model_save(body: dict[str, Any], user_id: str | None = None) -> dict[str, An
         return {"ok": True}
     vals.extend([mid, uid])
     _exec(f"update mem.llm_model set {','.join(sets)}, updated_at=now() where id=%s and user_id=%s", tuple(vals))
+    # 默认端点唯一：设某模型为默认时，清掉同用户其他模型的 is_default
+    if bool((body or {}).get("is_default")):
+        _exec("update mem.llm_model set is_default=false where user_id=%s and id<>%s", (uid, mid))
     return {"ok": True}
 
 
@@ -316,6 +384,13 @@ def register_org_supply(mcp) -> None:  # noqa: ANN001
         b = await _body(request)
         return JSONResponse(vendor_sync(str(b.get("id") or ""), _uid(request)))
 
+    async def org_vendor_test(request: Request) -> JSONResponse:
+        b = await _body(request)
+        try:
+            return JSONResponse(vendor_test(str(b.get("id") or ""), _uid(request)))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)})
+
     async def org_models(request: Request) -> JSONResponse:
         return JSONResponse(model_list(request.query_params.get("vendor_id") or "", _uid(request)))
 
@@ -350,6 +425,7 @@ def register_org_supply(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/org/vendor/save", methods=["POST"])(org_vendor_save)
     mcp.custom_route("/console/api/org/vendor/delete", methods=["POST"])(org_vendor_delete)
     mcp.custom_route("/console/api/org/vendor/sync", methods=["POST"])(org_vendor_sync)
+    mcp.custom_route("/console/api/org/vendor/test", methods=["POST"])(org_vendor_test)
     mcp.custom_route("/console/api/org/models", methods=["GET"])(org_models)
     mcp.custom_route("/console/api/org/model/save", methods=["POST"])(org_model_save)
     mcp.custom_route("/console/api/org/model/delete", methods=["POST"])(org_model_delete)

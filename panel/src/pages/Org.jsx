@@ -65,6 +65,16 @@ export default function Org() {
     if (v) await doSync(v.id);
   }
 
+  async function doTest(id) {
+    setBusy(true);
+    try {
+      const r = await api.orgVendorTest({ id });
+      if (r.ok) message.success(`连通正常：${r.model}，${r.latency_ms}ms，回复「${r.reply || '—'}」`);
+      else message.error(`连通失败：${r.error || '未知错误'}`);
+      await vendors.reload();
+    } catch (e) { message.error(String(e.message || e)); } finally { setBusy(false); }
+  }
+
   async function switchHolder(postId) {
     if (!swForm.roster_id || !swForm.provider_desc) { message.warning('选担任 AI 并写明通道'); return; }
     setBusy(true);
@@ -90,7 +100,7 @@ export default function Org() {
     { title: '供应商', render: (_, r) => <Text strong>{r.name}</Text>, key: 'name' },
     { title: 'key', dataIndex: 'vendor_key' },
     { title: 'base_url', dataIndex: 'base_url', ellipsis: true },
-    { title: '密钥', render: (_, r) => <Tag>{r.api_key_mask || '未配置'}</Tag> },
+    { title: '密钥', render: (_, r) => <Tag color={r.key_encrypted ? 'green' : 'orange'}>{r.api_key_mask || '未配置'}</Tag> },
     { title: '状态', render: (_, r) => <Tag color={r.status === 'active' ? 'green' : 'red'}>{r.status}</Tag> },
     { title: '同步', render: (_, r) => r.last_sync_at ? <Text type="secondary">{new Date(r.last_sync_at).toLocaleString('zh-CN')}</Text> : <Text type="secondary">未同步</Text> },
     {
@@ -99,6 +109,7 @@ export default function Org() {
         <Space>
           <Button size="small" onClick={() => setVendorEd({ ...r, api_key: '' })}>编辑</Button>
           <Button size="small" loading={busy} onClick={() => doSync(r.id)}>同步模型</Button>
+          <Button size="small" loading={busy} onClick={() => doTest(r.id)}>测连通</Button>
           <Popconfirm title="删除供应商及其全部模型？" onConfirm={async () => { await api.orgVendorDelete({ id: r.id }); await vendors.reload(); await models.reload(); }}>
             <Button size="small" danger>删</Button>
           </Popconfirm>
@@ -118,7 +129,11 @@ export default function Org() {
       render: (v, r) => <Switch size="small" checked={!!v} onChange={async (c) => { await api.orgModelSave({ id: r.id, is_free: c }); await models.reload(); }} />,
     },
     {
-      title: '优先', dataIndex: 'is_preferred', width: 70,
+      title: '默认', dataIndex: 'is_default', width: 70,
+      render: (v, r) => <Switch size="small" checked={!!v} onChange={async (c) => { await api.orgModelSave({ id: r.id, is_default: c }); await models.reload(); }} />,
+    },
+    {
+      title: '优先(派单)', dataIndex: 'is_preferred', width: 90,
       render: (v, r) => <Switch size="small" checked={!!v} onChange={async (c) => { await api.orgModelSave({ id: r.id, is_preferred: c }); await models.reload(); }} />,
     },
     {
@@ -149,7 +164,7 @@ export default function Org() {
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <Alert type="info" showIcon
         message="组织体系：岗位（可换人）+ 供应商 + 模型库"
-        description={`派单选模型口径 = 启用 + 免费优先 + 排序升序；限流时顺延下一档。密钥入库但页面只显示掩码。当前共 ${(models.data?.models || []).length} 个模型、${(vendors.data?.vendors || []).length} 家供应商、${(posts.data?.posts || []).length} 个岗位。`} />
+        description={`派单选模型口径 = 启用 + 免费优先 + 排序升序；限流时顺延下一档。密钥加密入库（api_key_enc），页面只显示掩码。把某个模型开关「默认」后，llm_config.get_endpoint() 会取它作为端点。当前共 ${(models.data?.models || []).length} 个模型、${(vendors.data?.vendors || []).length} 家供应商、${(posts.data?.posts || []).length} 个岗位。`} />
 
       {/* ── 岗位 ─────────────────────────────────────────────── */}
       <Card title="岗位与任职（换人留痕：今天 Strata+OpenCode，后天 pi…）"
