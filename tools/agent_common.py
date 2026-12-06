@@ -105,6 +105,9 @@ def is_running(name: str) -> bool:
 
 
 def start(name: str) -> int | None:
+    if name not in COMPONENTS:
+        wd_log("error", f"未知组件，无法拉起：{name}")
+        return None
     cwd, cmd, log, _needle = COMPONENTS[name]
     try:
         f = open(LOGS / log, "ab")
