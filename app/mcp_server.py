@@ -505,6 +505,7 @@ register_asks_tools(mcp, _need_user)
 # 不设固定主控：派单按 roster.preferred_order + 能力匹配；动手前查 /collab/rules/check。
 from .collab import register_collab  # noqa: E402
 from .org_supply import register_org_supply  # noqa: E402
+from .agent_jobs_api import register_agent_jobs  # noqa: E402
 
 register_collab(mcp)
 
@@ -512,6 +513,10 @@ register_collab(mcp)
 # 组织体系（/console/api/org*）：2026-12-01 用户拍板「全部执行」
 # 供应商/模型供应链 + 岗位与任职切换；api_key 入库但全链路掩码。
 register_org_supply(mcp)
+
+
+# 智能体工作队列（/console/api/agent*，A3）：四态列表 + 统计 + 重试/跳过/接管。
+register_agent_jobs(mcp)
 
 
 # 归档与作废面（t-20261202-7f6baa 后续，2026-12-02 用户授权）：

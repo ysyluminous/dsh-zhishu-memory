@@ -36,6 +36,7 @@ import PostBoard from './pages/PostBoard';
 import Flows from './pages/Flows';
 import Schedule from './pages/Schedule';
 import AgentOrch from './pages/AgentOrch';
+import AgentJobs from './pages/AgentJobs';
 import ItemsDocs from './pages/ItemsDocs';
 import Org from './pages/Org';
 import SkillLibrary from './pages/SkillLibrary';
@@ -73,6 +74,7 @@ const PAGES = [
   { key: 'orch', icon: <TeamOutlined />, label: '智能体编排台', el: <AgentOrch /> },
   { key: 'itemsdocs', icon: <FolderOpenOutlined />, label: '事项/文档', el: <ItemsDocs /> },
   { key: 'org', icon: <BankOutlined />, label: '组织与模型', el: <Org /> },
+  { key: 'agentjobs', icon: <RobotOutlined />, label: '智能体队列', el: <AgentJobs /> },
   { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
 ];
 

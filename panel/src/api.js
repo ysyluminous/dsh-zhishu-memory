@@ -137,6 +137,8 @@ export const api = {
   collabTestReportReview: (payload) => postJSON('/console/api/collab/test-report/review', payload),
   collabAgentCoverage: () => getJSON('/console/api/collab/agent-coverage'),
   collabAgentCoverageFill: (payload) => postJSON('/console/api/collab/agent-coverage/fill', payload),
+  // 每日规则覆盖巡检：最近台账（t-20261205-265c6a，只读）
+  collabCoverageRecent: (limit = 7) => getJSON(`/console/api/collab/coverage-recent?limit=${limit}`),
   collabFlowsBoard: () => getJSON('/console/api/collab/flows-board'),
   collabFlowDetail: ({ flow_id = '' } = {}) =>
     getJSON(`/console/api/collab/flow-detail${qs({ flow_id })}`),
@@ -170,6 +172,14 @@ export const api = {
   orgVendorSave: (p) => postJSON('/console/api/org/vendor/save', p),
   orgVendorDelete: (p) => postJSON('/console/api/org/vendor/delete', p),
   orgVendorSync: (p) => postJSON('/console/api/org/vendor/sync', p),
+  orgVendorTest: (p) => postJSON('/console/api/org/vendor/test', p),
+  // 智能体工作队列（A3）
+  agentJobs: ({ state = '', limit = 100 } = {}) => getJSON(`/console/api/agent/jobs${qs({ state, limit })}`),
+  agentJob: ({ id } = {}) => getJSON(`/console/api/agent/job${qs({ id })}`),
+  agentStats: () => getJSON('/console/api/agent/stats'),
+  agentJobRetry: (p) => postJSON('/console/api/agent/job/retry', p),
+  agentJobSkip: (p) => postJSON('/console/api/agent/job/skip', p),
+  agentJobTakeover: (p) => postJSON('/console/api/agent/job/takeover', p),
   orgModels: ({ vendor_id = '' } = {}) => getJSON(`/console/api/org/models${qs({ vendor_id })}`),
   orgModelSave: (p) => postJSON('/console/api/org/model/save', p),
   orgModelDelete: (p) => postJSON('/console/api/org/model/delete', p),

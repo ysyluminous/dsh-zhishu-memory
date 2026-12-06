@@ -29,6 +29,7 @@ export const PAGE_META = {
   posts: { label: '岗位', icon: <IdcardOutlined /> },
   org: { label: '组织与模型', icon: <BankOutlined /> },
   orch: { label: '智能体编排台', icon: <TeamOutlined /> },
+  agentjobs: { label: '智能体队列', icon: <RobotOutlined /> },
   convs: { label: '会话', icon: <MessageOutlined /> },
   ctx: { label: '上下文', icon: <BranchesOutlined /> },
   'skill-library': { label: '技能库', icon: <ThunderboltOutlined /> },
@@ -59,6 +60,7 @@ export const NAV_GROUPS = [
     { key: 'mcp', label: 'MCP 服务' },
     { key: 'compat', label: '兼容 AI' },
     { key: 'trash', label: '回收站' },
+    { key: 'agentjobs', label: '智能体队列' },
   ] },
   { key: 'g-org', label: '组织协作', icon: <TeamOutlined />, children: [
     { key: 'agents', label: '智能体覆盖' },
