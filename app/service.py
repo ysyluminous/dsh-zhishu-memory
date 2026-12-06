@@ -2148,6 +2148,15 @@ def queue_add(user_id: str, source_type: str, source_id: str, title: str,
             )
             rid = cur.fetchone()[0]
         c.commit()
+    # 事件驱动管线（A2）：queue_item 入队即生成 agent_job；失败不影响入队本身。
+    try:
+        from . import agent_pipeline
+        agent_pipeline.enqueue_from_queue_item(
+            {"user_id": user_id, "source_type": source_type, "source_id": source_id,
+             "title": title or "", "summary": summary or "", "priority": priority},
+            user_id)
+    except Exception:
+        pass
     return {"ok": True, "id": rid}
 
 

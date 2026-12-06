@@ -46,6 +46,17 @@ def _mark_item_state(cur, subject_type: str, subject_id: str, output_id: str,
         print(f"[queue_ingest] item_state 登记失败（忽略）: {exc}", flush=True)
 
 
+def _enqueue_job(user: str, source_type: str, source_id: str, title: str,
+                 summary: str, priority: int) -> None:
+    """事件驱动管线（A2）：入队后同步生成 agent_job；失败不阻断入队。"""
+    try:
+        from app import agent_pipeline
+        agent_pipeline.enqueue(user, source_type, source_id, "queue_item",
+                               f"{title}\n{summary}", priority=priority, title=title)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[queue_ingest] agent_job 入队失败（忽略）: {exc}", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=7)
@@ -94,6 +105,8 @@ def main() -> None:
                 if status == "pending" and qrow:
                     _mark_item_state(cur, "conv", str(cid), qrow[0], "queued",
                                      f"ingest: conversation")
+                    _enqueue_job(args.user, "conversation", str(cid),
+                                 f"{source}: {title or ''}", text[:400], 2)
 
             # CMS articles/resources
             if args.cms_limit > 0:
@@ -123,9 +136,11 @@ def main() -> None:
                     )
                     qrow = cur.fetchone()
                     inserted += cur.rowcount
-                    if qrow:
-                        _mark_item_state(cur, "doc", str(sid), qrow[0], "queued",
-                                         f"ingest: {source}")
+                if qrow:
+                    _mark_item_state(cur, "doc", str(sid), qrow[0], "queued",
+                                     f"ingest: {source}")
+                    _enqueue_job(args.user, source, str(sid), title or "",
+                                 (body or "")[:400], 3)
         mem.commit()
         with mem.cursor() as cur:
             cur.execute("select count(*) from mem.queue_item where user_id=%s", (args.user,))

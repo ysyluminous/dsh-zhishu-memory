@@ -300,6 +300,40 @@ def morning_summary() -> None:
     log_line("[早报] 收尾摘要已写 data/nightly/morning-" + today + ".md")
 
 
+def _pipeline_mode() -> str:
+    """管线模式（A2）：event=只用事件管线；nightly=只用旧批处理；fallback=事件为主、批处理兜底。"""
+    try:
+        from app import pipeline_config
+        return pipeline_config.mode()
+    except Exception:
+        return "fallback"
+
+
+def _endpoint_ok() -> bool:
+    try:
+        from app import llm_config
+        return bool(llm_config.get_endpoint())
+    except Exception:
+        return False
+
+
+def run_agent_round(st: dict) -> None:
+    """事件管线单轮（A2）：subprocess 调 tools/agent_job_runner.py --once。"""
+    st["last_agent_run"] = now_local().isoformat()
+    try:
+        p = subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "agent_job_runner.py"),
+             "--once", "--limit", "10"],
+            cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=TASK_TIMEOUT)
+        tail = (p.stdout or "").strip()[-300:]
+        log_line("[管线] exit=" + str(p.returncode) + " " + " ".join(tail.split())[:240])
+    except subprocess.TimeoutExpired:
+        log_line("[管线] 超时（>15min），下一跳重试（job 幂等，不会重复写）")
+    except Exception as exc:
+        log_line(f"[管线] 失败：{type(exc).__name__}: {str(exc)[:150]}")
+
+
 def run_queue_round(st: dict) -> None:
     """队列 daemon 单轮：复用 tools/queue_daemon.py（幂等认领 + collab_event 留痕 + 断档告警）。
 
@@ -413,12 +447,24 @@ def tick() -> None:
     if todo:
         run_todo(todo)
 
-    # ③.5 记忆队列消化（t-20261202-0311d5）：每小时最多一跳，不挤占 Pi 模型槽
-    # （queue_daemon 自带端点探测，端点不可用整轮跳过并留事件）。
+    # ③.5 记忆消化（每小时最多一跳）：
+    #   mode=event/fallback → 走 A2 事件管线（agent_job_runner）；
+    #   mode=nightly 或 fallback 但端点不可用 → 退回旧批处理（queue_daemon，固定提示词）。
     if budget_left():
+        mode = _pipeline_mode()
         last_q = str(st.get("last_queue_run") or "")
-        if not last_q or (now_local() - datetime.fromisoformat(last_q)) >= timedelta(minutes=60):
-            run_queue_round(st)
+        last_a = str(st.get("last_agent_run") or "")
+        due_q = not last_q or (now_local() - datetime.fromisoformat(last_q)) >= timedelta(minutes=60)
+        due_a = not last_a or (now_local() - datetime.fromisoformat(last_a)) >= timedelta(minutes=60)
+        if mode == "nightly":
+            if due_q:
+                run_queue_round(st)
+        elif mode == "fallback" and not _endpoint_ok():
+            if due_q:
+                run_queue_round(st)
+        else:
+            if due_a:
+                run_agent_round(st)
 
     # ④ 每 3 跳拆一条思路
     if st["counter"] % 3 == 1 and budget_left():
