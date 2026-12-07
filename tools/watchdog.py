@@ -29,9 +29,26 @@ ENGINE_PORT = os.environ.get("ZLAI_PORT", "8090")
 
 
 def ensure_local_engine() -> None:
-    """本机引擎（热备）直接拉起——不走控制台 API（控制台重启会带走它，且 API 启动不稳）。"""
+    """本机引擎（热备）——**仅当节点不可用时才拉起**。
+
+    本机 2080Ti 加载 35B 会吃满 ~21.9G；节点同时会被挤进「释放 GPU/RAM」死锁
+    （实测 503 Strata is still releasing GPU/RAM）。所以默认保持本机休眠，
+    由 backend_failover 在节点挂了时才启用。
+    """
     if http_ok(f"http://127.0.0.1:{ENGINE_PORT}/health"):
         return
+    # 节点健康 → 不动本机引擎（避免抢显存）
+    try:
+        import importlib.util as _ilu
+        spec = _ilu.spec_from_file_location(
+            "backend_failover", MEM_REPO / "tools" / "backend_failover.py")
+        m = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        node_ok = next((c["ok"] for c in m.ensure()["checks"] if c["name"] == "node"), False)
+        if node_ok:
+            return
+    except Exception:  # noqa: BLE001
+        pass
     cmd = [str(CONSOLE_REPO / ".venv" / "Scripts" / "python.exe"), "-m", "serve.server",
            "--engine", "strata", "--config", str(CONSOLE_REPO / "launcher" / "config.qwen4.json"),
            "--port", ENGINE_PORT, "--api-key", "zhishu-local"]
@@ -40,7 +57,7 @@ def ensure_local_engine() -> None:
     p = subprocess.Popen(cmd, cwd=str(CONSOLE_REPO / "terminal"), stdout=f,
                          stderr=subprocess.STDOUT, env=env,
                          creationflags=DETACHED, close_fds=True)
-    wd_log("warn", f"本机引擎不在，已直接拉起 pid={p.pid}")
+    wd_log("warn", f"节点不可用，已拉起本机热备引擎 pid={p.pid}")
 _BACKUP_MARKER = MEM_REPO / "logs" / ".last_backup"
 
 

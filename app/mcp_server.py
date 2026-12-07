@@ -500,6 +500,15 @@ from .asks import register_asks, register_asks_tools  # noqa: E402
 register_asks(mcp)
 register_asks_tools(mcp, _need_user)
 
+# 工作模式（t-20261207-63bca4，2026-12-07 账号主定「自由模式/决策模式」，
+# 规则 cloud/owner/20261207-66a66295.md）：单一真源 mem.item_state(subject_type='work_mode')，
+# 提供 MCP 读写口 work_mode_get/set + REST 镜像 /console/api/work-mode（面板模式条 M2 用）。
+# ask 侧 free 不阻塞的字段补在 app/asks.py:create_ask（复用本模块的 annotate_ask）。
+from .work_mode import register_work_mode, register_work_mode_tools  # noqa: E402
+
+register_work_mode(mcp)
+register_work_mode_tools(mcp, _need_user)
+
 # 多 AI 协作指挥台（/console/api/collab*）：2026-12-01 用户定
 # 「AI 画像与派单优先级 + 动作黑白名单 + 系统通知全部住库、面板在线维护」。
 # 不设固定主控：派单按 roster.preferred_order + 能力匹配；动手前查 /collab/rules/check。

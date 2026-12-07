@@ -64,7 +64,11 @@ def switch(mode: str, node_id: int | None = None) -> dict:
 
 
 def ensure() -> dict:
-    """返回健康报告；必要时切换。"""
+    """返回健康报告；必要时切换。
+
+    顺序即优先级：节点优先（不占本机显存），本机为热备。
+    切到本机前会先确认本机引擎在跑。
+    """
     report = {"before": current_mode(), "checks": [], "switched": None}
     healthy = None
     for name, host, port in NODES:
@@ -74,7 +78,9 @@ def ensure() -> dict:
             healthy = (name, host, port)
 
     before_mode = report["before"].get("mode")
-    if healthy and before_mode != healthy[0]:
+    # 只在「当前模式的后端确实不健康」时才切，避免 TTL 缓存导致每轮反复切换
+    cur_ok = next((c["ok"] for c in report["checks"] if c["name"] == before_mode), False)
+    if healthy and not cur_ok:
         try:
             res = switch(healthy[0], 2 if healthy[0] == "node" else None)
             report["switched"] = {"to": healthy[0], "resp": res}
@@ -83,6 +89,31 @@ def ensure() -> dict:
     report["after"] = current_mode()
     report["healthy"] = healthy[0] if healthy else None
     return report
+
+
+def local_engine_up(timeout: int = 600) -> bool:
+    """按需拉起本机引擎并等就绪（切 local 前用）。"""
+    if probe("127.0.0.1", 8090)["ok"]:
+        return True
+    import os
+    import subprocess
+    import time as _t
+    repo = pathlib.Path(r"D:\code\github\zhishu-local-ai")
+    cmd = [str(repo / ".venv" / "Scripts" / "python.exe"), "-m", "serve.server",
+           "--engine", "strata", "--config", str(repo / "launcher" / "config.qwen4.json"),
+           "--port", "8090", "--api-key", "zhishu-local"]
+    env = dict(os.environ, STRATA_Q4_NO_CHUNK="1")
+    f = open(repo / "logs" / "local_engine.out", "ab")
+    subprocess.Popen(cmd, cwd=str(repo / "terminal"), stdout=f,
+                     stderr=subprocess.STDOUT, env=env,
+                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                     close_fds=True)
+    deadline = _t.time() + timeout
+    while _t.time() < deadline:
+        if probe("127.0.0.1", 8090)["ok"]:
+            return True
+        _t.sleep(15)
+    return False
 
 
 def main() -> int:

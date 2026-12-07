@@ -273,7 +273,11 @@ def create_ask(user: str, body: dict[str, Any], actor: str) -> dict[str, Any]:
     res = {"ok": True, "row": row, "ask_key": key, "card": card}
     if moved:
         res["due_note"] = f"到期时刻顺延到时段起点：{due_note}（时段外不催）"
-    return res
+    # 工作模式分支（t-20261207-63bca4，规则 cloud/owner/20261207-66a66295.md）：
+    # free 下登记即走、blocking=false + notify=pending（不阻塞调用方，外发交 M3）；
+    # decision 下维持原阻塞语义。只加字段，既有字段名/值一律不动。
+    from .work_mode import annotate_ask
+    return annotate_ask(res)
 
 
 def answer_ask(user: str, ident: str, answer_key: str, note: str, actor: str) -> dict[str, Any]:

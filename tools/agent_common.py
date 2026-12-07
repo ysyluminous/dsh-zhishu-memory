@@ -26,7 +26,8 @@ LOGS.mkdir(parents=True, exist_ok=True)
 # 组件 -> (工作目录, 启动命令, 日志文件, 唯一识别串)
 COMPONENTS: dict[str, tuple[pathlib.Path, list[str], str, str]] = {
     "console": (CONSOLE_REPO,
-                [str(CONSOLE_REPO / ".venv" / "Scripts" / "python.exe"), "run.py", "--no-browser"],
+                [str(CONSOLE_REPO / ".venv" / "Scripts" / "python.exe"), "run.py",
+                 "--no-browser", "--no-clean"],
                 "console.out", "run.py"),
     "self_iterate": (MEM_REPO,
                      [sys.executable, "-u", "tools/self_iterate.py", "--all", "--loop",

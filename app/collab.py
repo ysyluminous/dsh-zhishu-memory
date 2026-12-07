@@ -1941,6 +1941,43 @@ def agent_coverage(user_id: str | None = None) -> dict[str, Any]:
             "global_count": len(global_set), "agents": agents}
 
 
+def coverage_recent(limit: int = 7, user_id: str | None = None) -> dict[str, Any]:
+    """每日规则覆盖巡检：最近 N 篇台账摘要（t-20261205-265c6a，只读）。
+
+    只读 mem.doc coverage/daily-*；不碰 agent_coverage 既有语义，不写任何配置。
+    供编排台「最近巡检」小节展示：一致 X/Y、跳过 Z 项、notice 列表。
+    """
+    uid = user_id or DEFAULT_USER
+    limit = max(1, min(int(limit or 7), 30))
+    rows = _rows(
+        """select path, title, body,
+                  to_char(updated_at at time zone 'Asia/Shanghai','YYYY-MM-DD HH24:MI') as updated_at
+             from mem.doc
+            where user_id=%s and path like 'coverage/daily-%%'
+              and path not like '%%-FAIL.md'
+            order by path desc limit %s""",
+        (uid, limit),
+    )
+    out = []
+    for r in rows:
+        meta = {}
+        body = r.get("body") or ""
+        _m = re.search(r"<!--\s*coverage-check:v1\s*(\{.*?\})\s*-->", body, re.S)
+        if _m:
+            try:
+                meta = json.loads(_m.group(1))
+            except Exception:
+                meta = {}
+        out.append({
+            "path": r["path"], "title": r["title"], "updated_at": r["updated_at"],
+            "date": meta.get("date", ""), "consistent": meta.get("consistent"),
+            "diffs": len(meta.get("diffs") or []),
+            "notices": meta.get("notices") or [],
+            "url": f"/console/api/doc?path={r['path']}",
+        })
+    return {"ok": True, "items": out, "count": len(out)}
+
+
 def agent_coverage_fill(agent_id: str, dry_run: bool = True,
                         user_id: str | None = None) -> dict[str, Any]:
     """一键增量补齐：把全局规则写入该 AI 的 rules_refs（dry_run 先预览）。"""
@@ -2485,6 +2522,10 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     def collab_agent_coverage(request: Request) -> JSONResponse:
         return JSONResponse(agent_coverage(user_id=_uid(request)))
 
+    def collab_coverage_recent(request: Request) -> JSONResponse:
+        limit = request.query_params.get("limit", "7")
+        return JSONResponse(coverage_recent(limit=limit, user_id=_uid(request)))
+
     def collab_flows_board(request: Request) -> JSONResponse:
         return JSONResponse(flows_board(user_id=_uid(request)))
 
@@ -2558,6 +2599,7 @@ def register_collab(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/collab/test-report/review", methods=["POST"])(collab_test_report_review)
     mcp.custom_route("/console/api/collab/agent-coverage", methods=["GET"])(collab_agent_coverage)
     mcp.custom_route("/console/api/collab/agent-coverage/fill", methods=["POST"])(collab_agent_coverage_fill)
+    mcp.custom_route("/console/api/collab/coverage-recent", methods=["GET"])(collab_coverage_recent)
     mcp.custom_route("/console/api/collab/flows-board", methods=["GET"])(collab_flows_board)
     mcp.custom_route("/console/api/collab/flow-detail", methods=["GET"])(collab_flow_detail)
     mcp.custom_route("/console/api/collab/flow-runtime", methods=["GET"])(collab_flow_runtime)
