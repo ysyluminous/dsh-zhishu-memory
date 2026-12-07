@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import time
@@ -22,12 +24,21 @@ from agent_common import (MEM_REPO, claim_task, finish_task, heartbeat,  # noqa:
 PI_CLI = pathlib.Path(r"D:\ai\pi\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js")
 MODEL = "zhishu-local-ai/Qwen4-35B-A3B-Balanced"
 
+# 后台/ detached 进程的 PATH 可能解析到别的 node（秒退 rc=5），这里写死可用解释器
+_NODE_CANDIDATES = [
+    os.environ.get("PI_NODE"),
+    r"C:\Users\asywr\.workbuddy\binaries\node\versions\22.23.4-6\node.exe",
+    r"D:\Program Files\nodejs\node.exe",
+    shutil.which("node"),
+]
+NODE = next((p for p in _NODE_CANDIDATES if p and os.path.exists(p)), "node")
+
 
 def run_pi(prompt: str) -> str:
     """直连 node 跑 pi（不走 cmd /c：任务正文含引号会被 cmd 截断）。"""
     try:
         r = subprocess.run(
-            ["node", str(PI_CLI), "-p", "--no-session", "-t", "read,bash",
+            [NODE, str(PI_CLI), "-p", "--no-session", "-t", "read,bash",
              "--thinking", "off", "--model", MODEL, prompt],
             cwd=str(MEM_REPO), capture_output=True, text=True,
             timeout=900, encoding="utf-8", errors="replace")

@@ -115,8 +115,9 @@ def start(name: str) -> int | None:
         if name == "console":
             # 本机 8080 被 msgchat 占用，本机引擎走 8090
             env["ZLAI_PORT"] = os.environ.get("ZLAI_PORT", "8090")
-        p = subprocess.Popen(cmd, cwd=str(cwd), stdout=f, stderr=subprocess.STDOUT,
-                             env=env, creationflags=DETACHED, close_fds=True)
+        p = subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=f,
+                             stderr=subprocess.STDOUT, env=env,
+                             creationflags=DETACHED, close_fds=True)
         return p.pid
     except Exception as e:  # noqa: BLE001
         wd_log("error", f"拉起 {name} 失败：{type(e).__name__}: {e}")

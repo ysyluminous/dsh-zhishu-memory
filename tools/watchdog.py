@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import os
 import pathlib
 import subprocess
 import sys
@@ -19,10 +20,27 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from agent_common import (MEM_REPO, dedupe, heartbeat, is_running, send_msg,  # noqa: E402
-                          start, wd_log, http_ok, stale_agents)
+from agent_common import (CONSOLE_REPO, DETACHED, LOGS, MEM_REPO, dedupe,  # noqa: E402
+                          heartbeat, is_running, send_msg, start, wd_log,
+                          http_ok, stale_agents)
 
 KEEPALIVE = ["self_iterate", "agent_loop", "pi_a", "pi_b"]
+ENGINE_PORT = os.environ.get("ZLAI_PORT", "8090")
+
+
+def ensure_local_engine() -> None:
+    """本机引擎（热备）直接拉起——不走控制台 API（控制台重启会带走它，且 API 启动不稳）。"""
+    if http_ok(f"http://127.0.0.1:{ENGINE_PORT}/health"):
+        return
+    cmd = [str(CONSOLE_REPO / ".venv" / "Scripts" / "python.exe"), "-m", "serve.server",
+           "--engine", "strata", "--config", str(CONSOLE_REPO / "launcher" / "config.qwen4.json"),
+           "--port", ENGINE_PORT, "--api-key", "zhishu-local"]
+    env = dict(os.environ, STRATA_Q4_NO_CHUNK="1")
+    f = open(LOGS / "local_engine.out", "ab")
+    p = subprocess.Popen(cmd, cwd=str(CONSOLE_REPO / "terminal"), stdout=f,
+                         stderr=subprocess.STDOUT, env=env,
+                         creationflags=DETACHED, close_fds=True)
+    wd_log("warn", f"本机引擎不在，已直接拉起 pid={p.pid}")
 _BACKUP_MARKER = MEM_REPO / "logs" / ".last_backup"
 
 
@@ -61,7 +79,13 @@ def tick() -> None:
             # 端口通但不是本机 python（异常），仅记录
             wd_log("warn", "5173 有响应但未识别到控制台进程")
 
-    # 2) 其余常驻组件（先去重，再补缺）
+    # 2. 本机引擎（热备）：直接拉起，脱离控制台/会话
+    try:
+        ensure_local_engine()
+    except Exception as e:  # noqa: BLE001
+        wd_log("warn", f"本机引擎兜底异常：{type(e).__name__}: {e}")
+
+    # 3) 其余常驻组件（先去重，再补缺）
     for name in KEEPALIVE:
         try:
             dedupe(name)
