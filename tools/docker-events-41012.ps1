@@ -1,4 +1,7 @@
-﻿# docker-events-41012.ps1  (v4)
+﻿# ⚠ DEPRECATED（2026-12-07 老大定）：采集器只允许一个实现，已切回 tools/collector_41012.py。
+# 本文件保留仅供对照，不再运行；多实现并行视为事故（runbook §19）。
+#
+# docker-events-41012.ps1  (v4)
 # 每 5 分钟把容器「状态变化」追加到 logs/docker-events-41012.jsonl。
 #
 # 为什么从 docker events 改成状态轮询（2026-11-27 两次翻车之后）：
@@ -34,7 +37,8 @@ $stateFile = Join-Path $repo 'logs\.container-state.json'
 $driftStateFile = Join-Path $repo 'logs\.code-drift-state.json'
 $driftTool = Join-Path $repo 'tools\check_code_drift.py'
 $lifecycle = Join-Path $repo 'logs\lifecycle-41012.jsonl'
-$restartsLog = Join-Path $repo 'logs\restarts.log'
+# 2026-12-07：台账落 data/audit/ops/（不在容器挂载点、不在公开仓库，本地私有 git 跟踪）
+$restartsLog = Join-Path $repo 'data\audit\ops\restarts.log'
 $p1Log = Join-Path $repo 'logs\p1-events.jsonl'
 $script:ledgerMissingLogged = $false
 
@@ -67,7 +71,7 @@ function Get-RegisteredStamps {
     if (-not (Test-Path $restartsLog)) {
         if (-not $script:ledgerMissingLogged) {
             $script:ledgerMissingLogged = $true
-            Add-P1Event 'restarts_ledger_missing' 'logs/restarts.log 不存在：重启台账失明，未登记数不可信（≠0）'
+            Add-P1Event 'restarts_ledger_missing' 'data/audit/ops/restarts.log 不存在：重启台账失明，未登记数不可信（≠0）'
         }
         return $set
     }

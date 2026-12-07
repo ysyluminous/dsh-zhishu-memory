@@ -29,7 +29,9 @@ ROOT = Path(__file__).resolve().parent.parent
 CONTAINER = "zhishu-mem-app"
 EVENTS = ROOT / "logs" / "docker-events-41012.jsonl"
 LIFECYCLE = ROOT / "logs" / "lifecycle-41012.jsonl"
-RESTARTS = ROOT / "logs" / "restarts.log"
+# 2026-12-07 老大定：台账挪出 logs/（容器挂载点 + 外部清理首选），落 data/audit/ops/，
+# 由本地私有 git（无 remote）跟踪；logs/ 不留副本。
+RESTARTS = ROOT / "data" / "audit" / "ops" / "restarts.log"
 HEALTH_URL = "http://127.0.0.1:41012/health"
 INTERVAL = 300
 
@@ -70,7 +72,7 @@ def _note_ledger_missing() -> None:
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "level": "P1", "kind": "restarts_ledger_missing",
                 "client": "collector",
-                "detail": "logs/restarts.log 不存在：重启台账失明，未登记数不可信（≠0）"},
+                "detail": "data/audit/ops/restarts.log 不存在：重启台账失明，未登记数不可信（≠0）"},
                 ensure_ascii=False) + "\n")
     except OSError:
         pass

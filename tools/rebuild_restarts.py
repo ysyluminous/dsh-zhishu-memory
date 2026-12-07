@@ -20,7 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 LIFECYCLE = ROOT / "logs" / "lifecycle-41012.jsonl"
 EVENTS = ROOT / "logs" / "docker-events-41012.jsonl"
-OUT = ROOT / "logs" / "restarts.log"
+# 2026-12-07：台账落 data/audit/ops/（不在容器挂载点、不在公开仓库，本地私有 git 跟踪）
+OUT = ROOT / "data" / "audit" / "ops" / "restarts.log"
 
 HEADER = [
     "# 重建件（rebuild=1）：原 logs/restarts.log 于 2026-12-02 之后从磁盘消失，且从未入 git，",
