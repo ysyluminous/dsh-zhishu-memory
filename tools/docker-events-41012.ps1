@@ -35,6 +35,19 @@ $driftStateFile = Join-Path $repo 'logs\.code-drift-state.json'
 $driftTool = Join-Path $repo 'tools\check_code_drift.py'
 $lifecycle = Join-Path $repo 'logs\lifecycle-41012.jsonl'
 $restartsLog = Join-Path $repo 'logs\restarts.log'
+$p1Log = Join-Path $repo 'logs\p1-events.jsonl'
+$script:ledgerMissingLogged = $false
+
+# 2026-12-07 定：台账文件缺失本身 = P1，不许变成「今日 0 次未登记」。
+function Add-P1Event([string]$kind, [string]$detail) {
+    try {
+        $line = [ordered]@{
+            ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss'); level = 'P1';
+            kind = $kind; client = 'collector'; detail = $detail
+        } | ConvertTo-Json -Compress
+        [IO.File]::AppendAllText($p1Log, $line + "`n", [Text.UTF8Encoding]::new($false))
+    } catch { }
+}
 $python = $null
 $pyCmd = Get-Command python -ErrorAction SilentlyContinue
 if ($pyCmd) { $python = $pyCmd.Source }
@@ -51,7 +64,14 @@ function Append-Line($obj) {
 # 为什么：11-26 19:27、11-27 三次、11-28 两次、11-29 十二次，两天零登记，人盯不住。
 function Get-RegisteredStamps {
     $set = @{}
-    if (-not (Test-Path $restartsLog)) { return $set }
+    if (-not (Test-Path $restartsLog)) {
+        if (-not $script:ledgerMissingLogged) {
+            $script:ledgerMissingLogged = $true
+            Add-P1Event 'restarts_ledger_missing' 'logs/restarts.log 不存在：重启台账失明，未登记数不可信（≠0）'
+        }
+        return $set
+    }
+    $script:ledgerMissingLogged = $false
     foreach ($line in [IO.File]::ReadAllLines($restartsLog, [Text.Encoding]::UTF8)) {
         if ($line -match '^\s*(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})') {
             $set[($matches[1] + ' ' + $matches[2])] = $true
@@ -217,6 +237,7 @@ while ($true) {
         code = $drift.status; container_sha = $drift.container_sha; git_sha = $drift.git_sha;
         git_head = $drift.head; diff_files = @($drift.diff_files); code_error = $drift.error;
         unregistered_restarts = @($unreg).Count;
+        ledger_status = $(if (Test-Path $restartsLog) { 'ok' } else { 'missing' });
         gate_partial_pct = $(if ($partialInfo) { $partialInfo.pct } else { $null });
         gate_partial_alert = $(if ($partialInfo) { [bool]$partialInfo.alert } else { $false })
     })

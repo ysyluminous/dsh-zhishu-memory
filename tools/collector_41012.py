@@ -54,17 +54,44 @@ def check_drift() -> dict:
                 "diff_files": [], "error": f"{type(e).__name__}: {e}"}
 
 
-def unregistered_restarts() -> int | None:
+_LEDGER_MISSING = False
+
+
+def _note_ledger_missing() -> None:
+    """台账文件缺失本身 = P1（2026-12-07 老大定）：不许变成「今日 0 次未登记」。"""
+    global _LEDGER_MISSING
+    if _LEDGER_MISSING:
+        return
+    _LEDGER_MISSING = True
     try:
-        starts = 0
-        for line in LIFECYCLE.read_text(encoding="utf-8", errors="replace").splitlines():
-            if '"event": "start"' in line or '"event":"start"' in line:
-                starts += 1
-        regs = sum(1 for line in RESTARTS.read_text(encoding="utf-8", errors="replace").splitlines()
-                   if line.strip())
-        return max(0, starts - regs)
+        P1_EVENTS.parent.mkdir(parents=True, exist_ok=True)
+        with P1_EVENTS.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "level": "P1", "kind": "restarts_ledger_missing",
+                "client": "collector",
+                "detail": "logs/restarts.log 不存在：重启台账失明，未登记数不可信（≠0）"},
+                ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def unregistered_restarts() -> int | None:
+    global _LEDGER_MISSING
+    try:
+        lines = RESTARTS.read_text(encoding="utf-8", errors="replace").splitlines()
     except Exception:
+        _note_ledger_missing()
         return None
+    _LEDGER_MISSING = False
+    starts = 0
+    for line in LIFECYCLE.read_text(encoding="utf-8", errors="replace").splitlines():
+        if '"event": "start"' in line or '"event":"start"' in line:
+            starts += 1
+    # 重建件有 # 头行，不算登记；否则头几行会把缺口数冲成 0（2026-12-07）
+    regs = sum(1 for line in lines
+               if line.strip() and not line.lstrip().startswith("#"))
+    return max(0, starts - regs)
 
 
 def health() -> dict:
@@ -313,6 +340,7 @@ def one_round() -> list[dict]:
         "eol_only_files": d.get("eol_only_files") or [],
         "code_error": d.get("error", ""),
         "unregistered_restarts": unregistered_restarts(),
+        "ledger_status": "ok" if RESTARTS.exists() else "missing",
         "gate_partial_pct": gp.get("pct"),
         "gate_partial_alert": bool(gp.get("alert", False)),
         # 2026-12-01 起：同一 tag 被换掉 / 容器被 recreate 都能从台账直接看出来
