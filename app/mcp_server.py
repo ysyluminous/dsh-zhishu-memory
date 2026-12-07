@@ -519,6 +519,12 @@ register_org_supply(mcp)
 register_agent_jobs(mcp)
 
 
+# 预删除台账（/console/api/sysdelete*）：候选列表 + 对象全量快照 + 确认删除/保留。
+from .sys_delete_api import register_sys_delete  # noqa: E402
+
+register_sys_delete(mcp)
+
+
 # 归档与作废面（t-20261202-7f6baa 后续，2026-12-02 用户授权）：
 # 聊天原文冷热分层（archive_move/rollback/status/log）+ 内容作废/恢复
 # （content_void/recover）。旧边界「创建不上 MCP」作废，理由见 docs/MCP-TOOL-AUDIT.md。

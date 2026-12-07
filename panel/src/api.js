@@ -183,6 +183,11 @@ export const api = {
   agentCalls: ({ job_id = '', limit = 100 } = {}) => getJSON(`/console/api/agent/calls${qs({ job_id, limit })}`),
   agentCall: ({ id } = {}) => getJSON(`/console/api/agent/call${qs({ id })}`),
   agentCallStats: () => getJSON('/console/api/agent/callstats'),
+  sysDeleteList: ({ state = '', bucket = '', obj_type = '', limit = 200 } = {}) =>
+    getJSON(`/console/api/sysdelete/list${qs({ state, bucket, obj_type, limit })}`),
+  sysDeleteDetail: ({ id } = {}) => getJSON(`/console/api/sysdelete/detail${qs({ id })}`),
+  sysDeleteDecide: (p) => postJSON('/console/api/sysdelete/decide', p),
+  sysDeleteRegister: (p) => postJSON('/console/api/sysdelete/register', p),
   orgModels: ({ vendor_id = '' } = {}) => getJSON(`/console/api/org/models${qs({ vendor_id })}`),
   orgModelSave: (p) => postJSON('/console/api/org/model/save', p),
   orgModelDelete: (p) => postJSON('/console/api/org/model/delete', p),

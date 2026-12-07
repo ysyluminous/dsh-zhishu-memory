@@ -31,6 +31,7 @@ export const PAGE_META = {
   orch: { label: '智能体编排台', icon: <TeamOutlined /> },
   agentjobs: { label: '智能体队列', icon: <RobotOutlined /> },
   agentcalls: { label: '业务日志', icon: <RobotOutlined /> },
+  sysdelete: { label: '预删除台账', icon: <SafetyOutlined /> },
   convs: { label: '会话', icon: <MessageOutlined /> },
   ctx: { label: '上下文', icon: <BranchesOutlined /> },
   'skill-library': { label: '技能库', icon: <ThunderboltOutlined /> },
@@ -63,6 +64,7 @@ export const NAV_GROUPS = [
     { key: 'trash', label: '回收站' },
     { key: 'agentjobs', label: '智能体队列' },
     { key: 'agentcalls', label: '业务日志' },
+    { key: 'sysdelete', label: '预删除台账' },
   ] },
   { key: 'g-org', label: '组织协作', icon: <TeamOutlined />, children: [
     { key: 'agents', label: '智能体覆盖' },

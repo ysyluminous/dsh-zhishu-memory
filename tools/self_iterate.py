@@ -125,6 +125,25 @@ def job_cleanup_report(cur, job: dict, batch: int) -> tuple[int, int, int]:
         cur.execute(
             "insert into mem.self_iter_candidate(job_id,ckey,reason,detail) values (%s,%s,%s,%s) "
             "on conflict do nothing", (jid, ckey, "; ".join(reasons), detail))
+        # 同步进预删除台账（pending），供面板人工过目
+        if int(mc or 0) == 0:
+            bucket = "direct_del"
+        elif "测试" in "; ".join(reasons):
+            bucket = "manual_confirm"
+        else:
+            bucket = "human_review"
+        cur.execute(
+            """insert into mem.sys_delete
+                 (id,obj_type,obj_id,title,state,bucket,reason,source_job,payload,refs,
+                  user_id,note)
+               values (%s,'conv',%s,%s,'pending',%s,%s,'cleanup_report',
+                       jsonb_build_object('conv', jsonb_build_object(
+                         'title', coalesce(%s,''), 'message_count', %s,
+                         'snippet', '', 'updated_at', %s::text),
+                         'candidate_reason', %s), '{}', 'owner','')
+               on conflict (id) do nothing""",
+            (f"sd-clean-{cid}", cid, (title or cid[:8])[:160], bucket,
+             "; ".join(reasons)[:300], title, mc, str(upd), "; ".join(reasons)))
         new_cand.append((ckey, "; ".join(reasons), detail))
         seen.add(ckey)
         done += 1
