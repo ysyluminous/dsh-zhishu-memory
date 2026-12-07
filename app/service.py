@@ -1218,6 +1218,16 @@ _HELP_GUIDE: dict[str, Any] = {
             "when": "单条请示全文（只读）：ask_key 或 ask_id 给一个。",
             "example": 'ask_detail(ask_key="ask-xxxx")',
         },
+        "work_mode_get": {
+            "when": "读当前工作模式（只读）：free=能做的直接做、决策点登记即走；decision=决策点阻塞等回复。含 reason/changed_by/until/expired，until 到期自动回落 decision。",
+            "example": 'work_mode_get()',
+            "notes": "单一真源 mem.item_state(subject_type='work_mode', subject_id='owner')；库读不到时 fail-safe 返回 decision。",
+        },
+        "work_mode_set": {
+            "when": "切换工作模式（写）：state=free|decision；until 可给 ISO8601（如 2026-12-08T08:00:00+08:00），到点自动回落 decision；每次切换写 collab_event(type='note') 留痕。",
+            "example": 'work_mode_set(state="free", reason="夜间无人值守", until="2026-12-08T08:00:00+08:00", by="opencode")',
+            "notes": "state 非 free/decision、until 非法直接拒；只加字段不改 ask 既有字段。",
+        },
         "idea_list": {
             "when": "开工先查挂着的思路：有匹配就沿用，不新开重复卡。status 过滤 open/executing/planned/done。",
             "example": 'idea_list(status="open", limit=50)',
@@ -1276,7 +1286,10 @@ def help_text(topic: str = "") -> dict[str, Any]:
         "flow": ["flow_list", "flow_get", "flow_nodes"],
         "test_report": ["test_report_save", "test_report_get", "test_report_list"],
         "ask": ["ask_register", "ask_list", "ask_detail", "ask", "ask_pending",
-                "ask_answers", "ask_answer", "ask_ack", "ask_defer", "ask_window"],
+                "ask_answers", "ask_answer", "ask_ack", "ask_defer", "ask_window",
+                "work_mode_get", "work_mode_set"],
+        "work_mode": ["work_mode_get", "work_mode_set", "ask_pending", "ask_register"],
+        "mode": ["work_mode_get", "work_mode_set"],
         "state": ["idea_list", "idea_update", "todo_list", "todo_update"],
         "idea": ["idea_list", "idea_update"],
         "todo": ["todo_list", "todo_update"],
@@ -1318,7 +1331,7 @@ def capabilities() -> dict[str, Any]:
             "rules": "remember(kind=rule|redline, priority, pin, project) → auto-review → gate injects unprompted",
         },
         "identity": "x-api-key；未开 REQUIRE_KEY 时落到 MEM_DEFAULT_USER",
-        "help": "help(topic='search'|'conversation'|'write'|'review'|'rule'|'collab'|'state'|'idea'|'todo')",
+        "help": "help(topic='search'|'conversation'|'write'|'review'|'rule'|'collab'|'state'|'idea'|'todo'|'ask'|'work_mode')",
     }
 
 # ---------------- 写入幂等键（2026-11-18 定） ----------------
@@ -3506,6 +3519,10 @@ def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = 
         stages[name] = _gate_elapsed_ms(since)
         return time.monotonic()
 
+    # 2026-12-07（老大定 B）：本次请求内 issues/links 只读一次文件。
+    # 容器读 bind mount 单次 600-800ms，gate 里 load_issues() 原本跑 2-3 次。
+    _issues.begin_request()
+    _rules.begin_request()
     q = (query or "").strip()
     merged: list[dict] = []
     context = ""

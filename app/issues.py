@@ -115,10 +115,32 @@ def _read(path: pathlib.Path) -> list[dict[str, Any]]:
 
 # ---------------- 事项状态 ----------------
 
+# 2026-12-07（老大定 B）：同一请求内只读一次文件。
+# 起因：容器读 Windows bind mount 单次 3.72MB 要 600-800ms（宿主机 40-50ms），
+# 而 gate 一次调用 load_issues() 跑 2-3 次 → issue 段 1-2.4s。
+# 这里只做「请求内复用」：跨请求不缓存（每次 gate 入口 begin_request() 清空），
+# mtime 缓存是下一步 A，不要混在一起。
+_REQ: dict[str, Any] = {"key": None, "issues": None, "links": None}
+
+
+def begin_request() -> None:
+    """gate 入口调用：换一个新 key，丢掉上一请求的原始行缓存。"""
+    _REQ["key"] = object()
+    _REQ["issues"] = None
+    _REQ["links"] = None
+
+
+def _raw_issues() -> list[dict[str, Any]]:
+    """请求内只读一次 issues.jsonl。"""
+    if _REQ["issues"] is None:
+        _REQ["issues"] = _read(_ISSUES)
+    return _REQ["issues"]
+
+
 def load_issues(include_archived: bool = True) -> dict[str, dict[str, Any]]:
     """事件流折叠成当前事项；archive 只改状态，不删行。"""
     state: dict[str, dict[str, Any]] = {}
-    for rec in _read(_ISSUES):
+    for rec in _raw_issues():
         iid = (rec.get("issue_id") or "").strip()
         if not iid:
             continue
@@ -152,7 +174,10 @@ def load_issues(include_archived: bool = True) -> dict[str, dict[str, Any]]:
 
 
 def links() -> list[dict[str, Any]]:
-    return _read(_LINKS)
+    """请求内只读一次 links.jsonl。"""
+    if _REQ["links"] is None:
+        _REQ["links"] = _read(_LINKS)
+    return _REQ["links"]
 
 
 def folded_links() -> list[dict[str, Any]]:

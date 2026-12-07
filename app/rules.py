@@ -38,7 +38,20 @@ def _append(rec: dict[str, Any]) -> None:
         pass  # 权重层写失败不能拖垮 remember/gate
 
 
+# 2026-12-07（老大定 B）：同一请求内只读一次 rules.jsonl。
+# 容器读 bind mount 单次 1.14MB 要 200-800ms，gate 里 _fold() 跑 1-2 次。
+_REQ: dict[str, Any] = {}
+
+
+def begin_request() -> None:
+    """gate 入口调用：丢掉上一请求的折叠结果。"""
+    _REQ.clear()
+
+
 def _fold() -> dict[str, dict[str, Any]]:
+    cached = _REQ.get("fold")
+    if cached is not None:
+        return cached
     if not _PATH.exists():
         return {}
     state: dict[str, dict[str, Any]] = {}
@@ -60,6 +73,7 @@ def _fold() -> dict[str, dict[str, Any]]:
             state.pop(path, None)
             continue
         state[path] = rec
+    _REQ["fold"] = state
     return state
 
 
