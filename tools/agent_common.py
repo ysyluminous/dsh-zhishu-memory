@@ -208,6 +208,17 @@ def claim_task(agent_id: str) -> dict | None:
         return None
 
 
+def has_running_task() -> bool:
+    """是否有任务正在跑（单飞保护：避免多个 pi 同时打同一个推理后端）。"""
+    try:
+        with conn() as c:
+            with c.cursor() as cur:
+                cur.execute("select 1 from mem.agent_task where state='running' limit 1")
+                return cur.fetchone() is not None
+    except Exception:
+        return False
+
+
 def finish_task(tid: str, state: str, result: str) -> None:
     try:
         with conn() as c:
