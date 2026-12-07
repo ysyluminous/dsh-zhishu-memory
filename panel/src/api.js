@@ -188,6 +188,9 @@ export const api = {
   sysDeleteDetail: ({ id } = {}) => getJSON(`/console/api/sysdelete/detail${qs({ id })}`),
   sysDeleteDecide: (p) => postJSON('/console/api/sysdelete/decide', p),
   sysDeleteRegister: (p) => postJSON('/console/api/sysdelete/register', p),
+  rsiMetrics: ({ limit = 1 } = {}) => getJSON(`/console/api/rsi/metrics${qs({ limit })}`),
+  rsiPlans: ({ state = '', limit = 100 } = {}) =>
+    getJSON(`/console/api/rsi/plans${qs({ state, limit })}`),
   orgModels: ({ vendor_id = '' } = {}) => getJSON(`/console/api/org/models${qs({ vendor_id })}`),
   orgModelSave: (p) => postJSON('/console/api/org/model/save', p),
   orgModelDelete: (p) => postJSON('/console/api/org/model/delete', p),

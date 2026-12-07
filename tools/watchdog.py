@@ -24,7 +24,7 @@ from agent_common import (CONSOLE_REPO, DETACHED, LOGS, MEM_REPO, dedupe,  # noq
                           heartbeat, is_running, send_msg, start, wd_log,
                           http_ok, stale_agents)
 
-KEEPALIVE = ["self_iterate", "agent_loop", "pi_a", "pi_b"]
+KEEPALIVE = ["self_iterate", "agent_loop", "pi_a", "pi_b", "rsi_loop"]
 ENGINE_PORT = os.environ.get("ZLAI_PORT", "8090")
 
 
@@ -100,6 +100,20 @@ def tick() -> None:
     for a in stale_agents(12):
         wd_log("warn", f"{a} 心跳超时（>12min）")
         send_msg("watchdog", a, "心跳超时，同伴准备拉起")
+
+    # 4) 双后端故障转移：节点挂了自动切本机（RSI 前提）
+    try:
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location(
+            "backend_failover", MEM_REPO / "tools" / "backend_failover.py")
+        _m = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_m)
+        rep = _m.ensure()
+        if rep.get("switched"):
+            wd_log("warn", f"后端故障转移：->{rep['switched'].get('to')} "
+                          f"{rep['switched'].get('resp') or rep['switched'].get('error')}")
+    except Exception as e:  # noqa: BLE001
+        wd_log("warn", f"后端健康检查异常：{type(e).__name__}: {e}")
 
 
 def main() -> int:

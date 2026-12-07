@@ -41,6 +41,9 @@ COMPONENTS: dict[str, tuple[pathlib.Path, list[str], str, str]] = {
     "pi_b": (MEM_REPO,
              [sys.executable, "-u", "tools/pi_agent.py", "--agent-id", "pi-b", "--loop"],
              "pi_b.out", "--agent-id pi-b"),
+    "rsi_loop": (MEM_REPO,
+                 [sys.executable, "-u", "tools/rsi_loop.py", "--loop", "--interval", "1200"],
+                 "rsi_loop.out", "rsi_loop.py"),
 }
 
 DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

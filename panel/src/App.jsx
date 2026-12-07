@@ -39,6 +39,7 @@ import AgentOrch from './pages/AgentOrch';
 import AgentJobs from './pages/AgentJobs';
 import AgentCalls from './pages/AgentCalls';
 import SysDelete from './pages/SysDelete';
+import Rsi from './pages/Rsi';
 import ItemsDocs from './pages/ItemsDocs';
 import Org from './pages/Org';
 import SkillLibrary from './pages/SkillLibrary';
@@ -79,6 +80,7 @@ const PAGES = [
   { key: 'agentjobs', icon: <RobotOutlined />, label: '智能体队列', el: <AgentJobs /> },
   { key: 'agentcalls', icon: <RobotOutlined />, label: '业务日志', el: <AgentCalls /> },
   { key: 'sysdelete', icon: <SafetyOutlined />, label: '预删除台账', el: <SysDelete /> },
+  { key: 'rsi', icon: <ThunderboltOutlined />, label: 'RSI 飞轮', el: <Rsi /> },
   { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
 ];
 

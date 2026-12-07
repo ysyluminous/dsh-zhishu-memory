@@ -520,9 +520,12 @@ register_agent_jobs(mcp)
 
 
 # 预删除台账（/console/api/sysdelete*）：候选列表 + 对象全量快照 + 确认删除/保留。
-from .sys_delete_api import register_sys_delete  # noqa: E402
+from .sys_delete_api import register_sys_delete, register_rsi  # noqa: E402
 
 register_sys_delete(mcp)
+
+# RSI 飞轮只读接口（/console/api/rsi/*）：指标趋势 + 行动项列表。
+register_rsi(mcp)
 
 
 # 归档与作废面（t-20261202-7f6baa 后续，2026-12-02 用户授权）：

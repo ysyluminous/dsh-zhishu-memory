@@ -273,3 +273,50 @@ def register_sys_delete(mcp) -> None:  # noqa: ANN001
     mcp.custom_route("/console/api/sysdelete/detail", methods=["GET"])(det)
     mcp.custom_route("/console/api/sysdelete/decide", methods=["POST"])(_post(decide))
     mcp.custom_route("/console/api/sysdelete/register", methods=["POST"])(reg)
+
+
+# ---------------------------------------------------------------- RSI 飞轮只读接口
+
+def rsi_metrics(limit: int = 1) -> dict:
+    """每个指标取最近 N 个快照（用于趋势）。"""
+    rows = _rows(
+        "select metric, value, at from mem.rsi_metric "
+        "where id in (select id from (select id, row_number() over "
+        "(partition by metric order by at desc) rn from mem.rsi_metric) x where rn<= %s) "
+        "order by metric, at desc", (max(1, min(int(limit), 50)),))
+    out: dict[str, list] = {}
+    for r in rows:
+        out.setdefault(r["metric"], []).append({"v": float(r["value"]),
+                                                "at": str(r["at"])[:19]})
+    return {"metrics": out}
+
+
+def rsi_plans(user_id: str = "", state: str = "", limit: int = 100) -> dict:
+    uid = user_id or DEFAULT_USER
+    sql = ("select id,title,kind,state,priority,rationale,payload,result,claimed_by,"
+           "created_at,updated_at from mem.rsi_plan where 1=1")
+    params: list[Any] = []
+    if state:
+        sql += " and state=%s"
+        params.append(state)
+    sql += f" order by priority, created_at desc limit {max(1, min(int(limit), 500))}"
+    return {"items": _rows(sql, tuple(params))}
+
+
+def register_rsi(mcp) -> None:  # noqa: ANN001
+    def _uid(request: Request) -> str:
+        return str(getattr(request.state, "user_id", "") or DEFAULT_USER)
+
+    async def metrics(request: Request) -> JSONResponse:
+        try:
+            lim = int(request.query_params.get("limit", "1"))
+        except ValueError:
+            lim = 1
+        return JSONResponse(rsi_metrics(lim))
+
+    async def plans(request: Request) -> JSONResponse:
+        return JSONResponse(rsi_plans(_uid(request), request.query_params.get("state", ""),
+                                      int(request.query_params.get("limit", "100") or 100)))
+
+    mcp.custom_route("/console/api/rsi/metrics", methods=["GET"])(metrics)
+    mcp.custom_route("/console/api/rsi/plans", methods=["GET"])(plans)
