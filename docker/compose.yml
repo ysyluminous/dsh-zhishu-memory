@@ -43,7 +43,7 @@ services:
     build:
       context: ..
       dockerfile: docker/app.Dockerfile
-    image: zhishu-mem-app:20261207a
+    image: zhishu-mem-app:20261208d
     container_name: zhishu-mem-app
     restart: unless-stopped
     depends_on:
@@ -77,7 +77,7 @@ services:
       # 台账与 /health 要能自报「我是哪个容器、哪版镜像」（2026-11-27 定）。
       # 改 tag 时这两行要一起改，启动台账和 /health 就跟着对。
       MEM_CONTAINER_NAME: zhishu-mem-app
-      MEM_IMAGE_TAG: zhishu-mem-app:20261207a
+      MEM_IMAGE_TAG: zhishu-mem-app:20261208d
       DSH_ENV: ${DSH_ENV:-prod}
       TZ: Asia/Shanghai
     ports:
@@ -85,6 +85,10 @@ services:
     volumes:
       # 文件型存储（audit / observations / issues / actions / compat）
       - ${MEM_DATA_DIR:-../data}:/data
+      # 摘要/流水线产物单独挂载：不让它落到 MEM_DATA_DIR（当前指向 zhishu 主仓 data）
+      - ${MEM_SUMMARY_DIR:-../summaries}:/data/summaries
+      # 向量识别队列（embedded/written/failed）：同样不落 MEM_DATA_DIR
+      - ${MEM_VECTOR_DIR:-../vector_queue}:/data/vector_queue
       # 服务日志（logging_setup 写 ~/.dsh/zhishu-memory/logs）
       - ${MEM_LOG_DIR:-../logs}:/root/.dsh/zhishu-memory/logs
       # MCP 审计（mcp_audit.py 默认写 BASE/logs）：挂同一份宿主目录，
@@ -116,7 +120,7 @@ services:
     build:
       context: ..
       dockerfile: docker/panel.Dockerfile
-    image: zhishu-mem-panel:20261203b
+    image: zhishu-mem-panel:20261208a
     container_name: zhishu-mem-panel
     restart: unless-stopped
     depends_on:

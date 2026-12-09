@@ -1,0 +1,257 @@
+# 历史版本巡检候选清单 2026-12-08
+
+> 工具 `python tools/version_triage.py` 生成。**只是候选清单**：登记接替要用户拍板，夜里不自动登记（2026-11-29 定，方案 `docs/ops/version-scheme-20261129.md`）。
+
+## 版本层现状
+
+- 接替登记 `mem.supersede`：31 行
+- 版本流水 `mem.doc_version`：626 行
+- 被接替隐藏的旧条：31 条
+- 已设复审日：25 条，其中到期：9 条
+- 同标题多篇的标题数：160 个
+
+## A. 同标题多篇、没登记接替（40 个标题）
+
+这些是同主题积压（已排除 `file.md#L117` 这种行锚点——它们是同篇文档的多处引用，不是一个主题的多版）。检索不会自动隐藏它们；要不要定「谁接替谁」，逐条拍。
+
+- **memory**（16 篇，最新 2026-12-05T14:42）
+  - `workbuddy/20260403165852/.workbuddy/memory/MEMORY.md`
+  - `workbuddy/20260403165855/.workbuddy/memory/MEMORY.md`
+  - `workbuddy/20260403170349/.workbuddy/memory/MEMORY.md`
+  - `workbuddy/20260407141722/.workbuddy/memory/MEMORY.md`
+  - `workbuddy/20260407141725/.workbuddy/memory/MEMORY.md`
+  - `workbuddy/20260407141851/.workbuddy/memory/MEMORY.md`
+- **2026-11-11**（6 篇，最新 2026-12-05T14:42）
+  - `workbuddy/2026-11-11-00-05-53/.workbuddy/memory/2026-11-11.md`
+  - `workbuddy/2026-11-11-00-24-30/.workbuddy/memory/2026-11-11.md`
+  - `workbuddy/2026-11-11-00-47-00/.workbuddy/memory/2026-11-11.md`
+  - `workbuddy/2026-11-11-01-46-29/.workbuddy/memory/2026-11-11.md`
+  - `workbuddy/2026-11-11-11-16-53/.workbuddy/memory/2026-11-11.md`
+  - `workbuddy/2026-11-11-16-42-54/.workbuddy/memory/2026-11-11.md`
+- **2026-12-05 工作日志**（4 篇，最新 2026-12-05T14:42）
+  - `workbuddy/2026-12-05-10-23-52/.workbuddy/memory/2026-12-05.md`
+  - `workbuddy/2026-12-05-10-52-36/.workbuddy/memory/2026-12-05.md`
+  - `workbuddy/2026-12-05-19-11-28/.workbuddy/memory/2026-12-05.md`
+  - `workbuddy/2026-12-05-19-22-33/.workbuddy/memory/2026-12-05.md`
+- **<名> · 思维框架**（3 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/packs/_template/pack.md`
+  - `ans/packs/_template/pack.md`
+  - `presets/pack/packs/_template/pack.md`
+- **包登记表（registry）**（3 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/packs/registry.md`
+  - `ans/packs/registry.md`
+  - `presets/pack/packs/registry.md`
+- **贝叶斯更新与预测校准 · 方法包**（3 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/packs/bayes/pack.md`
+  - `ans/packs/bayes/pack.md`
+  - `presets/pack/packs/bayes/pack.md`
+- **模型包契约（pack contract）· v0.1**（3 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/packs/README.md`
+  - `ans/packs/README.md`
+  - `presets/pack/packs/README.md`
+- **charlie munger · 思维框架**（3 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/packs/munger/pack.md`
+  - `ans/packs/munger/pack.md`
+  - `presets/pack/packs/munger/pack.md`
+- **2026-11 倾倒区**（3 篇，最新 2026-12-07T03:12）
+  - `ans/inbox/2026-11.chief.md`
+  - `ans/inbox/2026-11.dsh.md`
+  - `ans/inbox/2026-11.opencode.md`
+- **2026-11-09**（3 篇，最新 2026-12-05T14:42）
+  - `workbuddy/2026-11-09-01-00-00/.workbuddy/memory/2026-11-09.md`
+  - `workbuddy/2026-11-09-10-02-34/.workbuddy/memory/2026-11-09.md`
+  - `workbuddy/2026-11-09-14-22-52/.workbuddy/memory/2026-11-09.md`
+- **2026-11-25**（3 篇，最新 2026-12-05T14:42）
+  - `workbuddy/2026-11-09-04-26-12/.workbuddy/memory/2026-11-25.md`
+  - `workbuddy/2026-11-12-08-59-26/.workbuddy/memory/2026-11-25.md`
+  - `workbuddy/2026-11-15-23-00-07/.workbuddy/memory/2026-11-25.md`
+- **2026-12-02 工作日志**（3 篇，最新 2026-12-05T14:42）
+  - `workbuddy/2026-12-02-14-20-58/.workbuddy/memory/2026-12-02.md`
+  - `workbuddy/2026-12-02-15-12-24/.workbuddy/memory/2026-12-02.md`
+  - `workbuddy/2026-12-02-21-46-19/.workbuddy/memory/2026-12-02.md`
+- **2026-12-05**（3 篇，最新 2026-12-05T14:42）
+  - `workbuddy/2026-12-05-10-42-55/.workbuddy/memory/2026-12-05.md`
+  - `workbuddy/2026-12-05-15-32-27/.workbuddy/memory/2026-12-05.md`
+  - `workbuddy/2026-12-05-21-15-04/.workbuddy/memory/2026-12-05.md`
+- **合规快照 2026-11-17**（3 篇，最新 2026-11-17T08:24）
+  - `cloud/owner/20261117-6a3b5dc2.md`
+  - `cloud/owner/20261117-8a6f815d.md`
+  - `cloud/owner/20261117-d5ff56a7.md`
+- **从零开始：建自己的私有库，并让任何 ai 用上**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/docs/getting-started.md`
+  - `presets/flow/docs/getting-started.md`
+- **数据飞轮：每天自检，持续打通**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/docs/flywheel.md`
+  - `presets/flow/docs/flywheel.md`
+- **inbox.md**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/templates/inbox.md`
+  - `presets/template/templates/inbox.md`
+- **search.mjs**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/scripts/search.mjs`
+  - `ans/scripts/search.mjs`
+- **出处与版权提示（notice）**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/NOTICE.md`
+  - `presets/skill/NOTICE.md`
+- **ai-native self · 个人 ai 原生基座**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/SKILL.md`
+  - `presets/skill/SKILL.md`
+- **entity.md**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/templates/entity.md`
+  - `presets/template/templates/entity.md`
+- **内核 · 结构件（person-agnostic）**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/kernel/principles.md`
+  - `presets/flow/kernel/principles.md`
+- **ai-native-self · 个人 ai 原生基座**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/README.md`
+  - `presets/skill/README.md`
+- **q.mjs**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/scripts/q.mjs`
+  - `ans/scripts/q.mjs`
+- **artifact.md**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/templates/artifact.md`
+  - `presets/template/templates/artifact.md`
+- **进化协议 · 评估 → 改进 → 测试 → 保留或回滚**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/docs/evolution.md`
+  - `presets/flow/docs/evolution.md`
+- **decision.md**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/templates/decision.md`
+  - `presets/template/templates/decision.md`
+- **内核 · 采集协议（capture）**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/kernel/capture.md`
+  - `presets/flow/kernel/capture.md`
+- **review-month.md**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/templates/review-month.md`
+  - `presets/template/templates/review-month.md`
+- **bayes 包材料出处指针**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/packs/bayes/sources/links.md`
+  - `ans/packs/bayes/sources/links.md`
+- **munger 包材料出处指针**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/packs/munger/sources/links.md`
+  - `ans/packs/munger/sources/links.md`
+- **capture.mjs**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/scripts/capture.mjs`
+  - `ans/scripts/capture.mjs`
+- **多 ai 共享记忆、决策与会话**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/docs/shared-memory.md`
+  - `presets/flow/docs/shared-memory.md`
+- **可携带的定时任务**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/docs/task-registry.md`
+  - `presets/flow/docs/task-registry.md`
+- **隐私硬约束（privacy）**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/PRIVACY.md`
+  - `presets/skill/PRIVACY.md`
+- **agents.md · 内核仓库**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/AGENTS.md`
+  - `presets/skill/AGENTS.md`
+- **recall.mjs**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/scripts/recall.mjs`
+  - `ans/scripts/recall.mjs`
+- **智枢检索：推文、案例、协调、对话**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/docs/zhishu-search.md`
+  - `presets/flow/docs/zhishu-search.md`
+- **belief.md**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/templates/belief.md`
+  - `presets/template/templates/belief.md`
+- **对话召回：把 16 类 ai 工具的历史接进 kernel**（2 篇，最新 2026-12-07T03:12）
+  - `ans-kernel/docs/history.md`
+  - `presets/flow/docs/history.md`
+
+## B. 正文像更正、没登记接替（40 条）
+
+写回时没带 `supersedes`，旧口径还留在检索面。要接替就补登记，不接替就不用管。
+
+- `cloud/owner/pending/20261208-a65c81e1.md`｜decision｜2026-12-07T17:29｜summarize_local.py 双修复完成（只改 tools/summarize_local.py，git status 确认未动其它文件）：①摘要混入前言——PROMPT 改为「只输出一段不超过80字的摘要正文…不要输出思考过程/要
+  - summarize_local.py 双修复完成（只改 tools/summarize_local.py，git status 确认未动其它文件）：①摘要混入前言——PROMPT 改为「只输出一段不超过80字的摘要正文…不要输出思考过程/要点/字数/用户要求等任何前言；不要分行」（保留 enable_thinking=
+- `cloud/owner/rejected/20261207-30a63d15.md`｜decision｜2026-12-07T13:49｜本地 Qwen4 不支持工具调用→夜间主力改为 qiniu+teleai，本地只做纯文本
+  - 【夜间飞轮 · 冒烟结论 · 2026-12-07 23:30】本地 Qwen4-35B（zlai-local/5173）**不支持标准工具调用**：实测它把 `<tool_call><function=read ...>` 当正文输出，没有真正触发工具。chat 能回话但不等于会调工具。 结论与调整：①禁止把 zla
+- `cloud/owner/20261207-155df2bc.md`｜decision｜2026-12-07T13:18｜巡检 23:10：opencode-go 额度耗尽→模型路由改为 teleai/longcat/qiniu；巡检提示词已更新
+  - 本轮：①复盘——上轮产出有（CPU 版删除、GPU 稳定 13ms、代理已派），唯一阻塞是 opencode-go 月度额度耗尽导致 worker 报错（第 1 次）。②按防死循环规则换路：把巡检提示词里的模型分配改成 qiniu/teleai/longcat，明确禁止再用 opencode-go/*；旧 automa
+- `cloud/owner/20261207-7b61099d.md`｜decision｜2026-12-07T11:56｜部署验收：zhishu-mem-app 重建 pass（work_mode 生效 + 9 条旧规则不再注入）
+  - 【部署验收 · zhishu-mem-app 重建】验收方 catpaw，2026-12-07 21:05。结论：pass。 构建：docker compose up -d --build app 完成（约 12 分钟，主要耗在 pip 依赖与镜像导出），容器 Recreated → Started，现 Up 且 he
+- `cloud/owner/20261207-7db1747a.md`｜decision｜2026-12-07T10:37｜独立验收：B1 软作废联动 pass（本地实测 477/0、history 可回）；未部署是唯一缺口
+  - 【独立验收 · t-20261207-2d7a0f 记忆 B1】验收方 catpaw，2026-12-07 19:40。结论：pass（conditional：未部署）。 我在本机用 .env 的 local_dev_only 跑真实代码验证（容器仍是旧镜像，MCP 走的是旧代码，所以不能用 MCP 验）： - tes
+- `cloud/owner/pending/20261207-6491bf7d.md`｜decision｜2026-12-07T10:35｜B1 软作废生效修复（t-20261207-2d7a0f，2026-12-07）：三处联动，软作废后 search/rule_list/gate 一致隐藏，doc_get 仍可取，recover 后恢复。
+  - B1 软作废生效修复（t-20261207-2d7a0f，2026-12-07）：三处联动，软作废后 search/rule_list/gate 一致隐藏，doc_get 仍可取，recover 后恢复。 ① content_void 同步投影：archive_tools.py:98 _project_void→doc
+- `cloud/owner/pending/20261207-b87da177.md`｜decision｜2026-12-07T10:19｜巡检 19:20：复盘+派 B1 修软作废
+  - 本轮：①复盘——上一轮真实产出有（R3 验收、Lane A 100 条上线、Lane B 验收、G3 验收发现缺陷、立 B1 卡）；同一错误里 finish 参数 JSON 已连续 2 次，已在派单 prompt 写死规避，本轮未再复现；上一轮承诺的「补描述」因等账号主回复未做，属我的空转，本轮改派不改等。②产出——派
+- `cloud/owner/pending/20261207-ebc895d7.md`｜decision｜2026-12-07T10:01｜G3 治理（卡 t-20261207-58a355）完成：9 条明确被取代的旧规则已 content_void(hard=false) 软作废，search 检索面全部隐藏、doc_get 原文仍可取，content_recover 可恢复
+  - G3 治理（卡 t-20261207-58a355）完成：9 条明确被取代的旧规则已 content_void(hard=false) 软作废，search 检索面全部隐藏、doc_get 原文仍可取，content_recover 可恢复。清单：①版本锁链 3 条旧版 cac26794/01ba6ce0/e6e085
+- `cloud/owner/20261207-e0a26061.md`｜rule｜2026-12-07T06:36｜【强制】老大派活改走岗位子智能体（audit/worker/scout），不再要人肉转发话术
+  - 2026-12-07 账号主定：不再「老大出话术→用户复制→发给别的 AI」这一套（要一直盯着，不盯就停）。改为主控直接派子智能体，会话级管控。  一、岗位子智能体（定义在 C:\Users\asywr\.config\opencode\agents\，mode=subagent，随配置热加载） - audit（审计岗
+- `cloud/owner/pending/20261207-6650747e.md`｜decision｜2026-12-07T05:41｜[技术副总] 2026-12-07 · 撤回误判：41012 采集器「没有拉起源」。我先前说「有看门狗在拉起 PS1」是错的——13:27:38 出现的 73368/66748 是我自己 Stop-Process 命令的 powershel
+  - [技术副总] 2026-12-07 · 撤回误判：41012 采集器「没有拉起源」。我先前说「有看门狗在拉起 PS1」是错的——13:27:38 出现的 73368/66748 是我自己 Stop-Process 命令的 powershell 子进程，命令行文本含 docker-events-41012.ps1 字样被
+- `ans-kernel/docs/pg-native-memory.md`｜spec｜2026-12-07T03:12｜PG 原生记忆：跨机器不再依赖 git
+  - # PG 原生记忆：跨机器不再依赖 git  > 2026-11-13 · 内核方法文档 > 结论：跨机器以 PG16 `mem` 为共享层，Markdown 保留为本地日志与导出，不再作为跨机同步的唯一通道。  ## 1. 为什么改  git 适合版本化，不适合当跨机实时共享：  - 两台机器要同时写，会冲突、要合并
+- `cloud/owner/20261204-7250c054.md`｜event｜2026-12-03T19:16｜02:30 夜间摘要档：8 个降级 conversation 项全量重跑落库（extract 1132→1470，+338）；「mausbot 正文源未打通」前提被推翻
+  - 【02:30 档】2026-12-04 夜间 mem 摘要值守（automation HJW1IGHB3XBg_1x9osGH8，session 4e1f86e0，第 4 实例）。一、增量：上档 next_action #4 列为阻塞的「8 个降级 conversation 项（7×mausbot + 1×qoder）
+- `cloud/owner/20261204-d75a1f69.md`｜event｜2026-12-03T17:45｜01:30 夜间摘要档：c2ec 全量重跑落库复验（extract 7→73）；新发现 DSN 漂移已实际打断线上 MCP search（公共区 connection refused）；更正上档 cms.search_docs 计数
+  - 【01:30 档】2026-12-04 01:30 夜间 mem 摘要值守（automation HJW1IGHB3XBg_1x9osGH8，session 392765e1，与 00:17 档 5368ee68 / 00:30 档 042778d2 并发）。  一、c2ec7665bd184328b791 全量正文重
+- `cloud/owner/pending/20261202-deefac25.md`｜note｜2026-12-02T09:41｜方案｜MCP 工具面扩面：任务/请示/作废/归档增删查改
+  - 出处：idea#ec7465b0007d4d75a1f1（2026-12-02 实测：注册/请示/归档都要 docker+python 绕路）。  本次扩面新增：collab_task_register、ask_register/list/detail/answer、content_void/recover、archi
+- `cloud/owner/pending/20261202-8605f655.md`｜decision｜2026-12-02T07:18｜t-20261202-3905a3 独立验收 pass(conditional)：workbuddy 补第二方签字，不推翻 done
+  - 【独立验收完成】t-20261202-3905a3（岗位模型+一岗一主互斥，P0）由 workbuddy 做独立验收（执行方 catpaw，ai_id 不同，符合 9796ccfe），结论 pass(conditional)。三条 acceptance 逐条复现：A1 插第二条 exclusive arbiter 报 
+- `cloud/owner/20261202-7bb8bdb3.md`｜decision｜2026-12-02T02:50｜2026-12-02 MCP 扩面落地（账号主授权，推翻旧边界「创建/删除不上 MCP」）：归档四件套 archive_move(dry_run 默认 True)/archive_rollback(前置 omni_id 冲突检查)/arch
+  - 2026-12-02 MCP 扩面落地（账号主授权，推翻旧边界「创建/删除不上 MCP」）：归档四件套 archive_move(dry_run 默认 True)/archive_rollback(前置 omni_id 冲突检查)/archive_status/archive_log + 作废两件套 content_v
+- `cloud/owner/20261202-22c1287f.md`｜decision｜2026-12-02T02:50｜MCP 工具面扩面授权：任务/请示/作废/归档 增删查改可用
+  - 【决策】账号主 2026-12-02 授权 MCP 工具面扩面：创建/软删除(作废)/冷热归档 上 MCP（推翻 docs/MCP-TOOL-AUDIT.md 2026-11-19「创建不上 MCP」旧边界）。要求：复用 service 层函数不新造状态机；新工具必须同步 help/capabilities 与审计文档
+- `cloud/owner/pending/20261201-f6e5d0df.md`｜decision｜2026-12-01T08:13｜【总监·拆解 2026-12-01】X 探针「三库自动对齐」作废，本轮不建执行任务：已经没有第二个库可对齐。依据（16:05-16:10 逐条实测）：①架构已由账号主 2026-11-26 定档「只保留本地 Python 服务 + Dock
+  - 【总监·拆解 2026-12-01】X 探针「三库自动对齐」作废，本轮不建执行任务：已经没有第二个库可对齐。依据（16:05-16:10 逐条实测）：①架构已由账号主 2026-11-26 定档「只保留本地 Python 服务 + Docker PG16 一条路」，云端档/浏览器 chrome.storage 档下线（
+- `cloud/owner/20261201-18041071.md`｜rule｜2026-12-01T07:33｜本地模型红线改为：64K 双槽（q4_0）——单实例单槽作废
+  - 账号主拍板（ask-7c1993442d，选 A，批注：无）：Strata 本地红线由「单实例单槽（server.parallel=1）」改为「64K 双槽（q4_0）」，即本地量化档改为 64K 上下文 + parallel=2，量化 q4_0。 含义与配套：同一份模型权重开两条推理槽（两条独立 KV 上下文），允许
+- `cloud/owner/20261201-c8d11477.md`｜event｜2026-12-01T04:49｜12-01 更正：定锚已由审计副总 09:23 补齐（7.5%/1578.7ms），当日不记缺数
+  - [复盘手] 2026-12-01 · 更正（针对我 09:36 那条日记里的「定锚缺数」）： 今日定锚已由审计副总 09:23 补齐，数据有效：空召回 7.5%、P95 1578.7ms、唯一文档 66、top3 20.2%、稳定性 15/15。我 09:07:43 那次失败（RemoteDisconnected，断在
+- `cloud/owner/pending/20261201-4ca53e1f.md`｜artifact｜2026-12-01T04:41｜数据飞轮台账摘要 2026-12-01 收盘更正（审计副总）
+  - # 数据飞轮台账摘要 2026-12-01 收盘更正（审计副总）  取代同日 09:36 那条（cloud/owner/pending/20261201-25e076a9.md）里已过期的数。  ## 一、飞轮（今日趋势行 = 翻后复测） | 口径 | 空召回 | avg | P95 | 唯一src | top3(sr
+- `cloud/owner/pending/20261201-8baf3e80.md`｜decision｜2026-12-01T04:40｜drift 带方向、冻结改为合规解除、D 盘改区间口径
+  - [技术副总] 2026-12-01 · 三条口径改准：①drift 带方向——check_code_drift.py 加 classify(container/git/worktree 三方归一 sha)，direction 取值 git_ahead（容器落后待部署）/worktree_ahead（工作树改了未提交）/
+- `cloud/owner/20261201-4a4c2908.md`｜decision｜2026-12-01T04:21｜Pi 压缩阈值改为 12000/8000；Strata 64K 双槽已派工待夜间执行（ask-33 待拍板）
+  - 2026-12-01 opencode 会话 ses_dd088ee6fffefY417CVpDlpzPV 落地：  1) Pi 压缩参数已改：C:\Users\asywr\.pi\agent\settings.json 的 compaction.reserveTokens 26214→12000、keepRecent
+- `cloud/owner/pending/20261201-7a3ef86e.md`｜decision｜2026-12-01T04:15｜dev 容器开鉴权、撤回冻结改三件可做的事、六笔全在版（含剥离意外上线）
+  - [技术副总] 2026-12-01 · 三件：①dev 容器 41097 已开鉴权（MEM_REQUIRE_KEY=1，key 名 dev/41097，文件 tmp/dev-41097.key 不入 git；实测不带 key 401、带 x-api-key 200）——因为 dev 连生产 mem 库，require_
+- `cloud/owner/20261201-7fd73dac.md`｜postmortem｜2026-12-01T00:48｜12-01 夜报更正：ZhishuMemoryMaint 已禁用且两个维护任务巡检中途不可见，正规通路在 NAS 宿主机
+  - 【12-01 夜间巡检·计划任务复核更正】更正上一条里「计划任务登记在任务计划程序」的口径：08:19 读到 ZhishuMemoryMaint（TaskPath \，Enabled=False，LastRun 11-29 23:55，Result 0）与 ZhishuMemoryBackup（Enabled=True
+- `cloud/owner/pending/20261201-12bbcb4a.md`｜decision｜2026-11-30T16:15｜上下文菜单落地：缓存真源更正为97.97%已开、Ctx加健康报告页签、关键词相关度脚本
+  - 2026-12-01 00:10 账号主拍板三项（打开缓存采集/菜单做B/相关度用B关键词命中），全部落地。**重大更正**：上一轮我断言『缓存根本没采集』是错的——只看 mem.ctx_trace（编排留痕表，无缓存字段）就下结论；真实缓存在 mem.token_daily，43天/9709次调用/缓存读取33.7亿
+- `cloud/owner/20261130-2efdf1c0.md`｜decision｜2026-11-30T13:35｜看板状态切换口径更正：从二元改为六列真实业务状态 tab
+  - 更正 21:16 那条「每列打开/已关闭切换」（cloud/owner/20261130-378ff797.md / git e8e123e）：二元切换是理解窄了，账号主 21:28 明确要按卡片真实业务状态分 tab、六列一次做全。现行口径见 cloud/owner/20261130-e63eaf45.md / gi
+- `cloud/owner/20261130-25707698.md`｜decision｜2026-11-30T13:33｜根因更正：引擎已是单槽，128k 落盘是 KV 4.1GiB 超预算 2.7GiB；推荐 --kv q4_0 减半
+  - 【更正上一条】上一条把落 SSD 归因于「槽数×128k」，实测不成立：AppData/Local/Strata/install/strata-swift-iq3_xxs.log（16647 行）中「parallel requests: N asked, the engine runs N」出现 0 次（该行仅在槽数>
+- `cloud/owner/20261130-7d03e7ce.md`｜decision｜2026-11-30T12:34｜Pi/Strata 128k 上下文与压缩参数（更正版：Strata 自己压 max_tokens，不裁提示词）
+  - 更正并定稿（取代 20261130-56f1ea4e，旧条「靠 llama.cpp 裁掉系统提示词兜底」是错的）。 【生效值】Strata 引擎：C:/Users/asywr/AppData/Local/Strata/launch/iq3_xxs-128k.json → --max-context 131072, --
+- `inbox/2026-11.opencode.md#20261112-e03`｜event｜2026-11-30T01:03｜wssb 导出与旧版对齐：前端导出固定默认文件名 税单明细.xlsx，下载延后释放 blob；Go 导出改为与旧 Java 一致的明细/汇总 sheet、表头、文件名清洗、空明细 400、明细 sheet 激活；补齐旧版模型下拉（新增 GE
+  - wssb 导出与旧版对齐：前端导出固定默认文件名 税单明细.xlsx，下载延后释放 blob；Go 导出改为与旧 Java 一致的明细/汇总 sheet、表头、文件名清洗、空明细 400、明细 sheet 激活；补齐旧版模型下拉（新增 GET /api/admin/wssb/models）；补齐 PDF 提示词中管理编
+- `inbox/2026-11.opencode.md#20261127-e08`｜event｜2026-11-30T01:03｜2026-11-27 智枢：CMS 详情页 SEO 改为接口字段（文章/模块/链接/资源，sys_module 文案清理，Article JSON-LD）；buildd 部署改为先传镜像后 compose up，实测 79 次探活仅 1 次
+  - 2026-11-27 智枢：CMS 详情页 SEO 改为接口字段（文章/模块/链接/资源，sys_module 文案清理，Article JSON-LD）；buildd 部署改为先传镜像后 compose up，实测 79 次探活仅 1 次 502（约 1-3 秒，原来约 60 秒）。
+- `inbox/2026-11.opencode.md#20261112-e04`｜event｜2026-11-30T01:03｜CMS 迁移新增面试题库：/cms/interview 改为 880 道 INTERVIEW 题列表，支持关键词/难度/题型筛选与滚动加载；/cms/interview/[id] 展示题目、参考答案、关键点、解题思路、考察目的、核心原理、示
+  - CMS 迁移新增面试题库：/cms/interview 改为 880 道 INTERVIEW 题列表，支持关键词/难度/题型筛选与滚动加载；/cms/interview/[id] 展示题目、参考答案、关键点、解题思路、考察目的、核心原理、示例代码，难度/题型/频率中文化。Go 新增 GET /api/v1/cms/in
+- `cloud/owner/20261129-f13abc7b.md`｜decision｜2026-11-29T15:28｜撤回一条 rule 要三层闭合：摘注入层 + 版本链 supersede + 内容降级留痕（本轮补上第三层）
+  - 2026-11-29 复盘实测：夜间越权写的那条 rule（cloud/owner/20261129-fd5a470f.md「测试不得写生产语料 WO-F8」）撤得不干净。  实测三层状态： - 注入层：已摘。rule_list(include_all=true) 共 264 条（active 200），逐条 grep
+- `presets/flow/docs/pg-native-memory.md`｜preset｜2026-11-29T05:53｜PG 原生记忆：跨机器不再依赖 git
+  - # PG 原生记忆：跨机器不再依赖 git  > 2026-11-13 · 内核方法文档 > 结论：跨机器以 PG16 `mem` 为共享层，Markdown 保留为本地日志与导出，不再作为跨机同步的唯一通道。  ## 1. 为什么改  git 适合版本化，不适合当跨机实时共享：  - 两台机器要同时写，会冲突、要合并
+- `cloud/owner/20261129-b54523fe.md`｜postmortem｜2026-11-28T16:35｜本夜我自己踩的两个坑 + 两条要撤回的数字（晨间复看用）
+  - 本夜我自己踩的两个坑 + 两条要撤回的数字（晨间复看用）  坑一 编造 doc_id：我用 cloud/owner/20261129-4b51e9c9.md 去调 rule_set，这个 id 是我自己拼出来的，库里不存在。服务返回 {ok:false, error:找不到这条记忆}，没写进任何数据。正确做法：doc_
+- `cloud/owner/20261128-8e5d0563.md`｜rule｜2026-11-28T01:30｜空召回必须做复现才进结论；未登记重启改为自动检测
+  - [老大] 2026-11-28 · 定：空召回是单次取样、受索引/预热时序影响，不可直接当退化证据。口径改为每条空召回必须做复现（跑完自动抽≤5条、隔60s重试），产物出「首采/复现」两栏；复现率低于一半则该日空召回只记「未证实」，不进趋势、不立 P1。同时每轮采集必须带索引状态快照（/stats docs 数、upt
+- `cloud/owner/20261127-05326d06.md`｜decision｜2026-11-27T08:27｜分段块类型改为一级/二级/三级标题+正文，标题剥 HTML，正文用 AiEditor（2026-11-27）
+  - 2026-11-27 晚（第四批）：分段块类型与标题清洗定稿。  账号主：块类型应该是一级标题、二级标题、三级标题、正文；标题要去掉 HTML（<span style="font-size:24px"><strong>主要功能</strong></span> → 主要功能）；正文用之前的 AI 富文本组件。  落地： 
+- `cloud/owner/20261127-3322d1b9.md`｜rule｜2026-11-27T07:20｜一个身份只留一列码：复用 mz_user.code，不再建 invite_code
+  - 【一个身份不要两列码（2026-11-27 邀请码事故）】 1) 同一个用户已经有 app.mz_user.code（唯一索引、注册即生成），就不要再造 invite_code；两列并存必然看混（管理员 code=1930 / invite_code=0197）。 2) 新增“别名/邀请码/短码”前先问：现有唯一列能不
+- `cloud/owner/20261127-f0fe1243.md`｜decision｜2026-11-27T04:48｜链接权限继承改为查询时判定：资源门禁 ∩ 链接可见性，地址走 /open 解锁（2026-11-27）
+  - 2026-11-27 链接权限继承：改为查询时判定，不复制 sys_visibility 行、不回填。  问题：资源 2494 是「内容 FULL、下载需年费会员」（accessLevel=FULL, canDownload=false, downloadRequiredTier=annualVip），资源详情接口已清
+- `cloud/owner/rejected/20261127-ddeff221.md`｜decision｜2026-11-27T04:47｜链接权限继承改为查询时判定：资源门禁 ∩ 链接可见性，地址/提取码走 /open 解锁（2026-11-27）
+  - 2026-11-27 链接权限继承：改为查询时判定，不复制 sys_visibility 行、不回填。  问题：资源 2494 是「内容 FULL、下载需年费会员」（EvaluateResourceAccess: accessLevel=FULL, canDownload=false, downloadRequired
+
+## C. 复审到期（9 条）
+
+`remember` 时传过 `review_on` 的条目，到期进这份清单。
+
+- `cloud/owner/pending/20261204-d396d4ba.md`｜复审日 2026-03-01｜存量项重跑标准固化：rerun_guarded 脚本（G1/G2/G3 + 备份 + 独立 commit）
+- `cloud/owner/pending/20261201-87ac9d47.md`｜复审日 2026-03-01｜报告类产出落点定为铁律：报告进文档区按类别分，只有按天画图算数的指标才建表（ask-3e452b42ae 拍 A）
+- `cloud/owner/20261205-3ae43da5.md`｜复审日 2026-03-05｜删除/移动本地源前必须校验「本地字节 sha256+size == 库内 hash」，并做还原兑底扫描
+- `cloud/owner/20261203-6d06f58e.md`｜复审日 2026-12-04｜04:00 夜间摘要档：ZHISHU 仍 recovery，pending=0 且输入面无新增（未硬跑）
+- `cloud/owner/20261203-1ccf082e.md`｜复审日 2026-12-04｜03:30 夜间摘要档：ZHISHU 仍 recovery，pending=0 无可消费（未硬跑）
+- `cloud/owner/20261203-9df81f9b.md`｜复审日 2026-12-04｜03:00 夜间摘要档：ZHISHU 仍 recovery mode，无 pending 可消费（未硬跑）
+- `cloud/owner/pending/20261203-15ff8ea3.md`｜复审日 2026-12-04｜automation HJW1IGHB3XBg_1x9osGH8 疑似重复触发：02:00 与 02:30 双实例、memory.md 互相覆盖
+- `cloud/owner/pending/20261203-7d211085.md`｜复审日 2026-12-04｜mem 摘要夜班：cms_book_chapters 模板缺口已补，队列清零（附 CMS PG recovery 阻塞）
+- `cloud/owner/20261203-0e540626.md`｜复审日 2026-12-04｜cms 内容库 82.157.203.250:15432 故障致 3 条章节摘要降级（2026-12-03 夜）
+

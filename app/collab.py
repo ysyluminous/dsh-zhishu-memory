@@ -18,6 +18,8 @@ import logging
 import os
 import re
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -39,6 +41,34 @@ _VALID_MATCH = ("exact", "prefix", "glob", "regex")
 
 def _jsonb(v: Any) -> str:
     return json.dumps(v if v is not None else [], ensure_ascii=False)
+
+
+def _coerce_struct(v: Any, as_list: bool = False) -> Any:
+    """把「JSON 字符串 / 纯文本 / 已是结构」统一成可入 jsonb 的值（t-20261207-1a0c21）。
+
+    事故背景：调用方把纯文本（如 "自测结果，待独立验收"）传给
+    acceptance_result/done_items，上游 json.loads 抛错导致整单收口失败（已连续 3 次）。
+    容错口径：
+      - None / 空串 → None（沿用现有默认值）
+      - dict/list/数字/布尔 → 原样返回
+      - 能 json.loads 的字符串 → 解析后的结构
+      - 解析不了 → as_list=True 包成 [文本]，否则包成 {"text": 文本}——绝不整单失败
+    """
+    if v is None:
+        return None
+    if isinstance(v, (dict, list, bool, int, float)):
+        return v
+    if isinstance(v, (bytes, bytearray)):
+        v = v.decode("utf-8", "replace")
+    if not isinstance(v, str):
+        v = str(v)
+    s = v.strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except (TypeError, ValueError):
+        return [s] if as_list else {"text": s}
 
 
 # ── AI 画像 roster ────────────────────────────────────────────────────────────
@@ -380,7 +410,14 @@ def _run_log(task_id: str, event: str, ai_id: str = "", state_before: str = "",
              done_items: Any = None, undone_items: Any = None,
              acceptance: Any = None, user_id: str | None = None,
              run_id: str = "", ended: bool = False) -> int:
-    """任务执行日志写入（t-20261202-6a183f）：每次状态迁移落一行。"""
+    """任务执行日志写入（t-20261202-6a183f）：每次状态迁移落一行。
+
+    done_items/undone_items/acceptance 走 _coerce_struct 容错（t-20261207-1a0c21）：
+    纯文本自动包成 [] / {"text": ...}，不因 json.loads 失败丢整条 run_log。
+    """
+    done_items = _coerce_struct(done_items, as_list=True)
+    undone_items = _coerce_struct(undone_items, as_list=True)
+    acceptance = _coerce_struct(acceptance)
     _exec(
         """insert into mem.task_run_log
              (user_id, task_id, run_id, seq, ai_id, model, vendor, tool, via, event,
@@ -709,6 +746,16 @@ def dispatch(task_id: str, capability: str | None = None, ai_id: str | None = No
     _event("dispatch", from_ai="dispatcher", to_ai=ai["id"], task_id=task_id,
            payload={"capability": cap, "attempt": nxt, "want_model": str(t.get("want_model") or ""),
                      "forced": bool(chosen)}, user_id=uid)
+    # 双表对账（t-20261207-1a0c21）：dispatch 成功后 run_log 必须留一行，
+    # 否则事件流有 dispatch、执行日志没有，事后无法按 run_log 复盘到「谁派的」。
+    meta = _roster_meta(str(ai["id"]), uid)
+    _run_log(task_id, "dispatch", ai_id=str(ai["id"]),
+             state_before=str(t.get("state") or ""), state_after="dispatched",
+             model=meta["model"], vendor=meta["vendor"], tool=meta["tool"], via="dispatcher",
+             note=(f"attempt={nxt} want_ai={str(t.get('want_ai') or '') or '-'} "
+                   f"want_post={str(t.get('want_post') or '') or '-'} "
+                   f"capability={cap or '-'} forced={bool(chosen)}")[:500],
+             user_id=uid)
     log.info("dispatch %s -> %s (attempt=%d)", task_id, ai["id"], nxt)
     return {"ok": True, "id": task_id, "ai_id": ai["id"], "name": ai["name"], "attempt": nxt}
 
@@ -729,14 +776,16 @@ def _edge_rel_err(rel: str) -> str:
 
 
 # 节点 id 前缀白名单：必须是「已知实体类型」或「<user_id>:topic:<主题>」。
-_EDGE_ID_TYPES = ("task", "doc", "rule", "idea", "agent", "ask", "run", "board_card")
+_EDGE_ID_TYPES = ("task", "doc", "rule", "idea", "agent", "ask", "run",
+                   "board_card", "project")
 
 
 def _edge_node_kind(node_id: str, user_id: str) -> tuple[str, str]:
     """解析 node_id → (类型, 主键值)。
 
     支持两种写法：
-      - 带类型前缀：`task:t-xxx` / `doc:cloud/owner/x.md` / `owner:topic:默认公开`
+      - 带类型前缀：`task:t-xxx` / `doc:cloud/owner/x.md` / `project:zhishu-web` /
+        `owner:topic:默认公开`
       - doc/rule 直接用路径（历史 edge 里大量如此，兼容）：`cloud/owner/x.md`、`projects/yyy.md#L1`
     裸 id（既非已知前缀、也不像路径）一律拒绝。
     """
@@ -781,6 +830,10 @@ def _entity_exists(kind: str, key: str, user_id: str) -> bool:
             elif kind == "board_card":
                 cur.execute("select 1 from mem.task_board where user_id=%s and card_key=%s "
                             "limit 1", (user_id, key))
+            elif kind == "project":
+                # 项目实体存 mem.entity，id 形态 project:<key>（防悬空边）
+                cur.execute("select 1 from mem.entity where user_id=%s and id=%s limit 1",
+                            (user_id, f"project:{key}"))
             elif kind == "topic":
                 cur.execute("select 1 from mem.entity where user_id=%s and id=%s limit 1",
                             (user_id, f"{user_id}:topic:{key}"))
@@ -1211,14 +1264,21 @@ def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
         )
         if n != 1:
             raise ValueError(f"收口冲突：任务 {task_id} 状态已变化，不能置 done")
-        acc = acceptance_result if acceptance_result is not None else \
-            {"passed": True, "evidence": (anchor or "")[:300]}
+        acc = _coerce_struct(acceptance_result)
+        if acc is None:
+            acc = {"passed": True, "evidence": (anchor or "")[:300]}
         _run_log(task_id, "finish", ai_id=aid or owner, state_before=cur_state,
                  state_after="done", anchor=anchor, note=forced_note + (msg or ""),
                  done_items=done_items, undone_items=undone_items,
                  acceptance=acc, run_id=run_id, ended=True, user_id=uid)
-        _event("note", from_ai=aid or t["ai_id"], task_id=task_id,
-               payload={"done": True, "anchor": (anchor or "")[:300]}, user_id=uid)
+        # 事件流写 type=finish（t-20261207-1a0c21）：此前只能写 note+{done:true}，
+        # 事件流里查不到「收口」这一动作，写回四件套第 1 项因此对不上账。
+        _event("finish", from_ai=aid or t["ai_id"], task_id=task_id,
+               payload={"done": True, "state": "done", "anchor": (anchor or "")[:300],
+                        "acceptance_result": acc,
+                        "done_items": _coerce_struct(done_items, as_list=True),
+                        "undone_items": _coerce_struct(undone_items, as_list=True)},
+               user_id=uid)
         return {"ok": True, "state": "done"}
     return _fail_task(t, "handoff", msg or "执行方报错", uid)
 
@@ -1245,6 +1305,13 @@ def progress(task_id: str, ai_id: str = "", done_items: Any = None,
     _run_log(task_id, "progress", ai_id=aid or owner, state_before=cur_state,
              state_after=cur_state, done_items=done_items, undone_items=undone_items,
              note=note, via=via, user_id=uid)
+    # 事件流写 type=progress（t-20261207-1a0c21）：此前 progress 只落 run_log 不落事件，
+    # 事件流看不到过程交付，双表对不上。
+    _event("progress", from_ai=aid or owner, task_id=task_id,
+           payload={"note": (note or "")[:300],
+                    "done_items": _coerce_struct(done_items, as_list=True),
+                    "undone_items": _coerce_struct(undone_items, as_list=True)},
+           user_id=uid)
     return {"ok": True, "id": task_id}
 
 
@@ -1289,6 +1356,47 @@ def timeout_sweep(user_id: str | None = None) -> dict[str, Any]:
     if n:
         log.warning("collab timeout_sweep: %d task(s) timed out", n)
     return {"ok": True, "timed_out": n}
+
+
+COLLAB_SWEEP_INTERVAL_SEC = max(10, int(os.getenv("COLLAB_SWEEP_INTERVAL_SEC") or "60"))
+COLLAB_SWEEP_DELAY_SEC = max(0, int(os.getenv("COLLAB_SWEEP_DELAY_SEC") or "45"))
+_sweep_thread: threading.Thread | None = None
+
+
+def start_timeout_sweep_loop(user_id: str | None = None) -> threading.Thread | None:
+    """超时巡检上调度（t-20261207-1a0c21）。
+
+    问题：timeout_sweep 有代码、只有面板按钮（/console/api/collab/sweep）能触发，
+    事件流里的 timeout 全靠手动点——等于没调度。
+    做法：复用仓库既有调度模式（maintenance.start_loop 的 daemon 线程 + env 开关），
+    不新增常驻进程、不引入新调度器。启动后先等 COLLAB_SWEEP_DELAY_SEC（默认 45s），
+    之后每 COLLAB_SWEEP_INTERVAL_SEC（默认 60s）跑一轮；单轮异常只记日志不下线。
+    开关：COLLAB_SWEEP_LOOP=0 整体关闭（默认开）。
+    """
+    global _sweep_thread
+    if os.getenv("COLLAB_SWEEP_LOOP", "1").strip() == "0":
+        log.info("collab timeout sweep loop disabled by COLLAB_SWEEP_LOOP=0")
+        return None
+    if _sweep_thread is not None and _sweep_thread.is_alive():
+        return _sweep_thread
+
+    def loop() -> None:
+        time.sleep(COLLAB_SWEEP_DELAY_SEC)
+        while True:
+            try:
+                res = timeout_sweep(user_id)
+                if int(res.get("timed_out") or 0) == 0:
+                    log.debug("collab timeout_sweep: 0 task(s) timed out")
+            except Exception:  # noqa: BLE001 —— 巡检失败不许拖垮进程
+                log.exception("collab timeout sweep round failed")
+            time.sleep(COLLAB_SWEEP_INTERVAL_SEC)
+
+    _sweep_thread = threading.Thread(target=loop, name="collab-timeout-sweep",
+                                     daemon=True)
+    _sweep_thread.start()
+    log.info("collab timeout sweep loop started (initial %ss, interval %ss)",
+             COLLAB_SWEEP_DELAY_SEC, COLLAB_SWEEP_INTERVAL_SEC)
+    return _sweep_thread
 
 
 def review_reject(task_id: str, reviewer_ai: str, reason: str, evidence: str = "",

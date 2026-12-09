@@ -200,6 +200,19 @@ export const api = {
   orgHolders: ({ post_id = '', limit = 50 } = {}) =>
     getJSON(`/console/api/org/holders${qs({ post_id, limit })}`),
   orgHolderSwitch: (p) => postJSON('/console/api/org/holder/switch', p),
+  // 流水线（t-20261208-0dd36f）：两条流水线（摘要/向量）配置 + 进度 + 日志 + 单批触发/暂停
+  getPipelines: () => getJSON('/console/api/pipeline'),
+  getPipeline: (key) => getJSON(`/console/api/pipeline/${encodeURIComponent(key)}`),
+  putPipeline: (key, payload) => getJSON(`/console/api/pipeline/${encodeURIComponent(key)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+  }),
+  getPipelineStats: (key) => getJSON(`/console/api/pipeline/${encodeURIComponent(key)}/stats`),
+  getPipelineLogs: ({ key, tail = 200 } = {}) =>
+    getJSON(`/console/api/pipeline/${encodeURIComponent(key)}/logs${qs({ tail })}`),
+  runPipeline: (key, payload) => postJSON(`/console/api/pipeline/${encodeURIComponent(key)}/run`, payload ?? {}),
+  pausePipeline: (key) => postJSON(`/console/api/pipeline/${encodeURIComponent(key)}/pause`, {}),
 };
 
 // 加载 / 错误 / 重试三态一处管好，避免每个页面重复写 useEffect。

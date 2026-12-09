@@ -23,6 +23,9 @@ CONSOLE_REPO = pathlib.Path(r"D:\code\github\zhishu-local-ai")
 LOGS = MEM_REPO / "logs"
 LOGS.mkdir(parents=True, exist_ok=True)
 
+# 僵尸 running 任务阈值（分钟）：超过即视为卡死，由 has_running_task 自动回收（2026-12-07 S4）
+STALE_RUNNING_MIN = 40
+
 # 组件 -> (工作目录, 启动命令, 日志文件, 唯一识别串)
 COMPONENTS: dict[str, tuple[pathlib.Path, list[str], str, str]] = {
     "console": (CONSOLE_REPO,
@@ -210,10 +213,27 @@ def claim_task(agent_id: str) -> dict | None:
 
 
 def has_running_task() -> bool:
-    """是否有任务正在跑（单飞保护：避免多个 pi 同时打同一个推理后端）。"""
+    """是否有任务正在跑（单飞保护：避免多个 pi 同时打同一个推理后端）。
+    顺带回收僵尸：running 且 updated_at 超过 STALE_RUNNING_MIN 分钟的视为卡死，
+    自动置 failed，避免一个死任务永久占住单飞闸门（2026-12-07 S4）。"""
     try:
         with conn() as c:
             with c.cursor() as cur:
+                cur.execute(
+                    "update mem.agent_task set state='failed',updated_at=now() "
+                    "where state='running' and updated_at < now() - make_interval(mins => %s) "
+                    "returning id", (STALE_RUNNING_MIN,))
+                reaped = [r[0] for r in cur.fetchall()]
+                if reaped:
+                    cur.execute(
+                        "insert into mem.watchdog_log(level,msg) values ('warn',%s)",
+                        (f"回收僵尸 running 任务 {len(reaped)} 个: {','.join(reaped)[:300]}",))
+                    # 同步把这些任务对应的 rsi_plan 置 failed，避免计划侧留下永久 running（S5 配套）
+                    plan_ids = [t[4:] for t in reaped if t.startswith("rsi-")]
+                    if plan_ids:
+                        cur.execute(
+                            "update mem.rsi_plan set state='failed',updated_at=now() where id = any(%s)",
+                            (plan_ids,))
                 cur.execute("select 1 from mem.agent_task where state='running' limit 1")
                 return cur.fetchone() is not None
     except Exception:
@@ -226,5 +246,11 @@ def finish_task(tid: str, state: str, result: str) -> None:
             with c.cursor() as cur:
                 cur.execute("update mem.agent_task set state=%s,result=%s,updated_at=now() where id=%s",
                             (state, str(result)[:4000], tid))
+    except Exception:
+        pass
+    # RSI 计划闭环：任务 id 形如 rsi-<plan_id> 时回写 mem.rsi_plan 状态（2026-12-07 S5）
+    try:
+        from rsi_executor import on_task_finished  # noqa: E402
+        on_task_finished(tid, state)
     except Exception:
         pass

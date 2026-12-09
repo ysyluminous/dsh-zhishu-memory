@@ -43,6 +43,7 @@ import Rsi from './pages/Rsi';
 import ItemsDocs from './pages/ItemsDocs';
 import Org from './pages/Org';
 import SkillLibrary from './pages/SkillLibrary';
+import Pipeline from './pages/Pipeline';
 import Presets from './pages/Presets';
 import Trash from './pages/Trash';
 import Plans from './pages/Plans';
@@ -82,6 +83,7 @@ const PAGES = [
   { key: 'sysdelete', icon: <SafetyOutlined />, label: '预删除台账', el: <SysDelete /> },
   { key: 'rsi', icon: <ThunderboltOutlined />, label: 'RSI 飞轮', el: <Rsi /> },
   { key: 'skill-library', icon: <ThunderboltOutlined />, label: '技能库', el: <SkillLibrary /> },
+  { key: 'pipeline', icon: <ThunderboltOutlined />, label: '流水线', el: <Pipeline /> },
 ];
 
 // 导出给 #overview 架构大盘做「后端 route → 真实页面」归一化（t-20261202-9941f8）。

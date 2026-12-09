@@ -736,9 +736,13 @@ def search_public(query: str, limit: int = 10) -> list[dict[str, Any]]:
 
 
 def _search_rule_results(user_id: str, query: str,
-                         results: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """把已批准规则插到 search 结果最前面（pinned 无条件，其他按 query 命中）。"""
-    recs = [r for r in _rules.active(user_id)
+                         results: list[dict[str, Any]],
+                         include_history: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """把已批准规则插到 search 结果最前面（pinned 无条件，其他按 query 命中）。
+
+    include_history=true 时把已软作废的规则也纳进来（显式看历史才返回）。
+    """
+    recs = [r for r in _rules.active(user_id, include_voided=include_history)
             if r.get("kind") == "rule" or r.get("priority", 50) > 50]
     if not recs:
         return results, []
@@ -822,7 +826,7 @@ def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", inclu
     rule_items: list[dict[str, Any]] = []
     if scope != "public":
         try:
-            results, rule_items = _search_rule_results(user_id, query, results)
+            results, rule_items = _search_rule_results(user_id, query, results, include_history)
         except Exception:
             rule_items = []
 
@@ -859,6 +863,20 @@ def search(query: str, user_id: str, limit: int = 10, scope: str = "auto", inclu
                 _doc_version.annotate(vc, user_id, results + rule_items)
         except Exception:
             pass
+
+    # B1（t-20261207-2d7a0f）：检索面统一兜底过滤。
+    # 被软作废的条目 is_current=false（mem.doc_current 视图按 supersede 登记算），
+    # 默认不许出现在 results/rules 里；include_history=true 才保留（历史要查得到）。
+    # 判定用与 visibility 同一事实源的 hidden 集（supersede.jsonl，revive-aware），
+    # 而不是只看 is_current：投影（mem.supersede）可能滞后于 JSONL，
+    # 不能让投影滞后把已 recover 的条目继续藏住。
+    if scope != "public" and not include_history:
+        _hidden = set(_visibility.hidden_ids())
+        if _hidden:
+            results = [r for r in results
+                       if str(r.get("id") or "") not in _hidden]
+            rule_items = [r for r in rule_items
+                          if str(r.get("id") or "") not in _hidden]
 
     return {
         "query": query,
@@ -978,7 +996,11 @@ def rule_set(user_id: str, doc_id: str, priority: int | None = None,
 def rule_list(user_id: str, include_all: bool = False) -> dict[str, Any]:
     rows = _rules.active(user_id)
     if include_all:
-        rows = [r for r in _rules._fold().values() if r.get("uid") == user_id]
+        # B1（t-20261207-2d7a0f）：include_all 只放开 approved 过滤，不能把已软作废的规则
+        # 又放回来——它此前直接读 _fold()，绕过了 active() 的 supersede 过滤，是漏点之一。
+        voided = _rules.voided_ids()
+        rows = [r for r in _rules._fold().values()
+                if r.get("uid") == user_id and r.get("path") not in voided]
         rows.sort(key=lambda r: (bool(r.get("pinned")), int(r.get("priority") or 0)),
                   reverse=True)
     return {"ok": True, "count": len(rows), "rules": rows, "stats": _rules.stats(user_id)}

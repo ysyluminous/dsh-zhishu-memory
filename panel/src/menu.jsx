@@ -36,6 +36,7 @@ export const PAGE_META = {
   convs: { label: '会话', icon: <MessageOutlined /> },
   ctx: { label: '上下文', icon: <BranchesOutlined /> },
   'skill-library': { label: '技能库', icon: <ThunderboltOutlined /> },
+  pipeline: { label: '流水线', icon: <ThunderboltOutlined /> },
 };
 
 // 大类顺序即菜单顺序；子项顺序即组内顺序。
@@ -57,6 +58,7 @@ export const NAV_GROUPS = [
     { key: 'plans', label: '方案' },
     { key: 'presets', label: '预设' },
     { key: 'itemsdocs', label: '事项/文档' },
+    { key: 'pipeline', label: '流水线' },
   ] },
   { key: 'g-govern', label: '治理', icon: <SafetyOutlined />, children: [
     { key: 'gate', label: '门控' },

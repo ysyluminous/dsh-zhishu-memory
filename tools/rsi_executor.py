@@ -48,6 +48,22 @@ def dispatch(cur) -> list[dict]:
     return made
 
 
+def on_task_finished(task_id: str, task_state: str) -> None:
+    """pi 侧任务结束时回写对应 rsi_plan 状态，修复「只置 running 永不 done」（2026-12-07 S5）。
+    agent_task.id 约定为 rsi-<plan_id>（见 dispatch）。独立连接，容错不抛。"""
+    if not task_id.startswith("rsi-"):
+        return
+    plan_id = task_id[4:]
+    plan_state = {"done": "done", "running": "running"}.get(task_state, "failed")
+    try:
+        with psycopg.connect(MEM_DSN, connect_timeout=8) as c:
+            with c.cursor() as cur:
+                cur.execute("update mem.rsi_plan set state=%s, updated_at=now() where id=%s",
+                            (plan_state, plan_id))
+    except Exception:
+        pass
+
+
 def _sample_extracts(cur, limit=12):
     rows = _q(cur, """select id, kind, left(title,50), left(body,200)
                       from mem.extract

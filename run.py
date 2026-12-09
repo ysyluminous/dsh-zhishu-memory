@@ -76,6 +76,26 @@ if __name__ == "__main__":
     # 需要兜底时用 MEM_MAINTENANCE_LOOP=1 打开。
     if os.environ.get("MEM_MAINTENANCE_LOOP", "0").strip() == "1":
         maintenance.start_loop()
+    # 超时巡检上调度（t-20261207-1a0c21）：复用 maintenance.start_loop 同款 daemon 线程，
+    # 不新增常驻进程；默认开，COLLAB_SWEEP_LOOP=0 可关，间隔/首跑延迟见 app/collab.py。
+    try:
+        from app import collab as _collab
+
+        _collab.start_timeout_sweep_loop()
+    except Exception as _sweep_exc:  # noqa: BLE001 —— 巡检没起来不许拖垮服务启动
+        logging.getLogger("dsh-zhishu-memory.collab").warning(
+            "collab timeout sweep loop 未启动 error=%s detail=%s",
+            type(_sweep_exc).__name__, _sweep_exc)
+    # 流水线常驻执行器（t-20261208-3513f0）：摘要/向量两条流水线，60s 一轮，
+    # enabled=false 不取任务；embed 是骨架。PIPELINE_LOOP=0 可关，默认开。
+    try:
+        from app import pipeline_api as _pipeline
+
+        _pipeline.start_pipeline_loop()
+    except Exception as _pipe_exc:  # noqa: BLE001 —— 执行器没起来不许拖垮服务启动
+        logging.getLogger("dsh-zhishu-memory.pipeline").warning(
+            "pipeline loop 未启动 error=%s detail=%s",
+            type(_pipe_exc).__name__, _pipe_exc)
     # log_config=None：别让 uvicorn 把 handler 重新指回 stderr，那是黑洞。
     uvicorn.run(
         app, host=HOST, port=PORT, log_config=None, log_level=None,

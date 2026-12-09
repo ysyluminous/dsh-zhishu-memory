@@ -177,13 +177,38 @@ def update(path: str, **fields: Any) -> dict[str, Any] | None:
                     by="ai")
 
 
-def active(uid: str = "") -> list[dict[str, Any]]:
-    """已批准且未删除的规则/提权记录；按 mandatory > pinned > priority > 更新时间。"""
+def voided_ids() -> set[str]:
+    """当前被软作废（supersede 登记且未被 recover）的 doc path 集合。
+
+    B1（t-20261207-2d7a0f，2026-12-07）：规则层此前只认 approved/uid，不看 supersede，
+    于是 content_void 之后规则列表/gate 照旧注入旧规则——软作废等于没生效。
+    这里与 app/visibility.py 用同一事实源（supersede.jsonl，revive-aware）：
+      · 用 JSONL 而不是 mem.supersede，是因为前者是唯一事实源、且已处理 recover（revive）；
+        后者只是投影，投影滞后时不能反过来把已 recover 的规则继续藏住；
+      · 一次读成 set，active() 循环里只做 in 判断，不在每条记录上查文件/查库。
+    读失败返回空集：规则层不能因为读不到作废登记就整个崩掉。
+    """
+    try:
+        from . import supersede as _supersede
+        return set(_supersede.superseded_ids())
+    except Exception:
+        return set()
+
+
+def active(uid: str = "", include_voided: bool = False) -> list[dict[str, Any]]:
+    """已批准、未删除、未被软作废的规则/提权记录；按 mandatory > pinned > priority > 更新时间。
+
+    include_voided=True 只在 search(include_history=true) 里用：显式要看历史时，
+    被软作废的规则也要能查到（默认 None/False 仍然隐藏）。
+    """
+    voided = set() if include_voided else voided_ids()
     rows = []
     for rec in _fold().values():
         if not rec.get("approved"):
             continue
         if uid and rec.get("uid") != uid:
+            continue
+        if rec.get("path") in voided:
             continue
         rows.append(rec)
     rows.sort(key=lambda r: (bool(r.get("mandatory")), bool(r.get("pinned")),

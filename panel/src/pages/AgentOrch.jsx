@@ -8,6 +8,7 @@ const { Text } = Typography;
 
 export default function AgentOrch() {
   const coverage = useLoad(api.collabAgentCoverage, []);
+  const recent = useLoad(() => api.collabCoverageRecent(7), []);
   const [fillModal, setFillModal] = useState(null);   // {agent, dryRun}
   const [fillResult, setFillResult] = useState(null);
 
@@ -67,6 +68,34 @@ export default function AgentOrch() {
         <Table size="small" rowKey="id" loading={coverage.loading}
           columns={cols} dataSource={coverage.data?.agents || []}
           pagination={false} scroll={{ x: 800 }} />
+      </Card>
+
+      {/* 最近巡检（t-20261205-265c6a）：只读台账摘要，差异只记录不补写 */}
+      <Card size="small" title="最近巡检（每日 09:05 · 只记录不补写）"
+        extra={<Text type="secondary" style={{ fontSize: 11 }}>
+          一致 X/Y · 差异只记 skip_once · 连续 3 次升 notice
+        </Text>}>
+        {recent.error && <Alert type="warning" showIcon style={{ marginBottom: 8 }}
+          message={`巡检台账读取失败：${String(recent.error.message || recent.error)}`}
+          description="巡检脚本仍会独立运行并落 mem.doc；失败不静默，详见 logs/coverage-daily.log。" />}
+        <Table size="small" rowKey="path" loading={recent.loading} pagination={false}
+          dataSource={recent.data?.items || []}
+          columns={[
+            { title: '日期', dataIndex: 'date', width: 100 },
+            { title: '结论', dataIndex: 'consistent', width: 84,
+              render: (v) => <Tag color={v ? 'green' : 'orange'}>{v ? '一致' : '有差异'}</Tag> },
+            { title: '差异项', dataIndex: 'diffs', width: 80,
+              render: (v) => <Tag color={v > 0 ? 'red' : 'default'}>{v}</Tag> },
+            { title: 'notice', dataIndex: 'notices',
+              render: (v) => (v && v.length)
+                ? <Space size={4} wrap>{v.map((n, i) =>
+                    <Tag key={i} color="red">{n.agent} · {n.rule} · 连续{n.streak}</Tag>)}</Space>
+                : <Text type="secondary">无</Text> },
+            { title: '台账', dataIndex: 'path',
+              render: (v, r) => <a href={`/console/api/doc?path=${encodeURIComponent(v)}`}
+                target="_blank" rel="noreferrer">{v}</a> },
+          ]}
+          locale={{ emptyText: '暂无巡检台账（每日 09:05 自动生成）' }} />
       </Card>
 
       {/* 补齐 Modal（dry-run 预览 / 确认写入） */}

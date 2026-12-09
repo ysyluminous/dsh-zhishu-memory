@@ -528,6 +528,13 @@ register_org_supply(mcp)
 register_agent_jobs(mcp)
 
 
+# 流水线（/console/api/pipeline*，t-20261208-3513f0 P1）：摘要/向量两条流水线的
+# 配置（prompt_template）+ 进度（agent_job 按 recipe_key 聚合）+ 日志 + 单批触发 + pause。
+from .pipeline_api import register_pipeline  # noqa: E402
+
+register_pipeline(mcp)
+
+
 # 预删除台账（/console/api/sysdelete*）：候选列表 + 对象全量快照 + 确认删除/保留。
 from .sys_delete_api import register_sys_delete, register_rsi  # noqa: E402
 
@@ -591,7 +598,8 @@ from .collab import (claim, depends_on, finish, heartbeat, progress,
                      task_create, task_get as _task_get_svc, task_context as _task_context_svc,
                      task_list, task_update as _task_update_svc,
                      tasks_detail as _tasks_detail_svc,
-                     validate_card_brief)  # noqa: E402
+                     validate_card_brief,
+                     _coerce_struct as _coerce_struct_svc)  # noqa: E402
 _doc_list_fn = service.doc_list
 _search_svc = service.search
 
@@ -690,16 +698,19 @@ def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str
     """收口协作任务（写操作，ok=true 置 done / ok=false 走失败改派）。
 
     用途：干完活必须调：ok=true 时 state=done、finished_at=now、anchor 记产物
-    出处（文件:行号，≤300 字）；done_items/undone_items/acceptance_result 传
-    JSON 字符串（完成项/未完成项/验收结果，进 run_log）；ok=false 时按 handoff
-    走失败改派/升级（attempt+1，超限转人工并弹窗）。非本 AI 收口会被拒。
+    出处（文件:行号，≤300 字）；done_items/undone_items/acceptance_result 推荐传
+    JSON 字符串（完成项/未完成项/验收结果，进 run_log）；**传纯文本也容错**
+    （自动包成 [...] / {"text": ...}，不再整单失败，t-20261207-1a0c21）；
+    ok=false 时按 handoff 走失败改派/升级（attempt+1，超限转人工并弹窗）。非本 AI 收口会被拒。
     鉴权：user_id 由 x-api-key 解析；ai_id 自报（缺省回落任务记录的 ai_id）。
     """
     try:
         user = _need_user()
-        acc = json.loads(acceptance_result) if acceptance_result.strip() else None
-        d = json.loads(done_items) if done_items.strip() else None
-        u = json.loads(undone_items) if undone_items.strip() else None
+        # 容错（t-20261207-1a0c21）：纯文本/半截 JSON 不再整单失败——
+        # 解析不了就包成 [文本] / {"text": 文本}，由 collab._coerce_struct 统一兜底。
+        acc = _coerce_struct_svc(acceptance_result)
+        d = _coerce_struct_svc(done_items, as_list=True)
+        u = _coerce_struct_svc(undone_items, as_list=True)
         return finish(task_id, ok=ok, anchor=anchor, msg=msg, ai_id=ai_id, user_id=user["id"],
                       via=via, run_id=run_id, done_items=d, undone_items=u,
                       acceptance_result=acc)
@@ -764,8 +775,8 @@ def collab_task_progress(task_id: str, ai_id: str = "", done_items: str = "",
     """
     try:
         user = _need_user()
-        d = json.loads(done_items) if done_items.strip() else None
-        u = json.loads(undone_items) if undone_items.strip() else None
+        d = _coerce_struct_svc(done_items, as_list=True)
+        u = _coerce_struct_svc(undone_items, as_list=True)
         return progress(task_id, ai_id, done_items=d, undone_items=u, note=note,
                         user_id=user["id"])
     except Exception as e:

@@ -95,6 +95,45 @@ def _run_script(args: list[str], timeout: int = 900) -> dict[str, Any]:
         return {"ok": False, "exit": -1, "stdout": "", "stderr": f"超时（>{timeout}s）"}
 
 
+def _project_void(path: str, user_id: str) -> dict[str, Any]:
+    """软作废后立刻把 supersede 登记投影进 mem.supersede（B1，t-20261207-2d7a0f）。
+
+    历史 bug：content_void 只写 supersede.jsonl + audit，不碰投影表；检索/规则侧各自
+    只认自己的过滤，结果软作废登记了但规则列表/gate 照旧注入。JSONL 仍是唯一事实源，
+    这里只是把它同步投影到 mem.supersede，让面板/版本视图/其它消费者立刻可见。
+    投影失败不回滚作废（JSONL 已落，作废语义有效），把状态回给调用方。
+    """
+    try:
+        import psycopg
+        from . import doc_version as _doc_version
+
+        with psycopg.connect(_dsn_of()) as conn:
+            res = _doc_version.project(conn, user_id=user_id)
+        return {"ok": bool(res.get("ok")), "wrote_supersede": res.get("wrote_supersede")}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def _unproject_void(path: str, user_id: str) -> dict[str, Any]:
+    """content_recover 后把该条从 mem.supersede 投影里撤掉（B1）。
+
+    project() 只做 upsert、不删行，而 supersede.jsonl 的 recover 是追加一条 revive；
+    不同步删投影行，mem.doc_current 会一直把已恢复的条目标成 is_current=false，
+    面板和 SQL JOIN 看不到它已恢复。这里只删这一条投影，不动 JSONL 事实源。
+    """
+    try:
+        import psycopg
+
+        with psycopg.connect(_dsn_of()) as conn:
+            with conn.cursor() as cur:
+                cur.execute("delete from mem.supersede where superseded_id=%s and user_id=%s",
+                            (path, user_id))
+            conn.commit()
+        return {"ok": True, "deleted": path}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 def register_archive_tools(mcp) -> None:  # noqa: ANN001
     """归档四件套 + 作废两件套（mcp_server.py 调用）。"""
 
@@ -295,11 +334,16 @@ def register_archive_tools(mcp) -> None:  # noqa: ANN001
                         "note": "已物理删除，不可恢复"}
             rec = _supersede.add(path, "void:" + datetime.now(timezone.utc)
                                  .strftime("%Y%m%d"), reason, "mcp")
+            # B1（t-20261207-2d7a0f）：软作废必须同步投影，否则 mem.supersede / 面板 /
+            # 版本视图看不到，软作废等于只写了一半。投影失败不影响作废本身（JSONL 已落）。
+            proj = _project_void(path, user["id"])
             _tb.audit(user_id=user["id"], card_key="", action="void",
                       actor="mcp", note=f"{path} :: {reason}"[:400],
-                      payload={"target": target, "hard": False, "rev": rec.get("reason")})
+                      payload={"target": target, "hard": False, "rev": rec.get("reason"),
+                               "projection": proj})
             return {"ok": True, "hard": False, "path": path, "void": rec,
-                    "note": "已软作废（检索面隐藏，doc_get 原文仍可取）；content_recover 可恢复"}
+                    "projection": proj,
+                    "note": "已软作废（检索面/规则列表隐藏，doc_get 原文仍可取）；content_recover 可恢复"}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
@@ -316,9 +360,12 @@ def register_archive_tools(mcp) -> None:  # noqa: ANN001
                 return {"ok": False, "error": f"找不到内容：{target}（{doc.get('error')}）"}
             path = doc["id"]
             rec = _supersede.revive(path, "mcp")
+            # B1：recover 后同步撤掉投影行，否则 mem.doc_current 仍判 is_current=false。
+            unproj = _unproject_void(path, DEFAULT_USER)
             _tb.audit(user_id=DEFAULT_USER, card_key="", action="recover",
-                      actor="mcp", note=path[:400], payload={"target": target})
-            return {"ok": True, "path": path, "revive": rec,
+                      actor="mcp", note=path[:400],
+                      payload={"target": target, "unprojection": unproj})
+            return {"ok": True, "path": path, "revive": rec, "unprojection": unproj,
                     "note": "已恢复可见（检索面重新出现）"}
         except Exception as e:
             return {"ok": False, "error": str(e)}

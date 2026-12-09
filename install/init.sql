@@ -2044,7 +2044,14 @@ CREATE TABLE IF NOT EXISTS mem.prompt_template (
     model text DEFAULT ''::text NOT NULL,
     temperature numeric,
     enabled boolean DEFAULT true NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    -- 活表 R1（t-20261207-1481f3）：recipe 执行参数（prompt_template = 准 recipe）
+    selector_sql text,
+    agent_post text,
+    batch_size integer DEFAULT 20 NOT NULL,
+    concurrency integer DEFAULT 1 NOT NULL,
+    output_target text,
+    retry_max integer DEFAULT 2 NOT NULL
 );
 
 
@@ -6887,7 +6894,7 @@ alter table mem.collab_event add constraint collab_event_type_ck
                     'rescue_start','rescue_done','escalate','note',
                     'blocked','claim_forced','dispatch_forced','timeout_skip',
                      'audit_pass','audit_conditional_pass','audit_reject','review_missing',
-                     'task_update'));
+                     'task_update','finish','progress'));
 
 create index if not exists idx_collab_event_ts on mem.collab_event (user_id, ts desc);
 create index if not exists idx_collab_event_task on mem.collab_event (task_id);
@@ -7440,7 +7447,7 @@ alter table mem.task_run_log add constraint task_run_log_event_ck
                      'reassign','escalate','import',
                      'blocked','claim_forced','dispatch_forced','timeout_skip',
                      'audit_pass','audit_conditional_pass','audit_reject','review_missing',
-                     'task_update'));
+                     'task_update','dispatch'));
 
 create index if not exists idx_task_run_log_task on mem.task_run_log (user_id, task_id, id);
 create index if not exists idx_task_run_log_ai on mem.task_run_log (user_id, ai_id, started_at desc);
@@ -10892,6 +10899,68 @@ CREATE TABLE IF NOT EXISTS mem.queue_alert (
 COMMENT ON TABLE mem.queue_alert IS '队列消化断档告警（t-20261202-0311d5）：同类 open 告警去重，恢复消化自动 resolve';
 CREATE INDEX IF NOT EXISTS queue_alert_open_idx
     ON mem.queue_alert (user_id, kind) WHERE resolved_at IS NULL;
+
+-- ── migrations/2026-12-07-work-mode.sql（t-20261207-63bca4 自由模式/决策模式单一真源）──
+-- 复用 mem.item_state(subject_type='work_mode', subject_id='owner')，不新建表；只补到期列。
+alter table mem.item_state add column if not exists until_at timestamptz;
+comment on column mem.item_state.until_at is
+  '到期时间（work_mode 用）：until_at 到期后读路径自动回落 decision 并注明；其余 subject_type 不写此列';
+
+-- ── migrations/2026-12-05-agent-job.sql + 2026-12-05-agent-job-source-text.sql + 2026-12-07-live-table-recipe-job.sql（活表 R1 t-20261207-1481f3）──
+-- 活表：agent_job 事件驱动任务表（本 base 快照早期未收录，此处补齐以含 R1 归属/产物列）
+CREATE TABLE IF NOT EXISTS mem.agent_job (
+    id          text primary key,
+    user_id     text not null,
+    source_type text not null,
+    source_id   text not null,
+    kind        text not null default 'queue_item',
+    state       text not null default 'pending',
+    priority    integer not null default 2,
+    plan        jsonb not null default '{}'::jsonb,
+    plan_hash   text not null default '',
+    source_hash text not null default '',
+    confidence  numeric,
+    tokens      integer not null default 0,
+    cost        numeric not null default 0,
+    attempts    integer not null default 0,
+    evidence    jsonb not null default '[]'::jsonb,
+    fail_code   text not null default '',
+    fail_msg    text not null default '',
+    claimed_at  timestamptz,
+    started_at  timestamptz,
+    finished_at timestamptz,
+    created_at  timestamptz not null default now(),
+    updated_at  timestamptz not null default now(),
+    source_text text not null default '',
+    -- 活表 R1：归属 recipe 与产物指针
+    recipe_key text,
+    batch_id   text,
+    model      text,
+    output_ref text,
+    progress   jsonb not null default '{}'::jsonb
+);
+alter table mem.agent_job drop constraint if exists agent_job_state_ck;
+alter table mem.agent_job add constraint agent_job_state_ck
+    check (state in ('pending', 'running', 'review', 'done', 'failed'));
+create unique index if not exists agent_job_dedup_idx
+    on mem.agent_job (user_id, source_type, source_id, plan_hash);
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'agent_job_recipe_dedup_uniq'
+      and conrelid = 'mem.agent_job'::regclass
+  ) then
+    alter table mem.agent_job
+      add constraint agent_job_recipe_dedup_uniq
+      unique (source_type, source_id, recipe_key, source_hash);
+  end if;
+end $$;
+create index if not exists agent_job_state_idx on mem.agent_job (user_id, state, priority, created_at);
+create index if not exists agent_job_state_priority_idx on mem.agent_job (state, priority);
+create index if not exists agent_job_recipe_state_idx   on mem.agent_job (recipe_key, state);
+create index if not exists agent_job_claimed_at_idx     on mem.agent_job (claimed_at);
+comment on table mem.agent_job is 'Agentic 管线任务表：事件触发→planner→executor→guard 的状态机';
 
 -- init.sql 结束
 
