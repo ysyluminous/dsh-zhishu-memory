@@ -4077,13 +4077,19 @@ def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str,
 
 
 def _rule_render_cost(rec: dict[str, Any], sn_size: int) -> int:
-    """一条规则在 context 里的渲染成本（标题行前缀 + 摘要行 + path 行，字符数）。"""
+    """一条规则在 context 里的渲染成本（字符数，与 _render_fast_rule_block 实际输出对齐）。
+
+    条目三行：编号标题行（编号 ≤2 位 + [kind/priority tag] 前缀，最坏 21 字）
+    + 摘要行（3 空格 + 摘要）+ path 行（3 空格 + 'path: ' + 路径），行间换行。
+    P0-C2 前版本按 title+6/sn+4/path+8 估，实测低估 ~15 字/条，49 条累计 ~700 字，
+    规则块渲染 8652 字却没超「8000 预算」的账——估算必须准，预算才可信。
+    """
     sn = _snippet(rec.get("snippet") or "", sn_size).strip()
-    cost = len(str(rec.get("title") or "")) + 6
+    cost = len(str(rec.get("title") or "")) + 21 + 1
     if sn:
-        cost += len(sn) + 4
+        cost += len(sn) + 3 + 1
     if rec.get("id"):
-        cost += len(str(rec.get("id") or "")) + 8
+        cost += len(str(rec.get("id") or "")) + 9 + 1
     return cost
 
 
