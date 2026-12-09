@@ -21,7 +21,10 @@ from . import jsonl as _jsonl
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _PATH = pathlib.Path(os.getenv("MEM_RULES_PATH") or (DATA_DIR / "audit" / "rules.jsonl"))
 _LOCK = threading.Lock()
-MAX_RULES = 200
+# 2026-12-09（P0-C L1）：读文件时不再硬截断 200——按优先级排序后 limit（默认 1000），
+# 由渲染层控量（gate_fast 的字符预算 + _gate_rule_items 的名额）。
+# 语义不变：approved / deleted / superseded 判定照旧，只是可见上限提到 1000。
+MAX_RULES = 1000
 
 
 def _now() -> str:
@@ -195,11 +198,16 @@ def voided_ids() -> set[str]:
         return set()
 
 
-def active(uid: str = "", include_voided: bool = False) -> list[dict[str, Any]]:
+def active(uid: str = "", include_voided: bool = False,
+           limit: int = MAX_RULES) -> list[dict[str, Any]]:
     """已批准、未删除、未被软作废的规则/提权记录；按 mandatory > pinned > priority > 更新时间。
 
     include_voided=True 只在 search(include_history=true) 里用：显式要看历史时，
     被软作废的规则也要能查到（默认 None/False 仍然隐藏）。
+
+    2026-12-09（P0-C L1）：limit 默认 1000（原来是读文件时硬截 200）。
+    「谁可见」由本层按优先级排序后截断，渲染层（gate_fast 字符预算 /
+    _gate_rule_items 名额）再控量；approved / deleted / voided 判定语义不变。
     """
     voided = set() if include_voided else voided_ids()
     rows = []
@@ -214,7 +222,7 @@ def active(uid: str = "", include_voided: bool = False) -> list[dict[str, Any]]:
     rows.sort(key=lambda r: (bool(r.get("mandatory")), bool(r.get("pinned")),
                              int(r.get("priority") or 0),
                              str(r.get("ts") or "")), reverse=True)
-    return rows[:MAX_RULES]
+    return rows[: max(0, int(limit))]
 
 
 def stats(uid: str = "") -> dict[str, Any]:

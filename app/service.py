@@ -3850,7 +3850,11 @@ _FAST_COVER_FLOOR = 0.18
 # 语料大变动（docs 翻倍 / 新增大量长文档）后要复标；与 _FAST_COVER_FLOOR 同性质，
 # 都是标定常数，不是从 gram 计数直接搬来的（上一版把 gram 计数 489 当权重用，量纲错）。
 _FAST_DOC_CAP = 626.0
-_FAST_RULE_MAX = 3
+# 2026-12-09（P0-C L1）：规则渲染改字符预算——mandatory 全量进 context，
+# 非 mandatory 按预算填（单条 snippet 240 字，总量 8000 字符）。原 _FAST_RULE_MAX=3
+# 把 active() 里的 mandatory 全量截成 3 条，「强制规则不算个数」在快车道被重新截掉。
+_FAST_RULE_BUDGET_CHARS = 8000
+_FAST_RULE_SNIPPET_CHARS = 240
 _FAST_DOC_K = 6
 _FAST_SQL_ROWS = (
     "select path, kind, title, "
@@ -3998,6 +4002,46 @@ def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str,
     return out
 
 
+def _fast_rule_items_for_context(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """L1 规则渲染选材（2026-12-09 P0-C）：mandatory 全量进 context，非 mandatory 按字符预算填。
+
+    病根（审计 L1）：_FAST_RULE_MAX=3 把 active() 里 37 条 mandatory 截成 3 条，
+    mandatory 字段「独立占席、不算个数」的语义在快车道渲染层被重新截掉。
+    现在：mandatory 不参与预算、不参与任何名额；预算只裁非 mandatory，
+    单条 snippet 截 240 字，总量 8000 字符封顶（渲染层控量）。
+    """
+    mandatory = [r for r in rules if r.get("mandatory")]
+    rest = [r for r in rules if not r.get("mandatory")]
+    shown_rest: list[dict[str, Any]] = []
+    used = 0
+    for rec in rest:
+        sn = _snippet(rec.get("snippet") or "", _FAST_RULE_SNIPPET_CHARS).strip()
+        cost = (len(str(rec.get("title") or "")) + 6
+                + (len(sn) + 4 if sn else 0)
+                + (len(str(rec.get("id") or "")) + 8 if rec.get("id") else 0))
+        if shown_rest and used + cost > _FAST_RULE_BUDGET_CHARS:
+            break
+        shown_rest.append(rec)
+        used += cost
+    return [*mandatory, *shown_rest]
+
+
+def _render_fast_rule_block(items: list[dict[str, Any]]) -> str:
+    """渲染「## 规则/红线」块（条目数 = items 数，mandatory 一条不少）。"""
+    if not items:
+        return ""
+    lines = ["## 规则/红线（最高优先级，先于检索结果；已审核）"]
+    for i, item in enumerate(items, 1):
+        tag = " 强制" if item.get("mandatory") else (" pin" if item.get("pinned") else "")
+        lines.append(f"{i}. [{item.get('kind')}/{item.get('priority')}{tag}] {item.get('title')}")
+        sn = _snippet(item.get("snippet") or "", _FAST_RULE_SNIPPET_CHARS).strip()
+        if sn:
+            lines.append(f"   {sn}")
+        if item.get("id"):
+            lines.append(f"   path: {item.get('id')}")
+    return "\n".join(lines)
+
+
 def gate_fast(query: str, user_id: str, source: str = "gate", conversation_id: str = "",
               role: str = "user", limit: int = 5, include_pending: bool = False,
               log_sink: dict | None = None) -> dict:
@@ -4083,22 +4127,14 @@ def gate_fast(query: str, user_id: str, source: str = "gate", conversation_id: s
 
     _note_partial(bool(degraded))  # 当天降级比例报警用（2026-11-30 定，阈值 5%）
 
-    shown_rules = rules[:_FAST_RULE_MAX]
+    shown_rules = _fast_rule_items_for_context(rules)
     lines: list[str] = [
         "## 记忆门控（L1 索引 · 规则/事项/文档）",
         "本块只给 标题+描述+路径（服务端 1 秒内出索引）。**要正文再按需取**："
         "doc_get(path)，一次最多 2 篇；不要凭标题猜内容。",
     ]
     if shown_rules:
-        lines += ["", "## 规则/红线（最高优先级，先于检索结果；已审核）"]
-        for i, item in enumerate(shown_rules, 1):
-            tag = " 强制" if item.get("mandatory") else (" pin" if item.get("pinned") else "")
-            lines.append(f"{i}. [{item.get('kind')}/{item.get('priority')}{tag}] {item.get('title')}")
-            sn = _snippet(item.get("snippet") or "", 180).strip()
-            if sn:
-                lines.append(f"   {sn}")
-            if item.get("id"):
-                lines.append(f"   path: {item.get('id')}")
+        lines += ["", _render_fast_rule_block(shown_rules)]
     if issue:
         lines += ["", "## 事项（当前属于哪一支）"]
         card = str(issue.get("card") or "").strip()
