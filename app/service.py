@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import atexit
+import contextlib
 import hashlib
 import json
 import math
 import os
 import pathlib
 import re
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -33,10 +36,76 @@ from . import jsonl as _jsonl
 from . import query_clean as _query_clean
 
 
+# ---- 连接池（2026-12-09 P0-C L6） ------------------------------------------
+# 病根（审计 L6）：原来 _conn 每次 psycopg.connect，gate 一次建 4 条连接；
+# 并发上来 pg_stat_activity 连接数=请求数。新方案：进程内 ConnectionPool 复用，
+# max_size=8、timeout=3s，启动时建池、进程退出关闭；`with _conn(dsn) as c`
+# 用法不变（借出 → 用 → 归还）。psycopg_pool 缺失或建池失败时回退直连——
+# 池化不许把可用性改坏，回退就是旧行为。
+_POOL_MAX_SIZE = 8
+_POOL_TIMEOUT_S = 3.0
+_POOLS: dict[str, Any] = {}
+_POOLS_LOCK = threading.Lock()
+
+
+def _build_pool(dsn: str):
+    """建池；psycopg_pool 缺失/建池失败返回 None（调用方回退直连）。"""
+    try:
+        from psycopg_pool import ConnectionPool
+    except ImportError:
+        return None
+    try:
+        return ConnectionPool(dsn, min_size=1, max_size=_POOL_MAX_SIZE,
+                              timeout=_POOL_TIMEOUT_S)
+    except Exception:
+        return None
+
+
+def _get_pool(dsn: str):
+    with _POOLS_LOCK:
+        pool = _POOLS.get(dsn)
+        if pool is None:
+            pool = _build_pool(dsn)
+            if pool is not None:
+                _POOLS[dsn] = pool
+        return pool
+
+
+def init_conn_pool(dsn: str | None = None) -> int:
+    """启动时建池（run.py 调；幂等）。返回新建池数；psycopg_pool 缺失返回 0。"""
+    before = set(_POOLS)
+    for d in ([dsn] if dsn else [MEM_DSN, ZHISHU_DSN]):
+        if d:
+            _get_pool(d)
+    return len(set(_POOLS) - before)
+
+
+def close_conn_pool() -> None:
+    """进程退出关闭所有池（atexit 注册；幂等）。"""
+    with _POOLS_LOCK:
+        pools = _POOLS
+        _POOLS.clear()
+    for p in pools.values():
+        try:
+            p.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_conn_pool)
+
+
+@contextlib.contextmanager
 def _conn(dsn: str):
-    # 连接超时 8s→3s（2026-11-16 P0 复盘）：库不可达时 8 秒会把秒级预算吃穿，
-    # 三层写回叠加就是 20 秒。只限「建连」，查询超时另设，不受影响。
-    return psycopg.connect(dsn, connect_timeout=3)
+    # 连接池（2026-12-09 P0-C L6）：池化复用（max_size=8、timeout=3s），
+    # with 用法不变：借出 → 用 → 归还。psycopg_pool 缺失/建池失败回退直连。
+    pool = _get_pool(dsn)
+    if pool is not None:
+        with pool.connection() as c:
+            yield c
+    else:
+        with psycopg.connect(dsn, connect_timeout=3) as c:
+            yield c
 
 
 # ---- 鉴权可审计性（2026-11-26 审计副总要求）--------------------------------

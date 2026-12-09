@@ -39,6 +39,16 @@ if __name__ == "__main__":
     # 容器不走 tools/run_41012.py，宿主那份 lifecycle 会因此断档；这里补上，
     # 宿主形态不写（lifecycle_hooks 已写），同一份文件不重复。
     boot.record_container_start()
+    # 连接池（2026-12-09 P0-C L6）：启动时建池，进程退出统一关闭。
+    try:
+        from app import service as _svc
+
+        _n = _svc.init_conn_pool()
+        print(f"[dsh-zhishu-memory] conn_pool={_n} (max_size=8, timeout=3s)",
+              flush=True)
+    except Exception as _pool_exc:  # noqa: BLE001 —— 池化没起来不许拖垮启动
+        print(f"[dsh-zhishu-memory] WARN conn_pool 未初始化 "
+              f"error={type(_pool_exc).__name__}", flush=True)
     # L1 索引预热（2026-11-27）：gate(fast) 首查要建 4497 篇的「标题+描述」索引
     # （冷建 ~600ms）和事项 BM25 索引（首查 ~700ms），会吃掉重启后第一个任务的
     # 1 秒预算；两条都放后台线程里先跑一遍。
