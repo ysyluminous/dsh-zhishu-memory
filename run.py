@@ -11,7 +11,25 @@ from app.config import DB_LABEL, HOST, PORT, SERVICE_ENV
 from app.console_auth import ConsoleAuthMiddleware, startup_note
 from app.mcp_server import mcp
 
-app = mcp.http_app(path="/mcp")
+# MCP 无状态化（2026-12-09）：连接器「一段时间不用就连不上」的根因是 fastmcp
+# 有状态会话 30 分钟空闲回收 + 容器重启丢内存会话，而妙手 CLI 收到
+# 404 Session not found 后不会重新 initialize。本服务 100+ 工具全部无状态
+# （都走 PG/Qdrant），直接关掉会话：既免疫空闲回收，也不怕重启。
+# compose.yml 已注入同名环境变量；这里再按同口径显式传参，避免只改一处、
+# 下次重建镜像后被悄悄还原。取值与 docker/compose.yml 保持一致。
+_STATELESS = os.environ.get("FASTMCP_STATELESS_HTTP", "1").strip().lower() not in ("0", "false")
+_IDLE_RAW = os.environ.get("FASTMCP_HTTP_SESSION_IDLE_TIMEOUT", "none").strip().lower()
+if _IDLE_RAW in ("", "null"):
+    _IDLE: float | str | None = None        # SDK 语义：不建 idle_scope，会话永不过期
+elif _IDLE_RAW == "auto":
+    _IDLE = "auto"                          # 回落 MCP SDK 默认（30 分钟）
+else:
+    try:
+        _IDLE = float(_IDLE_RAW)
+    except ValueError:
+        _IDLE = None
+
+app = mcp.http_app(path="/mcp", stateless_http=_STATELESS, session_idle_timeout=_IDLE)
 # 管理面登录门（2026-11-28 用户定）：一处拦住全部 /console/api/*，
 # 逐条给端点加鉴权迟早漏一条，所以走中间件。/mcp 与 /api/* 仍走各自 api key。
 app.add_middleware(ConsoleAuthMiddleware)

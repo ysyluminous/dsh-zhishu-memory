@@ -378,6 +378,11 @@ def overview(user_id: str | None = None) -> dict[str, Any]:
 
 HEARTBEAT_TIMEOUT_MIN = max(1, int(os.getenv("COLLAB_HEARTBEAT_TIMEOUT_MIN") or "20"))
 
+# 自动派单在线窗口（t-20261209-87167d）：last_seen_at 超过这个时间没心跳的渠道
+# 视为离线，不参与自动派单/超时改派。事故靶子：trae-cn health_status 长期 ok
+# 但实际长期离线，_pick_ai 只看 health_status 把它反复选中。
+AI_ONLINE_WINDOW = timedelta(hours=2)
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -441,12 +446,24 @@ def _run_log(task_id: str, event: str, ai_id: str = "", state_before: str = "",
 
 def _pick_ai(capability: str = "", exclude: set[str] | None = None,
              user_id: str | None = None) -> dict[str, Any] | None:
-    """自动主控选人：启用且非 down，能力匹配优先，再按 preferred_order 升序。"""
+    """自动主控选人（t-20261209-87167d 修复）：只派在线渠道。
+
+    过滤口径：enabled + health_status='ok' + not manual_only +
+    last_seen_at 在 AI_ONLINE_WINDOW 内（last_seen_at 为空=从未被认领/心跳过，
+    视为不可自动派）。无候选返回 None（调用方留 pending/升级，不硬派）。
+    事故靶子：trae-cn health_status 长期 ok 但实际离线，worker 干完活
+    progress/finish 被归属校验拒绝，卡永远挂 dispatched。
+    """
     uid = user_id or DEFAULT_USER
     skip = exclude or set()
+    since = _utcnow() - AI_ONLINE_WINDOW
     cands = [r for r in _rows(
-        """select * from mem.ai_roster where user_id=%s and enabled and health_status<>'down'
-           order by preferred_order asc, id asc""", (uid,))
+        """select * from mem.ai_roster
+            where user_id=%s and enabled and health_status='ok'
+              and not manual_only
+              and last_seen_at is not null and last_seen_at > %s
+            order by preferred_order asc, id asc""",
+        (uid, since))
         if r["id"] not in skip]
     if not cands:
         return None
@@ -1128,6 +1145,10 @@ def claim(task_id: str, ai_id: str, user_id: str | None = None,
         raise ValueError(
             f"认领冲突：任务 {task_id} 当前状态={cur_state or '未知'}，"
             f"已被 {t.get('ai_id') or '无'} 认领/进行中，不能重复认领")
+    # 在线心跳（t-20261209-87167d）：认领即视为渠道在线，刷新 last_seen_at，
+    # 供 _pick_ai 的 2h 在线窗口判定。
+    _exec("update mem.ai_roster set last_seen_at=now() where user_id=%s and id=%s",
+          (uid, aid))
     meta = _roster_meta(aid, uid)
     run_id = f"run-{secrets.token_hex(6)}"
     _run_log(task_id, "claim", ai_id=aid, state_before=cur_state, state_after="claimed",
@@ -1161,6 +1182,8 @@ def heartbeat(task_id: str, ai_id: str = "", note: str = "",
     )
     if n != 1:
         raise ValueError(f"心跳冲突：任务 {task_id} 状态已变化，请重新 claim")
+    _exec("update mem.ai_roster set last_seen_at=now() where user_id=%s and id=%s",
+          (uid, aid or owner))
     _run_log(task_id, "heartbeat", ai_id=aid or owner, state_before=cur_state,
              state_after="running", note=note, via=via, user_id=uid)
     _event("heartbeat", from_ai=aid or t["ai_id"], task_id=task_id,
@@ -1169,7 +1192,7 @@ def heartbeat(task_id: str, ai_id: str = "", note: str = "",
 
 
 def _fail_task(t: dict[str, Any], code: str, msg: str,
-               user_id: str | None = None) -> dict[str, Any]:
+               user_id: str | None = None, reclaim: bool = False) -> dict[str, Any]:
     uid = user_id or DEFAULT_USER
     # 依赖未解除的卡不改派（t-20261202-b2f346）：改派了也跑不动，跳过并留痕。
     pending = _pending_deps(t["id"], uid)
@@ -1178,9 +1201,38 @@ def _fail_task(t: dict[str, Any], code: str, msg: str,
                  state_before=str(t.get("state") or ""), state_after=str(t.get("state") or ""),
                  note="自动改派跳过：前置未完成 " + ",".join(pending), user_id=uid)
         return {"ok": False, "skipped": True, "reason": "deps_pending", "pending": pending}
-    nxt = int(t["attempt"]) + 1
     cap = t.get("capability") or ""
     old_ai = t.get("ai_id") or ""
+    if reclaim:
+        # 超时回收（t-20261209-87167d）：先把任务回收为 pending（attempt 不变），
+        # 只有存在在线候选才改派；否则留 pending 并通知主控人工派单。
+        # 事故靶子：旧逻辑超时后 _pick_ai 挑中离线渠道（health_status=ok 但实际
+        # 长期离线），卡被改派给收不到心跳的渠道，worker 干完活写不回。
+        _exec("""update mem.collab_task set state='pending', ai_id='', heartbeat_at=null,
+                 fail_code='', fail_msg='', updated_at=now()
+               where user_id=%s and id=%s""", (uid, t["id"]))
+        _run_log(t["id"], "reclaim", ai_id=old_ai,
+                 state_before=str(t.get("state") or ""), state_after="pending",
+                 note=f"超时回收：{msg}", user_id=uid)
+        _event("reclaim", from_ai=old_ai, task_id=t["id"],
+               payload={"reason": code, "msg": (msg or "")[:300]}, user_id=uid)
+        ai = _pick_ai(cap, exclude={old_ai}, user_id=uid)
+        if ai:
+            _exec("""update mem.collab_task set state='dispatched', ai_id=%s,
+                     heartbeat_at=null, updated_at=now()
+                   where user_id=%s and id=%s""", (ai["id"], uid, t["id"]))
+            _run_log(t["id"], "reassign", ai_id=old_ai, state_before="pending",
+                     state_after="dispatched",
+                     note="回收后改派在线渠道 " + ai["id"], user_id=uid)
+            _event("reassign", from_ai=old_ai, to_ai=ai["id"], task_id=t["id"],
+                   payload={"reason": code, "via": "reclaim"}, user_id=uid)
+            return {"ok": True, "state": "dispatched", "ai_id": ai["id"],
+                    "attempt": int(t["attempt"])}
+        message_create(f"协作任务超时回收待人工派单：{t['title']}",
+                       f"{code}: {msg}；无在线渠道可自动接手，已回收为 pending 等主控派单",
+                       level="warn", source="dispatcher", modal=False, user_id=uid)
+        return {"ok": False, "state": "pending", "reason": "no_online_ai"}
+    nxt = int(t["attempt"]) + 1
     if nxt <= max(2, int(t.get("max_attempt") or 2)):
         ai = _pick_ai(cap, exclude={old_ai}, user_id=uid)
         if ai:
@@ -1224,6 +1276,9 @@ def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
     写回校验（t-20261203-f68264）：run_log 缺 claim 或 progress 记录 → 拒绝置 done
     （报错带 fail_code=missing_progress 与补写路径；blocked 留痕）；force=true 人工代收口
     旁路（finish 行 note 前缀标记）。历史旧卡不回溯补写——补 progress 即可过闸。
+    主控强制收口（t-20261209-87167d）：force=true 且 uid=owner 时，执行方失联
+    （卡挂 dispatched/claimed）但工作已完成，可直接置 done——run_log 事件
+    force_close（携带 reason），不走普通 finish 行。
     ok=False 走 _fail_task（handoff 失败路径，写 fail/reassign 日志）。
     """
     uid = user_id or DEFAULT_USER
@@ -1235,8 +1290,16 @@ def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
     cur_state = str(t.get("state") or "")
     if aid and owner and aid != owner:
         raise ValueError(f"归属校验失败：任务 {task_id} 由 {owner} 执行，{aid} 不能收口")
+    if force and uid != DEFAULT_USER:
+        raise ValueError(
+            f"[fail_code=not_owner] force 强制收口仅 owner 可用（当前 uid={uid}）")
+    forced_close = False
     if ok and cur_state not in ("claimed", "running"):
-        raise ValueError(f"任务 {task_id} 当前状态={cur_state or '未知'}，不能置 done")
+        # 主控强制收口（t-20261209-87167d）：执行方失联（卡挂 dispatched/claimed）
+        # 但工作已完成时，仅 owner 可 force 置 done，走 force_close 事件留痕。
+        if not (force and uid == DEFAULT_USER):
+            raise ValueError(f"任务 {task_id} 当前状态={cur_state or '未知'}，不能置 done")
+        forced_close = True
     forced_note = ""
     if ok:
         # 写回校验（t-20261203-f68264）：每次动作必须成对写 state+run_log，
@@ -1255,12 +1318,39 @@ def finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
                     f"[fail_code=missing_progress] 任务 {task_id} 缺 {'/'.join(missing)} "
                     f"记录，不能置 done。{guide}")
             forced_note = f"force 跳过写回校验（缺 {'/'.join(missing)}）；"
+        if forced_close:
+            # 主控强制收口：执行方失联但工作已完成，owner 直接置 done（不限状态）。
+            n = _exec(
+                """update mem.collab_task set state='done', finished_at=now(), anchor=%s,
+                     fail_code='', fail_msg='', updated_at=now()
+                   where user_id=%s and id=%s""",
+                ((anchor or "")[:300], uid, task_id))
+            if n != 1:
+                raise ValueError(f"收口冲突：任务 {task_id} 状态已变化，不能置 done")
+            acc = _coerce_struct(acceptance_result)
+            if acc is None:
+                acc = {"passed": True, "evidence": (anchor or "")[:300]}
+            _run_log(task_id, "force_close", ai_id=aid or uid,
+                     state_before=cur_state, state_after="done", anchor=anchor,
+                     note=forced_note + (msg or ""),
+                     done_items=done_items, undone_items=undone_items,
+                     acceptance=acc, run_id=run_id, ended=True, user_id=uid)
+            _event("force_close", from_ai=aid or uid, task_id=task_id,
+                   payload={"done": True, "state": "done", "reason": (msg or "")[:300],
+                            "anchor": (anchor or "")[:300],
+                            "acceptance_result": acc,
+                            "done_items": _coerce_struct(done_items, as_list=True),
+                            "undone_items": _coerce_struct(undone_items, as_list=True)},
+                   user_id=uid)
+            return {"ok": True, "state": "done", "forced": True}
+        # force 旁路（缺 claim/progress 但 force=true）：状态闸保留，归属闸放宽
+        # （人工代收口人不一定是执行 AI）；普通路径仍要求 ai_id 与任务归属一致。
+        ai_cond = "" if (force and missing) else " and (ai_id='' or ai_id=%s)"
         n = _exec(
-            """update mem.collab_task set state='done', finished_at=now(), anchor=%s,
-                fail_code='', fail_msg='', updated_at=now()
-              where user_id=%s and id=%s and state in ('claimed','running')
-                and (ai_id='' or ai_id=%s)""",
-            ((anchor or "")[:300], uid, task_id, aid),
+            f"""update mem.collab_task set state='done', finished_at=now(), anchor=%s,
+                 fail_code='', fail_msg='', updated_at=now()
+               where user_id=%s and id=%s and state in ('claimed','running'){ai_cond}""",
+            ((anchor or "")[:300], uid, task_id) + (() if (force and missing) else (aid,)),
         )
         if n != 1:
             raise ValueError(f"收口冲突：任务 {task_id} 状态已变化，不能置 done")
@@ -1302,6 +1392,8 @@ def progress(task_id: str, ai_id: str = "", done_items: Any = None,
     cur_state = str(t.get("state") or "")
     if cur_state not in ("claimed", "running"):
         raise ValueError(f"任务 {task_id} 当前状态={cur_state or '未知'}，不能报进度")
+    _exec("update mem.ai_roster set last_seen_at=now() where user_id=%s and id=%s",
+          (uid, aid or owner))
     _run_log(task_id, "progress", ai_id=aid or owner, state_before=cur_state,
              state_after=cur_state, done_items=done_items, undone_items=undone_items,
              note=note, via=via, user_id=uid)
@@ -1346,12 +1438,13 @@ def timeout_sweep(user_id: str | None = None) -> dict[str, Any]:
                      note="前置未完成，跳过超时改派", user_id=uid)
             continue
         _run_log(t["id"], "timeout", ai_id=str(t.get("ai_id") or ""),
-                 state_before=str(t.get("state") or ""), state_after="failed",
-                 note=f"心跳超时 > {HEARTBEAT_TIMEOUT_MIN} 分钟", user_id=uid)
+                 state_before=str(t.get("state") or ""), state_after="pending",
+                 note=f"心跳超时 > {HEARTBEAT_TIMEOUT_MIN} 分钟（回收为 pending）", user_id=uid)
         _event("timeout", from_ai=t["ai_id"], task_id=t["id"],
                payload={"heartbeat_at": str(t.get("heartbeat_at")),
                         "threshold_min": HEARTBEAT_TIMEOUT_MIN}, user_id=uid)
-        _fail_task(t, "timeout", f"心跳超时 > {HEARTBEAT_TIMEOUT_MIN} 分钟", uid)
+        _fail_task(t, "timeout", f"心跳超时 > {HEARTBEAT_TIMEOUT_MIN} 分钟", uid,
+                   reclaim=True)
         n += 1
     if n:
         log.warning("collab timeout_sweep: %d task(s) timed out", n)
@@ -2492,7 +2585,8 @@ def register_collab(mcp) -> None:  # noqa: ANN001
         try:
             return JSONResponse(finish(str(body.get("id", "")), bool(body.get("ok", True)),
                                        str(body.get("anchor", "")), str(body.get("msg", "")),
-                                       str(body.get("ai_id", "")), _uid(request)))
+                                       str(body.get("ai_id", "")), _uid(request),
+                                       force=bool(body.get("force", False))))
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 

@@ -694,7 +694,7 @@ def collab_task_heartbeat(task_id: str, ai_id: str = "", note: str = "",
 def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str = "",
                        ai_id: str = "", via: str = "", run_id: str = "",
                        done_items: str = "", undone_items: str = "",
-                       acceptance_result: str = "") -> dict[str, Any]:
+                       acceptance_result: str = "", force: bool = False) -> dict[str, Any]:
     """收口协作任务（写操作，ok=true 置 done / ok=false 走失败改派）。
 
     用途：干完活必须调：ok=true 时 state=done、finished_at=now、anchor 记产物
@@ -702,6 +702,9 @@ def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str
     JSON 字符串（完成项/未完成项/验收结果，进 run_log）；**传纯文本也容错**
     （自动包成 [...] / {"text": ...}，不再整单失败，t-20261207-1a0c21）；
     ok=false 时按 handoff 走失败改派/升级（attempt+1，超限转人工并弹窗）。非本 AI 收口会被拒。
+    主控强制收口（t-20261209-87167d）：force=true 仅 owner 可用——执行方失联
+    （卡挂 dispatched/claimed）但工作已完成时直接置 done，run_log 事件
+    force_close（reason 写 msg）。
     鉴权：user_id 由 x-api-key 解析；ai_id 自报（缺省回落任务记录的 ai_id）。
     """
     try:
@@ -713,7 +716,7 @@ def collab_task_finish(task_id: str, ok: bool = True, anchor: str = "", msg: str
         u = _coerce_struct_svc(undone_items, as_list=True)
         return finish(task_id, ok=ok, anchor=anchor, msg=msg, ai_id=ai_id, user_id=user["id"],
                       via=via, run_id=run_id, done_items=d, undone_items=u,
-                      acceptance_result=acc)
+                      acceptance_result=acc, force=force)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

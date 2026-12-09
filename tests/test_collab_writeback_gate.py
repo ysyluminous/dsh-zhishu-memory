@@ -66,6 +66,11 @@ def test_setup_roster():
     r2 = roster_save(AI2, name="闸门测试AI·备", enabled=True, preferred_order=901,
                      user_id=UID)
     assert r2["ok"] is True
+    # 派单修复（t-20261209-87167d）：_pick_ai 只派在线渠道——测试渠道
+    # 标记为在线（last_seen_at=now），否则 dispatch 找不到候选。
+    from app.task_board import _exec
+    _exec("update mem.ai_roster set last_seen_at=now(), health_status='ok' "
+          "where user_id=%s and id in (%s,%s)", (UID, AI, AI2))
 
 
 def test_1_normal_path_dispatch_fresh_card():
@@ -130,14 +135,30 @@ def test_4_finish_passes_after_progress_backfill():
 
 
 def test_5_finish_force_bypass_for_manual_close():
-    """人工代收口旁路：force=True 跳过校验，finish 行 note 带标记。"""
+    """force 语义（t-20261209-87167d）：仅 owner 可用——非 owner 拒绝（not_owner）；
+    owner force 旁路写回校验，finish 行 note 带标记。"""
     tid = _mk_task("闸门旁例·force 代收口")
     assert dispatch(tid, user_id=UID)["ok"] is True
     assert claim(tid, AI, user_id=UID)["ok"] is True
-    r = finish(tid, ok=True, anchor="test://force", ai_id=AI, user_id=UID,
+    # 非 owner force → not_owner（force 已收敛为主控强制收口权限）
+    with pytest.raises(ValueError) as ei:
+        finish(tid, ok=True, anchor="test://force", ai_id=AI, user_id=UID,
                msg="人工代收口", force=True)
+    assert "not_owner" in str(ei.value), ei.value
+    # owner force 旁路：任务须挂 owner 名下
+    from app.collab import task_create, _one, _exec
+    owner_tid = task_create("qa-f68264 owner force 探针", kind="task",
+                            requirement="探针", user_id="owner")["id"]
+    assert claim(owner_tid, "qa-probe-ai", user_id="owner")["ok"] is True
+    r = finish(owner_tid, ok=True, anchor="test://force",
+               user_id="owner", msg="人工代收口", force=True)
     assert r["ok"] is True, r
-    from app.collab import _one
-    row = _one("select note from mem.task_run_log where user_id=%s and task_id=%s "
-               "and event='finish' order by seq desc limit 1", (UID, tid))
+    row = _one("select note from mem.task_run_log where user_id='owner' and task_id=%s "
+               "and event='finish' order by seq desc limit 1", (owner_tid,))
     assert "force 跳过写回校验" in str(row["note"]), row
+    # 探针卡自清（owner 命名空间只删这一张探针卡）
+    _exec("delete from mem.collab_task where user_id='owner' and id=%s", (owner_tid,))
+    _exec("delete from mem.task_run_log where user_id='owner' and task_id=%s",
+          (owner_tid,))
+    _exec("delete from mem.collab_event where user_id='owner' and task_id=%s",
+          (owner_tid,))
