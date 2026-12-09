@@ -1,10 +1,13 @@
-"""L1 规则渲染契约（2026-12-09 P0-C t-20261209-69e2e9）。
+"""L1 规则渲染契约（2026-12-09 P0-C t-20261209-69e2e9；P0-C2 t-20261209-4d0347 修订）。
 
 断言：gate_fast 渲染的「## 规则/红线」条数 == rules.active() 里 mandatory 条数。
 不依赖真库：monkeypatch service._rules.active 造 5 条 mandatory（+非 mandatory 用例）。
 
 背景（审计 L1）：service.py 原来 _FAST_RULE_MAX=3，active() 里 37 条 mandatory
 只进 3 条——「强制规则不算个数」的字段语义在快车道渲染层被重新截掉。
+
+P0-C2（t-20261209-4d0347）：mandatory 渲染改 title + 80 字摘要（每条摘要行 ≤160 字符），
+非 mandatory 保持 240 字；预算整块含 mandatory——非 mandatory 只在剩余预算内填。
 
 运行：python -m pytest tests/test_gate_rules.py -q
 """
@@ -24,7 +27,7 @@ def _rec(path: str, title: str, *, mandatory: bool, priority: int = 50,
          snippet: str = "") -> dict:
     return {
         "scope": "personal", "type": "rule", "source": "mem.doc", "kind": "rule",
-        "id": path, "title": title,
+        "path": path, "id": path, "title": title,
         "summary": snippet or f"{title} 的摘要。",
         "snippet": snippet or f"{title} 的摘要。",
         "score": 100.0 + priority, "priority": priority,
@@ -90,3 +93,76 @@ def test_non_mandatory_capped_by_budget(monkeypatch):
     for line in block.splitlines():              # 单条 snippet 被截到 240 字
         if line.startswith("   ") and not line.startswith("   path:"):
             assert len(line) <= 3 + 240, line
+
+
+# ---------------------------------------------------------------------------
+# P0-C2（t-20261209-4d0347）：mandatory 渲染 title + 80 字摘要；预算整块含 mandatory
+# ---------------------------------------------------------------------------
+
+def _paths_in(block: str) -> list[str]:
+    return re.findall(r"path: (\S+)", block)
+
+
+def test_37_mandatory_all_paths_rendered(monkeypatch):
+    """37 条 mandatory：path 全部出现在 context，条数一条不少（真实语料规模）。"""
+    mandatory = [_rec(f"cloud/u/m{i:02d}.md", f"强制规则 {i:02d}", mandatory=True,
+                      priority=100 - i) for i in range(37)]
+    monkeypatch.setattr(service._rules, "active", lambda uid="", **kw: mandatory)
+    block = _context_block(_render(mandatory))
+    paths = _paths_in(block)
+    assert len(paths) == 37, f"path 行数 {len(paths)} != 37"
+    assert set(paths) == {f"cloud/u/m{i:02d}.md" for i in range(37)}, "37 条 path 必须全在"
+    assert len(_counted(block)) == 37
+
+
+def test_mandatory_summary_line_le_160(monkeypatch):
+    """P0-C2 契约：mandatory 每条摘要行 ≤160 字符（实测 3+80=83）。"""
+    mandatory = [_rec(f"cloud/u/m{i:02d}.md", f"强制规则 {i:02d}", mandatory=True,
+                      snippet="摘" * 300) for i in range(5)]
+    monkeypatch.setattr(service._rules, "active", lambda uid="", **kw: mandatory)
+    block = _context_block(_render(mandatory))
+    for line in block.splitlines():
+        if line.startswith("   ") and not line.startswith("   path:"):
+            assert len(line) <= 160, f"mandatory 摘要行超 160：{len(line)} {line[:40]}"
+
+
+def test_non_mandatory_keeps_240(monkeypatch):
+    """非 mandatory 保持 240 字摘要；预算内全在。"""
+    mandatory = [_rec("cloud/u/m0.md", "强制规则 0", mandatory=True)]
+    rest = [_rec(f"cloud/u/r{i}.md", f"普通规则 {i}", mandatory=False,
+                 snippet="摘" * 300) for i in range(3)]
+    monkeypatch.setattr(service._rules, "active",
+                        lambda uid="", **kw: mandatory + rest)
+    block = _context_block(_render(mandatory + rest))
+    for line in block.splitlines():
+        if line.startswith("   ") and not line.startswith("   path:"):
+            assert len(line) <= 3 + 240, line
+    assert len(_counted(block)) == 4
+
+
+def test_order_preserved(monkeypatch):
+    """顺序不变：mandatory 在前（按 priority），非 mandatory 在后。"""
+    mandatory = [_rec(f"cloud/u/m{i}.md", f"强制规则 {i}", mandatory=True,
+                      priority=100 - i) for i in range(3)]
+    rest = [_rec(f"cloud/u/r{i}.md", f"普通规则 {i}", mandatory=False,
+                 priority=50 - i) for i in range(3)]
+    monkeypatch.setattr(service._rules, "active",
+                        lambda uid="", **kw: mandatory + rest)
+    block = _context_block(_render(mandatory + rest))
+    titles = _counted(block)
+    assert titles == [f"强制规则 {i}" for i in range(3)] + \
+           [f"普通规则 {i}" for i in range(3)], titles
+
+
+def test_mandatory_over_budget_still_all(monkeypatch):
+    """mandatory 合计超预算也全量（强制语义），只裁非 mandatory。"""
+    mandatory = [_rec(f"cloud/u/m{i}.md", "强制规则", mandatory=True,
+                      snippet="摘" * 900) for i in range(80)]
+    rest = [_rec(f"cloud/u/r{i}.md", f"普通规则 {i}", mandatory=False,
+                 snippet="摘" * 900) for i in range(6)]
+    monkeypatch.setattr(service._rules, "active",
+                        lambda uid="", **kw: mandatory + rest)
+    block = _context_block(_render(mandatory + rest))
+    assert len(_paths_in(block)) == 80, "mandatory 超预算也必须全量"
+    rendered_rest = [t for t in _counted(block) if t.startswith("普通规则")]
+    assert 0 <= len(rendered_rest) < 6, "预算只裁非 mandatory"

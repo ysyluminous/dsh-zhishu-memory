@@ -3922,8 +3922,13 @@ _FAST_DOC_CAP = 626.0
 # 2026-12-09（P0-C L1）：规则渲染改字符预算——mandatory 全量进 context，
 # 非 mandatory 按预算填（单条 snippet 240 字，总量 8000 字符）。原 _FAST_RULE_MAX=3
 # 把 active() 里的 mandatory 全量截成 3 条，「强制规则不算个数」在快车道被重新截掉。
+# 2026-12-09（P0-C2，t-20261209-4d0347）：预算口径改为「整块含 mandatory」——
+# mandatory 先占预算（37 条实测 title+80 字摘要+path ≈ 6.9k 字符），非 mandatory
+# 只在剩余预算内按原顺序填；mandatory 的 snippet 从 240 压到 80 字（正文 doc_get
+# 按需取），非 mandatory 仍 240 字；排序与优先级不变。实测总 context 目标 ≤10k。
 _FAST_RULE_BUDGET_CHARS = 8000
 _FAST_RULE_SNIPPET_CHARS = 240
+_FAST_MANDATORY_SNIPPET_CHARS = 80
 _FAST_DOC_K = 6
 _FAST_SQL_ROWS = (
     "select path, kind, title, "
@@ -4071,24 +4076,39 @@ def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str,
     return out
 
 
+def _rule_render_cost(rec: dict[str, Any], sn_size: int) -> int:
+    """一条规则在 context 里的渲染成本（标题行前缀 + 摘要行 + path 行，字符数）。"""
+    sn = _snippet(rec.get("snippet") or "", sn_size).strip()
+    cost = len(str(rec.get("title") or "")) + 6
+    if sn:
+        cost += len(sn) + 4
+    if rec.get("id"):
+        cost += len(str(rec.get("id") or "")) + 8
+    return cost
+
+
 def _fast_rule_items_for_context(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """L1 规则渲染选材（2026-12-09 P0-C）：mandatory 全量进 context，非 mandatory 按字符预算填。
+    """L1 规则渲染选材（2026-12-09 P0-C；P0-C2 修订：预算整块含 mandatory）。
 
     病根（审计 L1）：_FAST_RULE_MAX=3 把 active() 里 37 条 mandatory 截成 3 条，
     mandatory 字段「独立占席、不算个数」的语义在快车道渲染层被重新截掉。
-    现在：mandatory 不参与预算、不参与任何名额；预算只裁非 mandatory，
-    单条 snippet 截 240 字，总量 8000 字符封顶（渲染层控量）。
+    P0-C2（t-20261209-4d0347）：mandatory 全量渲染，snippet 从 240 压到 80 字
+    （约 110-160 字符/条的正文部分；长标题条目实测 170-230，title 不截断），
+    正文用 doc_get 按需取；预算口径改为整块含 mandatory——mandatory 先占，
+    非 mandatory 只在剩余预算内按原顺序填（单条 snippet 仍 240 字），
+    保证规则块不超预算、整 context ≤10k。mandatory 超预算也全量（强制语义）。
     """
     mandatory = [r for r in rules if r.get("mandatory")]
     rest = [r for r in rules if not r.get("mandatory")]
+    # P0-C2：强制规则摘要压到 80 字（复制 dict，不改 _gate_rule_items 的原件）
+    mandatory = [{**rec, "snippet": _snippet(rec.get("snippet") or "",
+                                            _FAST_MANDATORY_SNIPPET_CHARS)}
+                 for rec in mandatory]
     shown_rest: list[dict[str, Any]] = []
-    used = 0
+    used = sum(_rule_render_cost(r, _FAST_MANDATORY_SNIPPET_CHARS) for r in mandatory)
     for rec in rest:
-        sn = _snippet(rec.get("snippet") or "", _FAST_RULE_SNIPPET_CHARS).strip()
-        cost = (len(str(rec.get("title") or "")) + 6
-                + (len(sn) + 4 if sn else 0)
-                + (len(str(rec.get("id") or "")) + 8 if rec.get("id") else 0))
-        if shown_rest and used + cost > _FAST_RULE_BUDGET_CHARS:
+        cost = _rule_render_cost(rec, _FAST_RULE_SNIPPET_CHARS)
+        if used + cost > _FAST_RULE_BUDGET_CHARS:
             break
         shown_rest.append(rec)
         used += cost
@@ -4103,7 +4123,9 @@ def _render_fast_rule_block(items: list[dict[str, Any]]) -> str:
     for i, item in enumerate(items, 1):
         tag = " 强制" if item.get("mandatory") else (" pin" if item.get("pinned") else "")
         lines.append(f"{i}. [{item.get('kind')}/{item.get('priority')}{tag}] {item.get('title')}")
-        sn = _snippet(item.get("snippet") or "", _FAST_RULE_SNIPPET_CHARS).strip()
+        sn_size = (_FAST_MANDATORY_SNIPPET_CHARS if item.get("mandatory")
+                   else _FAST_RULE_SNIPPET_CHARS)
+        sn = _snippet(item.get("snippet") or "", sn_size).strip()
         if sn:
             lines.append(f"   {sn}")
         if item.get("id"):
