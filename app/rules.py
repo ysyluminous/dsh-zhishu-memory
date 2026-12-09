@@ -37,6 +37,7 @@ def _append(rec: dict[str, Any]) -> None:
         with _LOCK:
             with _PATH.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            _jsonl.invalidate_jsonl_cache(_PATH)   # P0-C L3：写端主动失效
     except Exception:
         pass  # 权重层写失败不能拖垮 remember/gate
 
@@ -59,16 +60,11 @@ def _fold() -> dict[str, dict[str, Any]]:
         return {}
     state: dict[str, dict[str, Any]] = {}
     try:
-        lines = _jsonl.lines(_PATH)
+        # P0-C L3：跨请求缓存（mtime+size 双键）；写端 _append 主动失效。
+        records = _jsonl.cached_records(_PATH)
     except Exception:
         return {}
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            rec = json.loads(line)
-        except Exception:
-            continue
+    for rec in records:
         path = str(rec.get("path") or "")
         if not path:
             continue

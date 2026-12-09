@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import threading
 import time
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -67,6 +68,45 @@ def records(path: pathlib.Path) -> list[dict]:
     if bad:
         log_read_error(path, "skip-line", f"skipped={bad} lines_unparseable")
     return out
+
+
+
+# 2026-12-09（P0-C L3）：跨请求进程内缓存，键 = (st_mtime_ns, st_size) 双键。
+# 容器读 bind mount 单次 600-800ms，gate 每请求重读 issues 4MB+links 0.6MB+rules 1.4MB；
+# 文件没变就复用，变了自动重读。写端 append/rewrite 后调 invalidate_jsonl_cache
+# 主动失效（双键是兜底，失效是双保险）。begin_request 的请求内复用语义保留：
+# 请求缓存清空后下一次读先查这里，命中即跨请求复用。
+_CACHE: dict[str, tuple[int, int, list[dict]]] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def cached_records(path: pathlib.Path) -> list[dict]:
+    """records() 的跨请求缓存版：键 = (st_mtime_ns, st_size)。"""
+    key = str(path)
+    try:
+        st = path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        with _CACHE_LOCK:
+            _CACHE.pop(key, None)
+        return []
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit is not None and (hit[0], hit[1]) == sig:
+            return hit[2]
+    out = records(path)
+    with _CACHE_LOCK:
+        _CACHE[key] = (sig[0], sig[1], out)
+    return out
+
+
+def invalidate_jsonl_cache(path: pathlib.Path | None = None) -> None:
+    """写端主动失效：给 path 只失效那一个；None 清全部。"""
+    with _CACHE_LOCK:
+        if path is None:
+            _CACHE.clear()
+        else:
+            _CACHE.pop(str(path), None)
 
 
 def append(path: pathlib.Path, rec: dict) -> None:

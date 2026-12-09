@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import DEFAULT_USER, DATA_DIR
+from . import jsonl as _jsonl
 from .quality import jaccard
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -71,6 +72,7 @@ def _append(path: pathlib.Path, rec: dict[str, Any]) -> None:
     # errors="replace"：上游读进来的坏字节替换字符要能写出去，不能把写入方崩掉（WO-F1）
     with path.open("a", encoding="utf-8", errors="replace") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _jsonl.invalidate_jsonl_cache(path)   # P0-C L3：写端主动失效该文件缓存
 
 
 _READ_ERRORS = _DIR / "read-error.log"
@@ -95,22 +97,11 @@ def _read(path: pathlib.Path) -> list[dict[str, Any]]:
     2026-11-28 实测：issues.jsonl 末尾 290 字节是并发写入插进来的非 UTF-8 字节
     （pos 3486273 = 0x9a），read_text(encoding="utf-8") 直接抛 UnicodeDecodeError，
     后果是 remember 的 issue.ok=false。
+
+    2026-12-09（P0-C L3）：走 jsonl.cached_records——(st_mtime_ns, st_size) 双键
+    跨请求缓存；写端 _append 主动失效。解析口径与原来一致（坏行跳过并计数）。
     """
-    if not path.exists():
-        return []
-    raw = path.read_bytes().decode("utf-8", errors="replace")
-    out: list[dict[str, Any]] = []
-    bad = 0
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception:
-            bad += 1
-    if bad:
-        _log_read_error(path, "skip-line", f"skipped={bad} lines_unparseable")
-    return out
+    return _jsonl.cached_records(path)
 
 
 # ---------------- 事项状态 ----------------

@@ -26,17 +26,8 @@ def _now() -> str:
 
 
 def _load() -> list[dict]:
-    if not _PATH.exists():
-        return []
-    out: list[dict] = []
-    for line in _jsonl.lines(_PATH):
-        if not line.strip():
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception:
-            continue
-    return out
+    # P0-C L3：跨请求缓存（mtime+size 双键）；写端 add/revive 主动失效。
+    return _jsonl.cached_records(_PATH)
 
 
 def _records() -> list[dict]:
@@ -84,6 +75,7 @@ def revive(superseded_id: str, actor: str = "user") -> dict:
     _PATH.parent.mkdir(parents=True, exist_ok=True)
     with _PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _jsonl.invalidate_jsonl_cache(_PATH)   # P0-C L3：写端主动失效
     return {"ok": True, "skipped": False, **{k: rec[k] for k in ("ts", "actor")}, "revived": superseded_id}
 
 
@@ -103,6 +95,7 @@ def add(superseded_id: str, by_id: str, reason: str = "", actor: str = "user") -
     _PATH.parent.mkdir(parents=True, exist_ok=True)
     with _PATH.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    _jsonl.invalidate_jsonl_cache(_PATH)   # P0-C L3：写端主动失效
     try:
         from . import history as _history
         _history.add(superseded_id, "supersede", actor, new_hash=by_id,
