@@ -1086,7 +1086,7 @@ _HELP_GUIDE: dict[str, Any] = {
         "conv_search": {
             "when": "已知大概在某条会话，或 search 的 conversation_hits 命中了，做会话内关键词定位。",
             "example": 'conv_search(keyword="三家合参", conv_id="dsh:session-...", limit=20, context=1)',
-            "notes": "返回 seq/role/at/snippet/context/anchor；不跨 user_id。",
+            "notes": "返回 seq/role/at/snippet/context/anchor；不跨 user_id。默认只扫主表（recent）；要 12-05 之前的历史段传 scope=history。",
         },
         "conv_list": {
             "when": "先按时间窗/source 找会话，不知道关键词时用。",
@@ -2654,13 +2654,35 @@ def _semantic_score(text: str, profile: dict[str, Any], role: str = "") -> float
     return max(0.0, min(1.0, score))
 
 
+_CONV_SEARCH_SCOPES = ("recent", "history", "all")
+
+
+def _conv_scope_source(scope: str) -> str:
+    """conv_search 的消息源表（审计 L4 / P1-1，2026-12-09）。
+
+    recent（默认）只查主表 mem.conv_message：默认检索不再扫 back.conv_message
+    （137,756 行 / 286MB，与主表 omni_id 交集 0），conv_search 扫描量 -74.5%。
+    history/all 走 mem.conv_message_all（含 back 历史段），需要 12-05 之前的
+    历史时显式传 scope='history'。返回值经白名单校验后插值，不接受裸用户串。
+    """
+    s = (scope or "recent").strip().lower()
+    if s not in _CONV_SEARCH_SCOPES:
+        raise ValueError(f"scope 只能是 {'/'.join(_CONV_SEARCH_SCOPES)}，收到 {scope!r}")
+    return "mem.conv_message_all" if s in ("history", "all") else "mem.conv_message"
+
+
 def conv_search(keyword: str, conv_id: str = "", since: str = "", until: str = "",
                 limit: int = 20, context: int = 1, user_id: str = "owner",
-                max_chars: int = 400, max_total_chars: int = 24000) -> dict:
+                max_chars: int = 400, max_total_chars: int = 24000,
+                scope: str = "recent") -> dict:
     """会话内关键词检索：返回 seq/role/at/上下文/片段，可直接定位到某条消息。
 
     P0（2026-11-19 WorkBuddy 首次接入）：之前只能 conv_get 整段翻页，5157 条消息
     找关键决策要导出 3MB+ 再本地 grep。这里按 user_id 隔离，不跨用户。
+
+    scope（审计 L4 / P1-1）：recent=默认，只扫主表 mem.conv_message（不碰 back
+    历史段）；history=显式查 12-05 之前的历史（走 mem.conv_message_all，含
+    back.conv_message）；all 是 history 的别名。
     """
     kw = (keyword or "").strip()
     if not kw:
@@ -2674,6 +2696,7 @@ def conv_search(keyword: str, conv_id: str = "", since: str = "", until: str = "
     terms = _conv_terms(kw)
     if not terms:
         return {"keyword": kw, "count": 0, "matches": [], "conversations": [], "hint": "keyword 不能为空"}
+    msg_source = _conv_scope_source(scope)
 
     base_where = ["c.user_id = %s"]
     base_args: list[Any] = [user_id]
@@ -2701,7 +2724,7 @@ def conv_search(keyword: str, conv_id: str = "", since: str = "", until: str = "
                            m.synced_at, c.source, c.title, c.updated_at, c.message_count
                       from (
                             select conversation_id, seq, role, created_at, text, synced_at
-                              from mem.conv_message_all
+                              from {msg_source}
                             union all
                             select conversation_id, seq, role, created_at, text, received_at as synced_at
                               from mem.live_event where reconciled_at is null
@@ -2762,7 +2785,7 @@ def conv_search(keyword: str, conv_id: str = "", since: str = "", until: str = "
     # 两段式：先取 2 倍候选，补上下文后用「邻近消息」再算一次语义分，再定最终 limit。
     candidates = matches[:max(limit * 2, limit)]
     if context > 0:
-        _attach_contexts(candidates, context, max_chars=max_chars)
+        _attach_contexts(candidates, context, max_chars=max_chars, scope=scope)
         for match in candidates:
             ctx_text = " ".join(c.get("text", "") for c in match.get("context") or [])
             if ctx_text:
@@ -2810,6 +2833,7 @@ def conv_search(keyword: str, conv_id: str = "", since: str = "", until: str = "
         item["best_score"] = max(item["best_score"], match["score"])
     return {
         "keyword": kw,
+        "scope": (scope or "recent").strip().lower(),
         "count": len(matches),
         "matches": matches,
         "conversations": list(conversations.values()),
@@ -2829,8 +2853,13 @@ def conv_search(keyword: str, conv_id: str = "", since: str = "", until: str = "
 
 
 def _attach_contexts(matches: list[dict[str, Any]], radius: int = 1,
-                     max_chars: int = 400) -> None:
-    """一次把同一会话的多个命中窗口查完，避免 5 条命中发 5 次远程查询。"""
+                     max_chars: int = 400, scope: str = "recent") -> None:
+    """一次把同一会话的多个命中窗口查完，避免 5 条命中发 5 次远程查询。
+
+    scope 与 conv_search 对齐：recent 只查主表，history 查含 back 的全量视图，
+    否则历史段命中的上下文会丢。
+    """
+    msg_source = _conv_scope_source(scope)
     groups: dict[str, set[int]] = {}
     for match in matches:
         seq = int(match.get("seq") or 0)
@@ -2847,8 +2876,8 @@ def _attach_contexts(matches: list[dict[str, Any]], radius: int = 1,
         with _conn(MEM_DSN) as c:
             with c.cursor() as cur:
                 cur.execute(
-                    """select seq, role, created_at, text, synced_at from (
-                          select seq, role, created_at, text, synced_at from mem.conv_message_all
+                    f"""select seq, role, created_at, text, synced_at from (
+                          select seq, role, created_at, text, synced_at from {msg_source}
                            where conversation_id=%s and seq = any(%s)
                           union all
                           select seq, role, created_at, text, received_at as synced_at
@@ -3768,6 +3797,21 @@ def gate(query: str, user_id: str, source: str = "gate", conversation_id: str = 
                 _bits.append(f"{_debt['fragments']} 条碎片事项没有归到树里")
             if _debt.get("bad_nodes"):
                 _bits.append(f"{_debt['bad_nodes']} 个树节点 path 不合法")
+            # 会话归档欠账（2026-12-09）：妙手会话没进记忆库、或进去了还没 AI 摘要时提示。
+            # 口径与面板/工具同源（conv_tools.backlog），不另立一套数字。
+            try:
+                from .conv_tools import backlog as _conv_backlog
+                with _conn(MEM_DSN) as _cc:
+                    with _cc.cursor() as _cur:
+                        _cb = _conv_backlog(_cur, user_id)
+                if _cb.get("need_summary"):
+                    _bits.append(f"{_cb['need_summary']} 条妙手会话还没生成 AI 摘要"
+                                 "（用 conv_summarize_next 逐条补，别批处理）")
+                if _cb.get("not_imported"):
+                    _bits.append(f"本地还有 {_cb['not_imported']} 条妙手会话没采集"
+                                 "（用 conv_sync_catpaw）")
+            except Exception:
+                pass
             # 复盘欠账（2026-11-20）：定时任务在电脑没开时不会触发，
             # 所以「≥2 天没复盘」要在打开时就提示，别让间隔越拖越长。
             try:
@@ -4032,11 +4076,96 @@ def _fast_index(user_id: str) -> dict[str, Any]:
     return cache
 
 
-def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str, Any]]:
-    """只比标题+描述：cover = (3×标题覆盖 + 1×描述覆盖) / min(查询权重, DOC_CAP)，再乘 kind 权重与时间衰减。
+# ---------------------------------------------------------------------------
+# P1-3（L10，2026-12-09 夜间）：把「标题/描述 2-gram 覆盖过滤」下推到 SQL。
+# 旧实现（_fast_docs_scan）在 Python 里对 _fast_index 的全量 rows 逐条集合交集，
+# O(N)：6130 篇实测 32-41ms，文档 ×10 就 ×10。新实现：SQL 预筛 ≤200 条 →
+# Python 只精排这 200 条（打分代码一字未改）。
+#
+# 等价性三层保证：
+#   ① SQL 用 regexp_replace 复刻 _fast_norm，逐 gram CASE 算加权分子
+#      num = 3×标题命中权重 + 描述命中权重；where num >= floor×denom − slack
+#      是旧实现「cover ≥ floor」的**超集**：slack(1e-6) 吸收 SQL CASE 求和与
+#      Python set 求和的浮点顺序差，Python 侧仍用原阈值精确过滤，多出的行只会
+#      被再过滤掉，不会漏掉任何过线行；
+#   ② 描述侧 SQL 用 400 字原文，Python 精排用截断 240 字版本——截断串是原文的
+#      连续子串，归一化后 gram 集合必然被包含（相邻性保持），超集方向成立；
+#   ③ 预筛不足 200 条时候选集 ⊇ 全部过线行 → 排序与旧实现逐条一致；恰好封顶
+#      200 条时用「落选行分子 ≤ 第 200 名分子」×(非排除 kind 最大权重)×(decay≤1)
+#      证明落选行挤不进 top-k（_fast_cap_blocks），证明不了退回 _fast_docs_scan。
+# 召回权重（_KIND_WEIGHT/_recall_decay/_FAST_COVER_FLOOR/_FAST_DOC_CAP）只读不动。
+# ---------------------------------------------------------------------------
+_FAST_EXCLUDED_KINDS = ("rule", "redline")
+_FAST_PREFILTER_CAP = 200
+# 封顶证明上界乘子：非排除 kind 的最大权重（redline 2.2 / rule 2.0 已排除）
+_FAST_MAX_INCLUDED_KIND_W = max(
+    v for k, v in _KIND_WEIGHT.items() if k not in _FAST_EXCLUDED_KINDS)
+# SQL 侧 _fast_norm 复刻字符类，与 r"[^0-9a-z\u4e00-\u9fff]+" 同域（一=U+4E00、鿿=U+9FFF）。
+# gram 只含该字符集 → 内插进 ilike 不需要转义；SQL 里的字面 % 已写成 %%（psycopg）。
+_FAST_NORM_CLASS = "[^0-9a-z一-鿿]+"
+# 预筛阈值 slack（绝对量）：旧 cover ≥ floor ⇔ 分子 ≥ floor×denom；SQL 分子与
+# Python 分子浮点求和顺序不同（差 ≤1e-9），取 1e-6 留裕度，方向只多不少。
+_FAST_SQL_SLACK = 1e-6
 
-    2026-11-30：分母加 min(_, _FAST_DOC_CAP) 封顶（F1）。封顶只对长 query 生效；
-    同一 query 内所有文档共用同一个分母，所以**排序不变**，只改变「谁过 0.18 线」。
+
+def _fast_norm_sql(col: str) -> str:
+    """SQL 侧复刻 _fast_norm(col)：lower → 非[0-9a-z一-鿿]折叠成空格 → 去空格。"""
+    return f"replace(regexp_replace(lower({col}), '{_FAST_NORM_CLASS}', ' ', 'g'), ' ', '')"
+
+
+def _fast_prefilter_sql(qg: set[str], w: dict[str, float],
+                        user_id: str, denom: float, cap: int) -> tuple[str, list]:
+    """构造预筛 SQL（三层子查询：最内层算归一化列 → 中层算加权分子 →
+    外层过滤+排序+封顶；归一化每行只算一次，不按 gram 重复求值）。
+
+    返回 (sql, params)：params = [user_id, 标题权重×len(gram), 描述权重×len(gram),
+    阈值 floor×denom−slack, cap]（按 SQL 文本出现顺序）。
+    """
+    grams = list(qg)
+    tw = " + ".join(f"case when nt ilike '%%{g}%%' then %s else 0 end" for g in grams)
+    dw = " + ".join(f"case when nd ilike '%%{g}%%' then %s else 0 end" for g in grams)
+    num = f"3*({tw}) + ({dw})"
+    thr = _FAST_COVER_FLOOR * denom - _FAST_SQL_SLACK
+    params: list = [user_id]
+    params += [w[g] for g in grams] * 2
+    params += [thr, cap]
+    sql = (
+        "select * from ("
+        "  select path, kind, title, d400, updated_at, " + num + " as num"
+        "  from ("
+        "    select b.path, b.kind, b.title, b.d400, b.updated_at,"
+        "      replace(regexp_replace(lower(b.title), '" + _FAST_NORM_CLASS + "', ' ', 'g'), ' ', '') as nt,"
+        "      replace(regexp_replace(lower(b.d400), '" + _FAST_NORM_CLASS + "', ' ', 'g'), ' ', '') as nd"
+        "    from ("
+        "      select path, kind, title,"
+        "        regexp_replace(substr(body, 1, 400), '\\s+', ' ', 'g') as d400, updated_at"
+        "      from mem.doc where user_id=%s"
+        "        and path not like '%%/pending/%%' and path not like '%%/rejected/%%'"
+        "        and (kind is null or kind not in ('rule','redline'))"
+        "        and left(path, 7) <> 'state/' and left(path, 9) <> 'INDEX.md'"
+        "    ) b"
+        "  )"
+        ") t where num >= %s order by num desc limit %s"
+    )
+    return sql, params
+
+
+def _fast_cap_blocks(thr2: float, denom: float, kth: float) -> bool:
+    """封顶命中时：落选行能否被证明挤不进 top-k（纯函数，可单测）。
+
+    order by num desc limit 的直接推论：落选行分子 ≤ thr2（第 200 名的分子）。
+    其最终分 ≤ (thr2/denom)×_FAST_MAX_INCLUDED_KIND_W×decay（decay≤1），
+    严格小于第 k 名分数 kth 即安全；kth=0（过线不足 k 条）无法证明 → False。
+    """
+    if kth <= 0:
+        return False
+    return (thr2 / denom) * _FAST_MAX_INCLUDED_KIND_W < kth
+
+
+def _fast_docs_scan(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str, Any]]:
+    """旧实现（P1-3 改造前）：_fast_index 全量 rows 在 Python 里逐条集合交集。
+
+    P1-3 后只作为兜底（SQL 失败/封顶无法证明）与对拍基线保留，打分逻辑未改。
     """
     qg = _fast_grams(query)
     if not qg:
@@ -4074,6 +4203,84 @@ def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str,
             "score": round(float(score), 4), "recall_mode": "fast_index",
         })
     return out
+
+
+def _fast_docs_sql(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str, Any]]:
+    """P1-3 SQL 预筛版：2-gram 覆盖过滤下推 SQL（≤200 条）→ Python 精排。
+
+    排序与 _fast_docs_scan 逐条一致（三层等价性保证见 _fast_prefilter_sql 上方注释）；
+    SQL 失败或封顶无法证明时退回 _fast_docs_scan。
+    ⚠ 实测（2026-12-09，6k 语料 50 条 gate_log query）：本路径 p50 65.3ms vs
+    全扫 55.9ms——**慢 10~30%**。中位 query 227 个 gram，逐 gram 匹配在 SQL 侧
+    无法摊销（gram 集合已被 _fast_index 预计算进缓存），且 2-gram 用不上 trgm
+    索引。故**不设默认**（_fast_docs 仍走全扫）；保留本路径作对拍基线与后续
+    「gram 侧表 + 索引」方案的对照。
+    """
+    qg = _fast_grams(query)
+    if not qg:
+        return []
+    cache = _fast_index(user_id)
+    if not cache["rows"]:
+        return []  # 冷缓存/DB 异常：与旧实现一致（旧实现此时 rows 为空 → []）
+    n = cache["n"] or 1
+    df = cache["df"]
+    # idf 在查询时按需算（≤200 个 gram），不再每次重建整张 idf 表
+    w = {g: math.log((n + 1) / (df.get(g, 0) + 0.5)) + 0.5 for g in qg}
+    total = sum(w.values()) or 1.0
+    denom = min(total, _FAST_DOC_CAP)  # F1：分母封顶，长 query 不再被线性稀释
+    try:
+        sql, params = _fast_prefilter_sql(qg, w, user_id, denom, _FAST_PREFILTER_CAP)
+        with _conn(MEM_DSN) as c:
+            with c.cursor() as cur:
+                cur.execute(sql, params)
+                raw = cur.fetchall()
+    except Exception:
+        return _fast_docs_scan(user_id, query, k)  # 预筛失败不拖垮 gate
+    now = datetime.now(timezone.utc)
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for (path, kind, title, desc, at, _num) in raw:
+        r = _fast_row(path, kind, title, desc, at)
+        if r["kind"] in _FAST_EXCLUDED_KINDS:
+            continue
+        if str(r["path"]).startswith(_STATE_PATH_PREFIXES):
+            continue
+        tw = sum(w[g] for g in (qg & r["tg"]))
+        dw = sum(w[g] for g in (qg & r["dg"]))
+        cover = (3.0 * tw + dw) / denom
+        if cover < _FAST_COVER_FLOOR:
+            continue
+        score = cover * _KIND_WEIGHT.get(r["kind"] or "", 1.0) * _recall_decay(
+            {"date": r["at"].isoformat() if r["at"] else ""}, now)
+        scored.append((score, r))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if len(raw) >= _FAST_PREFILTER_CAP and not _fast_cap_blocks(
+            min(float(r[5]) for r in raw), denom,
+            scored[k - 1][0] if len(scored) >= k else 0.0):
+        return _fast_docs_scan(user_id, query, k)  # 封顶且无法证明 → 旧实现兜底
+    out: list[dict[str, Any]] = []
+    for score, r in scored[:k]:
+        at = r["at"].isoformat() if r["at"] else None
+        out.append({
+            "scope": "personal", "source": "mem.doc", "kind": r["kind"],
+            "id": r["path"], "title": r["title"], "snippet": _snippet(r["desc"], 140),
+            "date": at, "at": at, "anchor": _anchor("mem.doc", r["path"], at=at),
+            "score": round(float(score), 4), "recall_mode": "fast_index",
+        })
+    return out
+
+
+def _fast_docs(user_id: str, query: str, k: int = _FAST_DOC_K) -> list[dict[str, Any]]:
+    """gate 入口（P1-3 后默认仍走全扫）。
+
+    2026-12-09 P1-3 实测结论：SQL 预筛在真实 workload（中位 227 gram/query、
+    2-gram 无索引可用、gram 集合已被 _fast_index 摊销预计算）下比全扫慢
+    10~30%，故**默认不改**（对拍虽 50/50 一致，但提速目标未达成）；留
+    MEM_FAST_DOCS_SQL=1 切到 _fast_docs_sql（对拍等价的 SQL 路径，作后续
+    「gram 侧表+索引」方案的对照基线）。
+    """
+    if os.environ.get("MEM_FAST_DOCS_SQL") == "1":
+        return _fast_docs_sql(user_id, query, k)
+    return _fast_docs_scan(user_id, query, k)
 
 
 def _rule_render_cost(rec: dict[str, Any], sn_size: int) -> int:

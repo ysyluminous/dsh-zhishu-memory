@@ -1,6 +1,6 @@
 ---
 name: research-first
-description: 动手前先调研：用 research_sources.py 四源并发检索（B站/YouTube/GitHub/skills+daemon），结果写回 mem。触发：外部事实/工具选型/版本变化/用户给链接/mem 命中<2。
+description: 动手前先调研：用 research_sources.py 六源并发检索（B站/YouTube/GitHub/skills/daemon/Google/微信），结果写回 mem。触发：外部事实/工具选型/版本变化/用户给链接/mem 命中<2。
 ---
 
 # research-first：每任务先调研
@@ -19,7 +19,7 @@ description: 动手前先调研：用 research_sources.py 四源并发检索（B
 
 ## 命令（tools/research_sources.py，只读、无密钥）
 
-    # 四源并发（默认 B站/YouTube/GitHub/skills），冷跑 <25s、热缓存 <3s
+    # 六源并发（默认 B站/YouTube/GitHub/skills/Google/微信），冷跑 <30s、热缓存 <3s
     python tools/research_sources.py "AI Agent 记忆系统" --sources all
 
     # 单源 + 条数
@@ -34,12 +34,21 @@ description: 动手前先调研：用 research_sources.py 四源并发检索（B
     # 通用网页搜索（open-websearch daemon，解析 data.results）
     python tools/research_sources.py "k3s 运维" --sources daemon
 
+    # Google 搜索（Playwright 无头浏览器）
+    python tools/research_sources.py "q" --sources google
+
+    # 微信文章搜索（Google site:mp.weixin.qq.com + 可选 sogou 兜底）
+    python tools/research_sources.py "q" --sources wechat
+
 行为口径：
 
 - 磁盘缓存 `data/cache/research/<source>-<sha1(query)>.json`（含 ts）；
-  TTL：github/bili 3600s、youtube 86400s、skills 604800s；命中标 `cached=true` 且零请求。
-- 多源 ThreadPoolExecutor 并发；单源失败只写 `error` 字段，不中断其它源；退出码恒 0。
+  TTL：github/bili/daemon/google/wechat 3600s、youtube 86400s、skills 604800s；命中标 `cached=true` 且零请求。
+- 多源 ThreadPoolExecutor 并发（google/wechat 因 Playwright 限制串行在主线程）；
+  单源失败只写 `error` 字段，不中断其它源；退出码恒 0。
 - GitHub 匿名 API 限速 10 次/分钟：403 时先吃缓存，无缓存退到 github.com HTML 搜索页解析。
+- Google/微信搜索需 Playwright + chromium（`pip install playwright && python -m playwright install chromium`）。
+- 微信搜索 = Google `site:mp.weixin.qq.com` 搜索（一级）+ 无 site: 追加过滤（二级）+ 可选 sogou 兜底（`WECHAT_SOGOU=1`）。
 - 查询间隔 ≥1s；失败如实返回，不伪造条数。
 
 ## 写回 mem（zhishu-memory.remember）
@@ -50,7 +59,7 @@ description: 动手前先调研：用 research_sources.py 四源并发检索（B
 - `url`：原文链接（可回读复核）
 - `date`：来源日期（页面 description 里的日期或检索当天，标注「检索日」）
 - `snippet`：≤120 字关键句（为什么与本任务相关）
-- `source`：来源名（bili/youtube/github/skills/daemon）+ 引擎（bing/sogou）
+- `source`：来源名（bili/youtube/github/skills/daemon/google/wechat）+ 引擎（bing/sogou）
 
 示例：
 
@@ -73,4 +82,9 @@ description: 动手前先调研：用 research_sources.py 四源并发检索（B
   GitHub 改版时需更新 `_parse_gh_html`。
 - **sogou 反爬**：daemon 的 sogou 引擎常被反爬（空结果或跳转链），bing 引擎为主力；
   daemon 3000 端口未起时 daemon 源报 error，不影响其它源。
+- **Google 搜索**：Playwright 无头浏览器直连；反爬检测 unusual traffic 时返回 error；
+  需 `pip install playwright && python -m playwright install chromium`；代理 `BROWSER_PROXY` 可覆盖。
+- **微信搜索**：Google `site:mp.weixin.qq.com` 为一级（中文 query 仅返回 1 条，Google 索引限制）；
+  不足 3 条时追加无 site: 搜索并过滤 mp.weixin.qq.com；可选 `WECHAT_SOGOU=1` 尝试 sogou 兜底
+  （sogou 服务端硬封 Content-Length=0，通常无效）。
 - 缓存 TTL 内结果不刷新：需要最新数据时先删 `data/cache/research/<source>-<sha1>.json` 再跑。

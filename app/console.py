@@ -695,6 +695,60 @@ def compat_tools(_: Request) -> JSONResponse:
     return JSONResponse(compat.scan())
 
 
+# ── 会话维护（2026-12-09）：采集 / 逐条摘要 / 欠账 ──────────────────────────
+# 面板按钮直接打这里；逻辑全在 app/conv_tools.py，与 MCP 工具同一份实现。
+def conv_backlog_view(_: Request) -> JSONResponse:
+    try:
+        import psycopg
+
+        from .conv_tools import backlog, dsn_of
+        with psycopg.connect(dsn_of(), connect_timeout=8) as conn:
+            with conn.cursor() as cur:
+                return JSONResponse({"ok": True, **backlog(cur)})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+async def conv_sync(request: Request) -> JSONResponse:
+    body = await request.json()
+    try:
+        from . import conv_tools
+        res = conv_tools.run_sync("catpaw", full=bool(body.get("full")),
+                                  limit=int(body.get("limit") or 0),
+                                  dry_run=bool(body.get("dry_run")))
+        return JSONResponse(res)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
+async def conv_summarize(request: Request) -> JSONResponse:
+    body = await request.json()
+    cid = str(body.get("conversation_id") or "").strip()
+    model_row_id = str(body.get("model_row_id") or "").strip()
+    timeout = body.get("timeout")
+    max_tokens = body.get("max_tokens")
+    try:
+        import psycopg
+
+        from .conv_tools import dsn_of, summarize_one, summarize_next
+        with psycopg.connect(dsn_of(), connect_timeout=8) as conn:
+            with conn.cursor() as cur:
+                if cid:
+                    res = summarize_one(cur, cid, model_row_id=model_row_id,
+                                        timeout=(float(timeout) if timeout not in (None, "") else None),
+                                        max_tokens=(int(max_tokens) if max_tokens not in (None, "") else None))
+                else:
+                    # 不指定 id 就补「下一条」：仍然一次一条，不是批处理。
+                    res = summarize_next(cur, str(body.get("source") or "catpaw"),
+                                         model_row_id=model_row_id,
+                                         timeout=(float(timeout) if timeout not in (None, "") else None),
+                                         max_tokens=(int(max_tokens) if max_tokens not in (None, "") else None))
+                conn.commit()
+        return JSONResponse(res)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+
 def compat_preview(request: Request) -> JSONResponse:
     # 少了 ?id= 是调用方参数错，回 400（原来落到 compat.preview 里抛异常 → 500）。
     # 2026-11-27 批：并入下次必需重建，不许为它单独 recreate。
@@ -866,6 +920,9 @@ def register_console(mcp) -> None:
     mcp.custom_route("/console/api/doc/diff", methods=["GET"])(doc_diff)
     mcp.custom_route("/console/api/quiz", methods=["GET"])(quiz)
     mcp.custom_route("/console/api/mcp", methods=["GET"])(mcp_service)
+    mcp.custom_route("/console/api/conv/backlog", methods=["GET"])(conv_backlog_view)
+    mcp.custom_route("/console/api/conv/sync", methods=["POST"])(conv_sync)
+    mcp.custom_route("/console/api/conv/summarize", methods=["POST"])(conv_summarize)
     mcp.custom_route("/console/api/compat", methods=["GET"])(compat_tools)
     mcp.custom_route("/console/api/compat/preview", methods=["GET"])(compat_preview)
     mcp.custom_route("/console/api/compat/apply", methods=["POST"])(compat_apply)

@@ -43,7 +43,7 @@ services:
     build:
       context: ..
       dockerfile: docker/app.Dockerfile
-    image: zhishu-mem-app:20261208d
+    image: zhishu-mem-app:20261212research
     container_name: zhishu-mem-app
     restart: unless-stopped
     depends_on:
@@ -77,9 +77,16 @@ services:
       # 台账与 /health 要能自报「我是哪个容器、哪版镜像」（2026-11-27 定）。
       # 改 tag 时这两行要一起改，启动台账和 /health 就跟着对。
       MEM_CONTAINER_NAME: zhishu-mem-app
-      MEM_IMAGE_TAG: zhishu-mem-app:20261208d
+      MEM_IMAGE_TAG: zhishu-mem-app:20261212research
       DSH_ENV: ${DSH_ENV:-prod}
       TZ: Asia/Shanghai
+      # MCP 无状态化（2026-12-09）：连接器「一段时间不用就连不上」的根因是 fastmcp
+      # 有状态会话 30 分钟空闲回收 + 容器重启丢会话，而妙手 CLI 收到
+      # 404 Session not found 后不会重新 initialize。本服务 100+ 工具全部无状态
+      # （都走 PG/Qdrant），直接关掉会话：既免疫空闲回收，也不怕重启。
+      # run.py 里也写死同样取值，避免下次重建镜像后丢失。
+      FASTMCP_STATELESS_HTTP: "1"
+      FASTMCP_HTTP_SESSION_IDLE_TIMEOUT: "none"
     ports:
       - "127.0.0.1:41012:41012"
     volumes:
@@ -102,6 +109,9 @@ services:
       - ${COMPAT_HOME:-<host-home>}/.gemini:/root/.gemini
       - ${COMPAT_HOME:-<host-home>}/.config/opencode:/root/.config/opencode
       - ${COMPAT_HOME:-<host-home>}/.windsurf:/root/.windsurf
+      # 妙手（CatPaw）本地会话真源（2026-12-09）：会话正文只能从本地 SQLite 读，
+      # 云端 history 接口实测一律 400。只读挂载，采集器只读不写，宿主那个库归妙手独占。
+      - ${CATPAW_MEMORY_DIR:-C:/Users/asywr/AppData/Roaming/catpaw-moon}:/root/.catpaw-memory:ro
       # 2026-11-30 广适配：Qoder / Qoder CN 用户级规则、Cursor/Trae 全局规则、Copilot。
       # 宿主目录不存在时 Docker 会建空目录，scan 会如实标注 parent_exists，不猜路径。
       - ${COMPAT_HOME:-<host-home>}/.qoder:/root/.qoder

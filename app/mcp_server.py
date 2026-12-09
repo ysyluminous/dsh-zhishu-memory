@@ -3,8 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import subprocess
+import sys
+import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from fastmcp import FastMCP
@@ -550,6 +555,13 @@ register_rsi(mcp)
 from .archive_tools import register_archive_tools  # noqa: E402
 
 register_archive_tools(mcp)
+
+# 会话维护面（2026-12-09）：妙手会话采集 conv_sync_catpaw、逐会话 AI 摘要
+# conv_summarize_once / conv_summarize_next（一次一条，不做批量）、欠账 conv_backlog。
+# 由来：审计发现妙手全部会话都没进会话记录/摘要，需要补录并可持续增量。
+from .conv_tools import register_conv_tools  # noqa: E402
+
+register_conv_tools(mcp)
 
 # 岗位管理（t-20261202-e593ad）：agent_post_list/get/save/update/disable，
 # 互斥冲突服务层预检 + DB 唯一索引双保险。
@@ -1366,17 +1378,19 @@ def conv_list(since: str = "24h", until: str = "", source: str = "", limit: int 
 @mcp.tool
 def conv_search(keyword: str, conv_id: str = "", since: str = "", until: str = "",
                 limit: int = 20, context: int = 1, max_chars: int = 400,
-                max_total_chars: int = 24000) -> dict[str, Any]:
+                max_total_chars: int = 24000, scope: str = "recent") -> dict[str, Any]:
     """Search inside conversation messages by keyword; returns seq/role/at/snippet/context/anchor.
 
     不知道在哪条会话时留空 conv_id；已知会话时传 conv_id 只搜这一条。
     context=命中前后各几条（0-3）。结果按 user_id 隔离，不跨用户。
+    scope=recent（默认）只扫主表；scope=history 才查 12-05 之前的 back 历史段。
     """
     try:
         user = _need_user()
         return service.conv_search(keyword, conv_id=conv_id, since=since, until=until,
                                    limit=limit, context=context, user_id=user["id"],
-                                   max_chars=max_chars, max_total_chars=max_total_chars)
+                                   max_chars=max_chars, max_total_chars=max_total_chars,
+                                   scope=scope)
     except Exception as e:
         return {"error": str(e), "matches": [], "conversations": []}
 
@@ -1422,14 +1436,16 @@ async def http_conversation_search(request: Request) -> JSONResponse:
         return JSONResponse({"error": "invalid or missing api key"}, status_code=401)
     try:
         return JSONResponse(await asyncio.to_thread(
-            service.conv_search,
-            request.query_params.get("q", ""),
-            request.query_params.get("id", ""),
-            request.query_params.get("since", ""),
-            request.query_params.get("until", ""),
-            int(request.query_params.get("limit", "20")),
-            int(request.query_params.get("context", "1")),
-            user["id"],
+            lambda: service.conv_search(
+                request.query_params.get("q", ""),
+                request.query_params.get("id", ""),
+                request.query_params.get("since", ""),
+                request.query_params.get("until", ""),
+                limit=int(request.query_params.get("limit", "20")),
+                context=int(request.query_params.get("context", "1")),
+                user_id=user["id"],
+                scope=request.query_params.get("scope", "recent"),
+            )
         ))
     except Exception as e:
         return _fail(e)
@@ -1986,6 +2002,207 @@ def observation(obs_id: str = "", action: str = "list") -> dict[str, Any]:
         return {"ok": True, "count": len(rows), "items": rows}
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# 多源调研（N5，2026-12-09）：research MCP 工具
+# 口径：只读、无密钥；外部抓取的限速/缓存/降级全部沿用 tools/research_sources.py
+# 现有实现，本工具只做编排与统一结构。优先 import 该模块（进程内直调 run_source，
+# 缓存共享）；import 不可用（例如容器镜像未带 tools/ 目录）时退 subprocess CLI
+# --json。同步编排放 asyncio.to_thread，不阻塞事件循环。
+# ---------------------------------------------------------------------------
+
+_RESEARCH_ALIAS = {"bing": "daemon"}  # bing=open-websearch daemon（engines 含 bing）
+_RESEARCH_KNOWN = ("bili", "youtube", "github", "skills", "daemon", "google", "wechat")
+_RESEARCH_TIER = {"github": "code", "bili": "video", "youtube": "video",
+                  "daemon": "web", "google": "web", "wechat": "wechat",
+                  "skills": "skills"}
+_RESEARCH_BROWSER_SOURCES = {"google", "wechat"}  # Playwright sync API 不能换线程
+_RESEARCH_SINGLE_TIMEOUT = 30.0  # 单源超时（秒）
+_RESEARCH_TOTAL_TIMEOUT = 90.0   # 总超时（秒）
+
+
+def _research_norm_sources(sources: str) -> list[str]:
+    """解析 sources：别名展开（bing→daemon）、去重保序；all=全部；空/未知 → ValueError。"""
+    raw = str(sources or "").strip().lower()
+    if raw == "all":
+        return list(_RESEARCH_KNOWN)
+    names: list[str] = []
+    for part in raw.split(","):
+        name = part.strip().lower()
+        if not name:
+            continue
+        name = _RESEARCH_ALIAS.get(name, name)
+        if name not in _RESEARCH_KNOWN:
+            raise ValueError("未知来源 %r（可选：%s）" % (name, ",".join(_RESEARCH_KNOWN)))
+        if name not in names:
+            names.append(name)
+    if not names:
+        raise ValueError("sources 不能为空")
+    return names
+
+
+def _research_import_sources():
+    """优先 import tools/research_sources（命名空间包，无需 __init__.py）；失败返回 None。"""
+    try:
+        import tools.research_sources as rs  # noqa: F401
+        return rs
+    except Exception:
+        try:
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            import tools.research_sources as rs  # noqa: F401
+            return rs
+        except Exception:
+            return None
+
+
+def _research_normalize(name: str, raw: Any) -> tuple[list[dict], dict[str, str]]:
+    """research_sources 的 {source,count,items:[{title,url,desc,meta}]} → MCP 统一结构。
+
+    返回 (results 项列表, errors dict)；raw 非 dict 或带 error 字段都如实记录，不伪造。
+    """
+    items: list[dict] = []
+    if isinstance(raw, dict):
+        for it in (raw.get("items") or []):
+            if not isinstance(it, dict):
+                continue
+            items.append({
+                "source": name,
+                "tier": _RESEARCH_TIER.get(name, "web"),
+                "title": str(it.get("title") or ""),
+                "url": str(it.get("url") or ""),
+                "snippet": str(it.get("desc") or ""),
+                "meta": it.get("meta") if isinstance(it.get("meta"), dict) else {},
+            })
+    errors: dict[str, str] = {}
+    if isinstance(raw, dict) and raw.get("error"):
+        errors[name] = str(raw["error"])
+    elif not isinstance(raw, dict):
+        errors[name] = str(raw)
+    return items, errors
+
+
+def _research_subprocess_one(module_path: str, name: str, query: str,
+                             limit: int, timeout: float) -> dict:
+    """subprocess 兜底：单源一个进程，--json 输出；超时由 subprocess.run 强杀。"""
+    cmd = [sys.executable, module_path, query,
+           "--sources", name, "--limit", str(limit), "--json"]
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=timeout)
+    report = json.loads(proc.stdout)
+    return (report or {}).get("results", {}).get(name) or {}
+
+
+def _research_absorb(name: str, raw: Any, results: list[dict],
+                     errors: dict[str, str]) -> None:
+    """把一个源的产出并入统一结构（单源失败只记 errors，不抛）。"""
+    items, errs = _research_normalize(name, raw)
+    results.extend(items)
+    errors.update(errs)
+
+
+def _research_collect(query: str, sources: str, limit: int) -> dict[str, Any]:
+    """同步编排（调用方放 asyncio.to_thread）：多源调研。
+
+    单源失败只进 errors，不影响其它源；单源 ≤30s、总 ≤90s，超时如实记 error。
+    import 路径：线程池并发非浏览器源，浏览器源（google/wechat）串行——Playwright
+    sync API 不能换线程，沿用 research_sources.main 的分工。超时后放弃等待的源，
+    其后台线程无法强杀，会自然结束，不阻塞返回。
+    """
+    started = time.monotonic()
+    norm = _research_norm_sources(sources)
+    results: list[dict] = []
+    errors: dict[str, str] = {}
+    rs = _research_import_sources()
+    if rs is not None:
+        pool = [n for n in norm if n not in _RESEARCH_BROWSER_SOURCES]
+        browser = [n for n in norm if n in _RESEARCH_BROWSER_SOURCES]
+        if pool:
+            # 注意：不用 with（它退出时 wait=True会把超时未结束的源又等回来）；
+            # wait=False 放弃等待的源，后台线程自然结束，不阻塞工具返回。
+            ex = ThreadPoolExecutor(max_workers=max(len(pool), 1))
+            try:
+                futs = {ex.submit(rs.run_source, n, query, limit): n
+                        for n in pool}
+                for fut, name in futs.items():
+                    remaining = _RESEARCH_TOTAL_TIMEOUT - (time.monotonic() - started)
+                    if remaining <= 0:
+                        errors[name] = "总超时（>%.0fs）" % _RESEARCH_TOTAL_TIMEOUT
+                        continue
+                    try:
+                        raw = fut.result(timeout=min(_RESEARCH_SINGLE_TIMEOUT, remaining))
+                    except TimeoutError:
+                        raw = {"error": "单源超时（>%.0fs）" % _RESEARCH_SINGLE_TIMEOUT}
+                    except Exception as e:  # 源内部异常：如实记录，不中断其它源
+                        raw = {"error": "%s: %s" % (type(e).__name__, e)}
+                    _research_absorb(name, raw, results, errors)
+            finally:
+                ex.shutdown(wait=False)
+        for name in browser:  # 浏览器源串行（Playwright 限制）
+            remaining = _RESEARCH_TOTAL_TIMEOUT - (time.monotonic() - started)
+            if remaining <= 0:
+                errors[name] = "总超时（>%.0fs）" % _RESEARCH_TOTAL_TIMEOUT
+                continue
+            try:
+                raw = rs.run_source(name, query, limit)
+            except Exception as e:
+                raw = {"error": "%s: %s" % (type(e).__name__, e)}
+            _research_absorb(name, raw, results, errors)
+    else:
+        module_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "tools", "research_sources.py")
+        for name in norm:  # subprocess 兜底：每源一个进程，天然隔离
+            remaining = _RESEARCH_TOTAL_TIMEOUT - (time.monotonic() - started)
+            if remaining <= 0:
+                errors[name] = "总超时（>%.0fs）" % _RESEARCH_TOTAL_TIMEOUT
+                continue
+            try:
+                raw = _research_subprocess_one(module_path, name, query, limit,
+                                               min(_RESEARCH_SINGLE_TIMEOUT, remaining))
+            except subprocess.TimeoutExpired:
+                raw = {"error": "单源超时（>%.0fs）" % _RESEARCH_SINGLE_TIMEOUT}
+            except Exception as e:
+                raw = {"error": "%s: %s" % (type(e).__name__, e)}
+            _research_absorb(name, raw, results, errors)
+    ok = bool(results) or len(errors) < len(norm)
+    return {"ok": ok, "query": query, "results": results, "errors": errors}
+
+
+@mcp.tool
+async def research(query: str, sources: str = "bing,bili,youtube,github",
+                  limit: int = 5) -> dict[str, Any]:
+    """多源调研：一次调用并发搜多个外部源（B站/YouTube/GitHub/…，只读、无密钥）。
+
+    参数：
+      query 必填，搜索词；
+      sources 逗号分隔，默认 bing,bili,youtube,github；bing=open-websearch daemon
+              （engines 含 bing）；另可选 skills / google / wechat，或 all=全部七源；
+      limit 每源条数，默认 5，范围 1~10（越界收敛：>10→10，<1→5）。
+    返回 {"ok": true, "query": ..., "results": [{source,tier,title,url,snippet,meta}],
+          "errors": {source: msg}}；单源失败只进 errors，不影响其它源；
+          ok=false 仅当参数非法或所有源都失败。
+    实现：优先 import tools/research_sources.run_source（限速/缓存/降级全沿用现有
+      实现）；import 不可用（如容器镜像未带 tools/）时退 subprocess CLI --json。
+      同步编排放 asyncio.to_thread，不阻塞事件循环；单源≤30s、总≤90s。
+    鉴权：user_id 由 x-api-key 解析（与其他工具一致）。
+    """
+    try:
+        _need_user()
+        q = str(query or "").strip()
+        if not q:
+            return {"ok": False, "error": "query 必填"}
+        lim = limit if isinstance(limit, int) else 5
+        if lim < 1:
+            lim = 5
+        elif lim > 10:
+            lim = 10
+        return await asyncio.to_thread(_research_collect, q, sources, lim)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
 
 # ---------------------------------------------------------------------------
 # 事项实体（2026-11-18）：HTTP 只读接口 + 四格工作台首页

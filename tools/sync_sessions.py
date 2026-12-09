@@ -1,19 +1,26 @@
-"""Paseo / Pi 会话采集：写库层（mem.conv + mem.conv_message + mem.sync_state）。
+"""会话采集写库层（mem.conv + mem.conv_message + mem.sync_state）。
 
 用法：
     python tools/sync_sessions.py --dry-run                # 只报数字，不写库
     python tools/sync_sessions.py                          # 增量写
     python tools/sync_sessions.py --source pi --full       # 全量重扫 Pi
+    python tools/sync_sessions.py --source catpaw           # 妙手（CatPaw）本地会话
     python tools/sync_sessions.py --with-tools             # 连工具输出一起入库
     python tools/sync_sessions.py --migrate                # 先建游标表与 conv.meta 列
+
+2026-12-09 新增 `--source catpaw`：妙手会话正文只在本地 SQLite 里（云端 history
+实测一律 400），compose 只读挂载 `/root/.catpaw-memory`；采集先拍一致性快照
+（宿主妙手在写、WAL 模式，直读会报 database disk image is malformed）。
+配套入口：面板按钮、MCP 工具 conv_sync_catpaw（同一份实现，见 app/conv_tools.py）。
 
 判据（怎么算成功）：
   1) 输出里 convs/messages 有非零增量，且 `mem.sync_state` 的 cursor 前移；
   2) 同一轮连跑两次，第二次 messages 必须为 0（omni_id 幂等，不产生副本）；
-  3) 面板「会话」页按来源 pi / paseo 能列出条目，详情能翻出正文。
+  3) 面板「会话」页按来源 pi / paseo / catpaw 能列出条目，详情能翻出正文。
 
 安全：只 INSERT 与按主键 UPSERT，不删不改其它来源的行；
-      消息 omni_id 走 Pi=8.1e16 / Paseo=8.2e16 号段，与 omnihist 的 1..7.2e16 不重叠。
+      消息 omni_id 号段 Pi=8.1e16 / Paseo=8.2e16 / catpaw=8.3e16，
+      都在 omnihist 的 1..7.2e16 之外。
 """
 from __future__ import annotations
 
@@ -30,7 +37,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from app.session_sources import (  # noqa: E402
-    PI_BAND, PASEO_BAND, message_id, paseo_root, pi_root, scan_paseo, scan_pi, cursor_of,
+    CATPAW_BAND, PI_BAND, PASEO_BAND, catpaw_db, catpaw_root, message_id,
+    paseo_root, pi_root, scan_catpaw, scan_paseo, scan_pi, cursor_of,
 )
 
 MIGRATION = REPO / "migrations" / "2026-11-30-session-sync.sql"
@@ -95,16 +103,26 @@ values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
 on conflict (id) do update set
   source = excluded.source,
   external_id = excluded.external_id,
-  title = coalesce(nullif(trim(excluded.title),''), mem.conv.title),
+  -- 已 AI 摘要的会话：标题/摘要/摘要元数据以 AI 结果为准，重扫不覆盖
+  -- （2026-12-09 事故：增量重扫把 120 条的 summary_ai 全冲掉了）。
+  title = case when mem.conv.meta->>'summary_ai' = 'true'
+               then mem.conv.title
+               else coalesce(nullif(trim(excluded.title),''), mem.conv.title) end,
   project = excluded.project,
   cwd = excluded.cwd,
   model = coalesce(nullif(trim(excluded.model),''), mem.conv.model),
   created_at = coalesce(excluded.created_at, mem.conv.created_at),
   updated_at = coalesce(excluded.updated_at, mem.conv.updated_at),
   message_count = greatest(excluded.message_count, mem.conv.message_count),
-  snippet = excluded.snippet,
+  snippet = case when mem.conv.meta->>'summary_ai' = 'true'
+                 then mem.conv.snippet else excluded.snippet end,
   hash = excluded.hash,
-  meta = excluded.meta
+  -- 只把旧行的三个摘要键补回来（新值没有对应键时），其余以新扫描为准。
+  -- 注意不能写 (old - keys) || new：减完键就再也补不回来了。
+  meta = excluded.meta || jsonb_strip_nulls(jsonb_build_object(
+            'summary_ai', mem.conv.meta->'summary_ai',
+            'summary_at', mem.conv.meta->'summary_at',
+            'summary_model', mem.conv.meta->'summary_model'))
 """
 
 INSERT_MESSAGE = """
@@ -144,7 +162,7 @@ def write_convs(conn, convs: list[dict], band: int, user_id: str) -> tuple[int, 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Paseo / Pi 会话采集")
-    ap.add_argument("--source", default="all", choices=["pi", "paseo", "all"])
+    ap.add_argument("--source", default="all", choices=["pi", "paseo", "catpaw", "all"])
     ap.add_argument("--dry-run", action="store_true", help="只报数字，不写库")
     ap.add_argument("--full", action="store_true", help="忽略游标，全量重扫")
     ap.add_argument("--with-tools", action="store_true", help="Pi 的工具输出也入库")
@@ -152,6 +170,7 @@ def main() -> int:
     ap.add_argument("--migrate", action="store_true", help="先执行建表迁移")
     ap.add_argument("--pi-root", default=None)
     ap.add_argument("--paseo-root", default=None)
+    ap.add_argument("--catpaw-root", default=None, help="妙手会话库目录（默认读 CATPAW_MEMORY_DIR）")
     ap.add_argument("--user", default=os.getenv("MEM_DEFAULT_USER", "owner"))
     args = ap.parse_args()
 
@@ -163,8 +182,9 @@ def main() -> int:
         roots = {
             "pi": Path(args.pi_root) if args.pi_root else pi_root(),
             "paseo": Path(args.paseo_root) if args.paseo_root else paseo_root(),
+            "catpaw": Path(args.catpaw_root) if args.catpaw_root else catpaw_root(),
         }
-        targets = ["pi", "paseo"] if args.source == "all" else [args.source]
+        targets = ["pi", "paseo", "catpaw"] if args.source == "all" else [args.source]
         totals: list[str] = []
 
         for source in targets:
@@ -176,9 +196,16 @@ def main() -> int:
             if source == "pi":
                 convs = scan_pi(root, cursor_ms=cursor, with_tools=args.with_tools, limit=args.limit)
                 band = PI_BAND
-            else:
+            elif source == "paseo":
                 convs = scan_paseo(root, linked_counts=linked_message_counts(conn), limit=args.limit)
                 band = PASEO_BAND
+            else:
+                db_file = catpaw_db(root)
+                if not db_file:
+                    print(f"[{source}] 找不到 catpaw-memory-*.db：{root}（跳过）")
+                    continue
+                convs = scan_catpaw(db_file, cursor_ms=cursor, limit=args.limit)
+                band = CATPAW_BAND
 
             messages = sum(len(c.get("messages") or []) for c in convs)
             new_cursor = max(cursor, cursor_of(convs))
@@ -188,6 +215,8 @@ def main() -> int:
                 continue
             conv_n, msg_n = write_convs(conn, convs, band, args.user)
             save_cursor(conn, source, new_cursor)
+            # save_cursor 之后必须提交，否则连接关闭时回滚（游标静默丢失）
+            conn.commit()
             totals.append(f"{source}: conv={conv_n} msg={msg_n}")
 
         if args.dry_run:
@@ -200,7 +229,7 @@ def main() -> int:
                        from mem.conv c
                        left join (select conversation_id, count(*) n from mem.conv_message_all group by 1) x
                               on x.conversation_id = c.id
-                       where c.source in ('pi','paseo')
+                       where c.source in ('pi','paseo','catpaw')
                        group by c.source order by c.source"""
                 )
                 for row in cur.fetchall():

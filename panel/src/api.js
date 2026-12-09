@@ -46,6 +46,10 @@ export const api = {
   convs: ({ q = '', limit = 20, offset = 0, group = 0, source = '' } = {}) =>
     getJSON(`/console/api/convs${qs({ q, limit, offset, group, source })}`),
   conv: (id) => getJSON(`/console/api/conv${qs({ id })}`),
+  // 会话维护（2026-12-09）：采集妙手会话、逐条补 AI 摘要、欠账查询。
+  convBacklog: () => getJSON('/console/api/conv/backlog'),
+  convSync: (payload = {}) => postJSON('/console/api/conv/sync', payload),
+  convSummarize: (payload = {}) => postJSON('/console/api/conv/summarize', payload),
   // 版本管理 B 档（2026-11-29）：默认只出最新一版，include_history=1 才把被接替的旧条放回来。
   docs: ({ q = '', kind = '', limit = 20, offset = 0, include_history = 0, aggregate = 0, path_prefix = '' } = {}) =>
     getJSON(`/console/api/docs${qs({ q, kind, limit, offset, include_history, aggregate, path_prefix })}`),

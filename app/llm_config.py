@@ -215,12 +215,18 @@ def call_json(endpoint: Endpoint, system: str, user: str,
     first = max(200, int(max_tokens or endpoint.max_tokens or DEFAULT_MAX_TOKENS))
     attempts = [first, max(RETRY_MIN_MAX_TOKENS, first // 2)]
     last_err = ""
+    # 个别供应商（实测星辰 MaaS）要求 messages 里出现 'json' 字样才允许
+    # response_format=json_object，否则 400。首次 400 就补一句提示重发同一档。
+    hint_added = False
     for i, mt in enumerate(attempts, 1):
+        this_user = user
+        if hint_added:
+            this_user = user + "\n\n重要：只输出一个 JSON 对象。"
         body = {
             "model": endpoint.model,
             "messages": [
                 {"role": "system", "content": system},
-                {"role": "user", "content": user},
+                {"role": "user", "content": this_user},
             ],
             "temperature": 0.2,
             "max_tokens": mt,
@@ -238,21 +244,45 @@ def call_json(endpoint: Endpoint, system: str, user: str,
             headers=headers, method="POST",
         )
         t0 = time.time()
-        try:
+
+        def _send():
             with urllib.request.urlopen(req, timeout=endpoint.timeout) as r:
                 payload = json.loads(r.read().decode())
+            msg = ((payload.get("choices") or [{}])[0].get("message") or {})
+            finish = ((payload.get("choices") or [{}])[0] or {}).get("finish_reason")
+            return msg.get("content") or "", finish
+
+        try:
+            text, finish = _send()
         except (urllib.error.URLError, ValueError, OSError) as e:
             last_err = f"{type(e).__name__}: {str(e)[:120]}"
-            continue
+            detail = ""
+            if hasattr(e, "read"):
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:300]
+                except Exception:  # noqa: BLE001 - 读不到响应体不影响主流程
+                    pass
+            if "must contain the word 'json'" in detail and not hint_added:
+                hint_added = True           # 同一档补一句提示重发
+                body["messages"][1]["content"] = this_user + "\n\n重要：只输出一个 JSON 对象。"
+                req = urllib.request.Request(
+                    endpoint.chat_url(), data=json.dumps(body).encode(),
+                    headers=headers, method="POST",
+                )
+                try:
+                    text, finish = _send()
+                except (urllib.error.URLError, ValueError, OSError) as e2:
+                    last_err = f"{type(e2).__name__}: {str(e2)[:120]}"
+                    continue
+            else:
+                continue
         elapsed = time.time() - t0
-        text = ((payload.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         obj = parse_json_loose(text)
         if obj:
             return obj, {"attempt": i, "used_max_tokens": mt, "elapsed": round(elapsed, 1),
                          "truncated": False}
         last_err = "非法 JSON（疑似被 max_tokens 截断）"
         # 截断是幂等的坏结果，把 finish_reason 也带出去便于排障
-        finish = ((payload.get("choices") or [{}])[0] or {}).get("finish_reason")
         if finish:
             last_err += f"，finish_reason={finish}"
     raise RuntimeError(f"模型调用失败：{last_err}")

@@ -55,9 +55,14 @@ def find_default_model(user_id: str = "") -> dict | None:
     return rows[0] if rows else None
 
 
-def panel_endpoint(user_id: str = ""):
-    """返回 llm_config.Endpoint 或 None（没配/没启用时）。"""
-    row = find_default_model(user_id)
+def find_model_by_pk(model_pk: str, user_id: str = "") -> dict | None:
+    """按主键取一条模型行（与供应商 join），给「指定模型跑摘要」这类用途。"""
+    rows = _rows(_SELECT + " and m.id = %s limit 1", (user_id or DEFAULT_USER, model_pk))
+    return rows[0] if rows else None
+
+
+def endpoint_for_row(row: dict):
+    """一行模型+供应商 → llm_config.Endpoint（密钥解密后只在内存）。"""
     if not row:
         return None
     base = str(row.get("base_url") or "").rstrip("/")
@@ -87,3 +92,13 @@ def panel_endpoint(user_id: str = ""):
         source=f"panel:{row.get('vendor_key') or ''}",
         extra=extra,
     )
+
+
+def panel_endpoint(user_id: str = ""):
+    """返回 llm_config.Endpoint 或 None（没配/没启用时）。"""
+    return endpoint_for_row(find_default_model(user_id))
+
+
+def panel_endpoint_for_model(model_pk: str, user_id: str = ""):
+    """指定模型行的端点（摘要等场景想换模型时用；找不到返回 None）。"""
+    return endpoint_for_row(find_model_by_pk(model_pk, user_id))
