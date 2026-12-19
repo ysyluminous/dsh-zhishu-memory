@@ -1,13 +1,154 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Alert, Button, Card, Col, Input, message, Modal, Popconfirm, Row, Space,
   Statistic, Table, Tag, Typography, Empty, Spin, Segmented,
 } from 'antd';
 import { useLoad, api } from '../api';
+import {
+  buildPairUrl, clearSavedBaseUrl, maskKey, normalizeBaseUrl, resolveBaseUrl,
+  saveBaseUrl, validateBaseUrl,
+} from '../mem_pair';
 
 const { Text } = Typography;
 
 const fmtTime = (v) => (v ? String(v).replace('T', ' ').slice(0, 19) : '—');
+
+// ── 手机接入（扫码配对，2026-12-19）─────────────────────────────────────────
+// 码内容 zhishu://mem/add?v=1&url=<服务地址>&key=<明文>，由 App 端 MemPairCodec 解析。
+// 零后端改动：数据直接复用 KeyManager 已加载的 keys 列表，不新增任何 /console/api 调用。
+function QrBody({ url }) {
+  const canvasRef = useRef(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    // M 级纠错：手机相机在屏幕上扫，沾一点反光/摩尔纹也还能读出来。
+    QRCode.toCanvas(canvas, url, { width: 264, margin: 1, errorCorrectionLevel: 'M' })
+      .catch(() => message.error('二维码生成失败，刷新后重试'));
+  }, [url]);
+
+  return (
+    <Space direction="vertical" style={{ width: '100%' }} size={12}>
+      <div style={{ textAlign: 'center' }}>
+        <canvas ref={canvasRef} />
+      </div>
+      <Text type="secondary" style={{ fontSize: 12 }}>
+        用手机「智枢」App 扫上面的码：服务地址与 API Key 一次填好，App 里点保存才生效。
+      </Text>
+      <Text code copyable style={{ fontSize: 12, wordBreak: 'break-all' }}>{url}</Text>
+      <Alert
+        type="warning" showIcon
+        message="二维码里含 API Key 明文，等同把钥匙交给这台手机：只在自己的设备上扫，不要截图、不要外发。"
+      />
+    </Space>
+  );
+}
+
+function PhoneAccessCard({ rows }) {
+  const [baseUrl, setBaseUrl] = useState(() => resolveBaseUrl(window.location.origin));
+  const [draft, setDraft] = useState('');
+  const [qr, setQr] = useState(null); // { url, row }
+
+  const codable = rows.filter((r) => r.key_plain);
+  const legacyCount = rows.length - codable.length;
+
+  const save = () => {
+    const value = draft.trim();
+    const err = validateBaseUrl(value);
+    if (err) { message.error(err); return; }
+    saveBaseUrl(value);
+    setBaseUrl(normalizeBaseUrl(value));
+    message.success('已记住这个服务地址');
+  };
+
+  const resetDefault = () => {
+    clearSavedBaseUrl();
+    const fallback = import.meta.env?.VITE_PANEL_PUBLIC_BASE_URL?.trim() || window.location.origin;
+    setBaseUrl(normalizeBaseUrl(fallback));
+    message.success('已恢复默认（构建期变量或当前站点地址）');
+  };
+
+  const openQr = (row) => {
+    setQr({
+      row,
+      url: buildPairUrl({ baseUrl, apiKey: row.key_plain, name: row.name }),
+    });
+  };
+
+  return (
+    <>
+      <Card size="small" title="手机接入（扫码配对）">
+        <Space direction="vertical" style={{ width: '100%' }} size={12}>
+          <Alert
+            type="info" showIcon
+            message="手机扫一下就能加记忆模块：服务地址 + API Key 一次填好，App 里确认后才保存。"
+          />
+          <Space wrap>
+            <Text type="secondary">服务地址：</Text>
+            <Input
+              style={{ width: 320 }}
+              value={draft}
+              placeholder={baseUrl || 'http://192.168.31.11:41012'}
+              onChange={(e) => setDraft(e.target.value)}
+              onPressEnter={save}
+            />
+            <Button onClick={save} disabled={!draft.trim()}>记住并用这个</Button>
+            <Button type="text" onClick={resetDefault}>恢复默认</Button>
+          </Space>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            当前使用：<Text code>{baseUrl || '（空，出码前请先填）'}</Text>
+            ，手机必须能访问到它。默认取构建期 PANEL_PUBLIC_BASE_URL，没配就用当前站点地址。
+          </Text>
+
+          {rows.length === 0 ? (
+            <Empty description="还没有 key，先在上面生成一个" />
+          ) : codable.length === 0 ? (
+            <Alert
+              type="warning" showIcon
+              message="这些 key 都没存明文，出不了码。老 key 的明文从未落盘——新建一个专供手机的 key（上限 20），出码只认新 key。"
+            />
+          ) : (
+            <Space direction="vertical" style={{ width: '100%' }} size={8}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                点「出码」生成该 key 的配对二维码（{codable.length} 个可出码）：
+              </Text>
+              {codable.map((r) => (
+                <div
+                  key={r.id}
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}
+                >
+                  <Space size={8}>
+                    <Text strong>{r.name || '未命名'}</Text>
+                    <Text type="secondary" code>{r.fingerprint}</Text>
+                    <Text type="secondary" style={{ fontSize: 12 }}>{maskKey(r.key_plain)}</Text>
+                  </Space>
+                  <Button size="small" onClick={() => openQr(r)}>出码</Button>
+                </div>
+              ))}
+              {legacyCount > 0 ? (
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  另有 {legacyCount} 个老 key 未存明文，无法出码。
+                </Text>
+              ) : null}
+            </Space>
+          )}
+        </Space>
+      </Card>
+
+      <Modal
+        open={!!qr}
+        onCancel={() => setQr(null)}
+        footer={null}
+        width={560}
+        title={qr ? `配对码：${qr.row.name || qr.row.fingerprint}` : ''}
+      >
+        {qr ? <QrBody url={qr.url} /> : null}
+      </Modal>
+    </>
+  );
+}
+
 
 // ── API Key 管理（2026-12-01 用户定：key 只能在页面生成，新 key 存明文可眼睛查看）──
 function KeyManager() {
@@ -56,6 +197,7 @@ function KeyManager() {
 
   const columns = [
     { title: '名称', dataIndex: 'name', width: 180, render: (v) => <Text strong>{v || '—'}</Text> },
+    // 说明：出码入口不放在这一列，而在下方「手机接入」卡里（带安全提示与服务地址设置）。
     { title: '备注', dataIndex: 'note', width: 220, ellipsis: true, render: (v) => v || <Text type="secondary">—</Text> },
     {
       title: '指纹', dataIndex: 'fingerprint', width: 120,
@@ -127,6 +269,7 @@ function KeyManager() {
         pagination={false}
         scroll={{ x: 1100 }}
       />
+      <PhoneAccessCard rows={rows} />
       <Modal
         open={!!freshKey} onCancel={() => setFreshKey(null)} footer={null} width={560}
         title={`新 Key 已生成：${freshKey?.fingerprint || ''}`}

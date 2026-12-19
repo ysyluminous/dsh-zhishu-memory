@@ -11,6 +11,14 @@ COPY panel/package.json panel/package-lock.json* ./
 RUN npm ci || npm install
 
 COPY panel/ ./
+
+# 手机配对出码（C2）：面板上的「手机接入」卡用这个地址拼 zhishu://mem/add 配对串。
+# 构建期注入 VITE_ 前缀变量，vite 会把它挂到 import.meta.env 上；
+# 留空时前端回退到「当前站点地址」（面板与 /console/api 同源反代）。
+# compose 里想启用就传 build.args：VITE_PANEL_PUBLIC_BASE_URL=${PANEL_PUBLIC_BASE_URL:-}
+ARG VITE_PANEL_PUBLIC_BASE_URL=""
+ENV VITE_PANEL_PUBLIC_BASE_URL=$VITE_PANEL_PUBLIC_BASE_URL
+
 RUN npm run build
 
 FROM nginx:1.27-alpine

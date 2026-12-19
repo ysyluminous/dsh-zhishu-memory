@@ -98,6 +98,20 @@ cmd /c "docker exec zhishu-mem-pg pg_dumpall -U postgres --globals-only > `"$d\g
 注意用 `cmd /c "... > 文件"` 做二进制重定向；PowerShell 的 `>` 会把二进制转成文本，dump 直接废掉。
 恢复验证：`pg_restore -l mem.dump` 能列出 400+ 条目录项，再 `restore` 到临时库比对行数。
 
+## 手机扫码配对（MCP 页「手机接入」卡）
+
+面板 Key 管理区多了一张「手机接入」卡：对**存了明文的新 key** 出二维码，手机智枢 App
+扫一下就把服务地址 + API Key 填好。零后端改动（复用 `/console/api/keys`），协议见
+[`panel/src/mem_pair.js`](../panel/src/mem_pair.js)。
+
+- 服务地址优先级：**面板上手动记过一次 > 构建期 `PANEL_PUBLIC_BASE_URL` > 当前站点地址**。
+- 构建期注入：`docker/.env` 里写 `PANEL_PUBLIC_BASE_URL=http://192.168.31.11:41012`，
+  并给 panel 服务加 build args（`VITE_PANEL_PUBLIC_BASE_URL=${PANEL_PUBLIC_BASE_URL:-}`）。
+  `panel.Dockerfile` 已声明该 ARG；compose 未接线是刻意的——开外网要改端口绑定与
+  `PANEL_ALLOW_REMOTE`（HTTPS），这些属于「运维前置」那一批，接线时一起做。
+- 只对本地面板验证过（`npm run build` 通过）；真机扫码与线上部署需另行授权。
+- 安全：码里含 key 明文 = 交钥匙。卡上与弹窗都写了提示，key 在列表里默认掩码。
+
 ## 已知边界
 
 - **Docker Desktop 没启动 = 四个容器全停**。开机自启要在 Docker Desktop 设置里开「Start Docker Desktop when you sign in」。
